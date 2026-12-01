@@ -1,6 +1,6 @@
 # Agent guide
 
-Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed). The spec is `docs/spec.md`; the network contract is `docs/host-api.md`; decisions are in `docs/adr/`.
+Read `CLAUDE.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed). The spec is `docs/spec.md`; the network contract is `docs/host-api.md`; decisions are in `docs/adr/`.
 
 ## Architecture rules
 
@@ -35,4 +35,4 @@ Default five roles: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-
 
 ### Domain docs
 
-Single-context. The glossary is `CONTEXT.md` at the repo root; decisions are in `docs/adr/`. See `docs/agents/domain.md`.
+Single-context. The glossary is `CLAUDE.md` at the repo root; decisions are in `docs/adr/`. See `docs/agents/domain.md`.

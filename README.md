@@ -2,14 +2,14 @@
 
 Working title. A Windows-first Rust app (the **Host**) that lets an Android phone and a PC move and browse files over the local network, with no cables, accounts, or cloud.
 
-Start the Host, press Start, and it shows a URL and a QR code. A phone opens the **Web Client** in its browser with nothing to install. With the **Companion App** installed, the PC can also browse the phone's storage from a dual-pane Explorer. Vocabulary is defined in [`CONTEXT.md`](CONTEXT.md).
+Start the Host, press Start, and it shows a URL and a QR code. A phone opens the **Web Client** in its browser with nothing to install. With the **Companion App** installed, the PC can also browse the phone's storage from a dual-pane Explorer. Vocabulary is defined in [`CLAUDE.md`](CLAUDE.md).
 
 ## Status
 
 Design phase. There is no application code yet.
 
 - Spec: [`docs/spec.md`](docs/spec.md) (79 user stories, implementation and testing decisions)
-- Glossary: [`CONTEXT.md`](CONTEXT.md)
+- Glossary: [`CLAUDE.md`](CLAUDE.md)
 - Decisions: [`docs/adr/`](docs/adr/) (plain HTTP in v1, Host-only server, GPUI)
 - UI design in Figma: 4 screens and a component library built, 6 states still to build. See [`docs/design/README.md`](docs/design/README.md)
 - Plan: [`docs/roadmap.md`](docs/roadmap.md)
@@ -31,7 +31,7 @@ The Host is the only server. Clients connect inward; the phone exposes nothing. 
 ## Repository layout
 
 ```
-CONTEXT.md            domain glossary
+CLAUDE.md            domain glossary
 CLAUDE.md             rules for coding agents
 docs/spec.md          the spec
 docs/roadmap.md       milestones, spikes, checklists, open decisions
