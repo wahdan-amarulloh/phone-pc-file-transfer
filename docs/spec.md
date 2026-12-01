@@ -214,7 +214,7 @@ Prior art: none. The project is greenfield, so the first tests at each seam set 
 
 ## Further Notes
 
-- Domain vocabulary is defined in CLAUDE.md (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed).
+- Domain vocabulary is defined in CONTEXT.md (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed).
 - The Host's HTTP/JSON routes, Progress Feed and WebSocket control messages are specified in `docs/host-api.md`.
 - Build order: M1 is the Host core plus the Web Client (Shared Folder, password and Approval, QR, download and upload with progress and resume) with the GPUI spike up front. M2 is the Companion App (Pairing, the WebSocket, browsing Device Storage, Transfers over HTTP, mDNS). M3 is Offers, the Change Permission switch, and polish (Properties, drag-and-drop, "Send file…").
 - Risks to spike early: GPUI on Windows with pinned dependencies; Android cleartext opt-in, a foreground service with Wi-Fi and wake locks so Transfers survive screen lock, mDNS reliability, and the "All files access" grant flow; the Windows Firewall prompt on first Start.

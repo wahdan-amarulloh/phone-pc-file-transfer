@@ -2,7 +2,7 @@
 
 Working title. A Windows-first Rust app (the **Host**) that lets an Android phone and a PC move and browse files over the local network, with no cables, accounts, or cloud.
 
-Start the Host, press Start, and it shows a URL and a QR code. A phone opens the **Web Client** in its browser with nothing to install. With the **Companion App** installed, the PC can also browse the phone's storage from a dual-pane Explorer. Vocabulary is defined in [`CLAUDE.md`](CLAUDE.md).
+Start the Host, press Start, and it shows a URL and a QR code. A phone opens the **Web Client** in its browser with nothing to install. With the **Companion App** installed, the PC can also browse the phone's storage from a dual-pane Explorer. Vocabulary is defined in [`CONTEXT.md`](CONTEXT.md).
 
 ## Status
 

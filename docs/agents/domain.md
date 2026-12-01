@@ -4,7 +4,7 @@ How the engineering skills should consume this repo's domain documentation when 
 
 ## Before exploring, read these
 
-- **`CLAUDE.md`** at the repo root. This is the project's domain glossary (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed), and `CLAUDE.md` requires its terms to be used exactly. This repo does not use `GLOSSARY.md`; `CLAUDE.md` is the glossary.
+- **`CONTEXT.md`** at the repo root. This is the project's domain glossary (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed), and `CONTEXT.md` requires its terms to be used exactly. This repo does not use `GLOSSARY.md`; `CLAUDE.md` is the glossary.
 - **`docs/adr/`**: read ADRs that touch the area you're about to work in. The repo is single-context, so there are no per-package ADR directories.
 
 If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.

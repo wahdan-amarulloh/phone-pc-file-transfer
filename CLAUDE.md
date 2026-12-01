@@ -1,6 +1,6 @@
 # Agent guide
 
-Read `CLAUDE.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed). The spec is `docs/spec.md`; the network contract is `docs/host-api.md`; decisions are in `docs/adr/`.
+Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed). The spec is `docs/spec.md`; the network contract is `docs/host-api.md`; decisions are in `docs/adr/`.
 
 ## Architecture rules
 
