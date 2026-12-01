@@ -32,7 +32,7 @@ The Host is the only server. Clients connect inward; the phone exposes nothing. 
 
 ```
 CONTEXT.md            domain glossary
-AGENTS.md             rules for coding agents
+CLAUDE.md             rules for coding agents
 docs/spec.md          the spec
 docs/roadmap.md       milestones, spikes, checklists, open decisions
 docs/adr/             architecture decision records

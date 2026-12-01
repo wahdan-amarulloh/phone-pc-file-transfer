@@ -31,7 +31,6 @@ Run per milestone, for the parts with no automated seam.
 
 ## Defaults assumed without confirmation
 
-- The Web Client talks only to a JSON API.
 - Settings live in the user's app-data folder.
 - Device names: the Companion App reports its model name; Web Client Sessions show browser and address; both can be renamed.
 - Properties shows size, modified time, and path.

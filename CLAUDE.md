@@ -7,7 +7,7 @@ Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, 
 - `host-core` has no dependency on any window toolkit. The Host window lives in a separate crate (added after the GPUI spike).
 - The Host is the only server. The Companion App holds an outbound WebSocket for control only. All bytes move over plain HTTP requests made to the Host (ADR 0002).
 - Plain HTTP in v1 (ADR 0001). Do not add TLS without a new ADR.
-- The Web Client is plain HTML and a little JavaScript, no build step, talking only to a JSON API, so it can be rewritten later.
+- The Web Client is plain HTML and a little JavaScript, no build step, talking only to the Host's JSON API and its Progress Feed (ADR 0004), so it can be rewritten later.
 - Resume uses one rule in both directions: the receiver reports bytes held, the sender continues. A Transfer succeeds only on a size match.
 - Canonicalize every path. Refuse anything that resolves outside a Shared Folder, including through symlinks or junctions.
 - Pin GPUI-related dependencies to exact versions and commit `Cargo.lock`.

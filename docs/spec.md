@@ -113,7 +113,7 @@ Lifecycle and settings
 Developer-facing
 
 75. As a developer, I want the Host core to have no dependency on the window toolkit, so that the window can be replaced if the toolkit proves unstable.
-76. As a developer, I want the Web Client to be static files talking only to a documented JSON API, so that I can rewrite it later without touching the Host.
+76. As a developer, I want the Web Client to be static files talking only to a documented JSON API and Progress Feed, so that I can rewrite it later without touching the Host.
 77. As a developer, I want the window toolkit dependencies pinned to exact versions with a committed lockfile, so that builds are reproducible.
 78. As a developer, I want the Companion App handshake to carry a protocol version, so that incompatible versions fail clearly instead of strangely.
 79. As a developer, I want all UI strings kept in one place in English, so that translation can be added later.
@@ -126,7 +126,7 @@ Architecture and modules
 - The Host core is UI-free. It contains the network server (HTTP plus WebSocket), the Session and Device registry, Pairing and authentication, Shared Folder access, the Transfer engine, Offers, and the mDNS advertiser. Its public interface has a network face (what clients use) and a control face (what the window and tests use: start, stop, Approval, Offers, Shared Folder and Receive Folder settings, revoke, list Transfers and events).
 - The Host window uses GPUI through `gpui-component`, pinned to exact versions with a committed lockfile. It provides a left sidebar (Connection, Devices, Settings, Start/Stop), a dual-pane Explorer, a Transfers panel docked at the bottom, and right-click context menus. There is no tray icon.
 - A spike precedes M1 development: a Windows window with a Table having per-row right-click menus, dragging between panes, dropping OS files onto the window, and progress bars. If the spike fails, Tauri v2 is the fallback toolkit.
-- The Web Client is plain HTML plus a little JavaScript with no build step, served from files embedded in the Host binary, talking only to the Host's JSON API so it can be replaced wholesale.
+- The Web Client is plain HTML plus a little JavaScript with no build step, served from files embedded in the Host binary, talking only to the Host's JSON API and Progress Feed so it can be replaced wholesale.
 - The Companion App is a Flutter Android app with Kotlin platform channels only where plugins fall short (foreground service, storage access). It is for personal sideloaded use and relies on the "All files access" permission.
 
 Connection model
@@ -176,7 +176,6 @@ Lifecycle and settings
 
 Assumed defaults, not yet confirmed by the developer
 
-- The Web Client talks only to a JSON API.
 - Settings live in the user's app-data folder.
 - Device names: the Companion App reports its model name; Web Client Sessions show browser and address; both can be renamed.
 - Properties shows size, modified time, and path.

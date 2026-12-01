@@ -17,5 +17,5 @@ The HTTP/JSON face and the Companion App's WebSocket share one protocol version,
 - Incompatibility fails closed and loudly: HTTP 426 with `incompatible_protocol`, or `hello.rejected` and close code 4001, both carrying `host_protocol_version` and `supported_protocol_versions`.
 - Additive fields and new message types do not bump the version; a v1 client ignores what it does not know. A change a v1 client would misread does.
 - Until a v2 exists there is no compatibility range: the rule is an exact match. A later v2 adds the range to `docs/host-api.md` §2.
-- The Progress Feed is one-way. The Web Client cancels an upload through HTTP (`DELETE /api/receive/{id}`), not through the feed.
+- The Progress Feed is one-way. The Web Client cancels its own Device→Host Transfer through HTTP (`DELETE /api/receive/{id}`), not through the feed.
 - One set of Transfer payloads is shared by the feed and the socket, so the PC, the Web Client and the Companion App always describe a Transfer the same way.

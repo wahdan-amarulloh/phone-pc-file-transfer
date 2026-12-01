@@ -24,7 +24,7 @@ Set-Cookie: host_session=<token>; Path=/; HttpOnly; SameSite=Lax
 
 There is no `Secure` attribute (plain HTTP) and no `Max-Age`: the cookie is a browser-session cookie. The Companion App keeps the cookie in its HTTP client's cookie jar. The Host stores the token server-side and ends it by the rules in §3.
 
-Missing or unknown cookie: **401** with code `session_required`. The client shows the pairing or sign-in screen.
+Missing or unknown cookie: **401** with code `session_required`. The page or app shows the Pairing or sign-in screen.
 
 ### Errors
 
@@ -34,7 +34,7 @@ Every HTTP error uses one envelope:
 {"error": {"code": "outside_root", "message": "That path is outside the Shared Folder."}}
 ```
 
-`message` is English, suitable to show to a person; `code` is stable and lets a client translate or branch. Some errors add fields (`existing_bytes`, `retry_after_seconds`, `host_protocol_version`).
+`message` is English, suitable to show to a person; `code` is stable and lets a Device translate or branch. Some errors add fields (`bytes`, `retry_after_seconds`, `host_protocol_version`).
 
 | Code | Status | Meaning |
 |---|---|---|
@@ -59,7 +59,7 @@ WebSocket and feed messages reuse these code strings inside their own envelopes 
 
 ### Identifiers and timestamps
 
-Ids are opaque, URL-safe random strings, unique per resource: `device_id`, `session_id`, `root_id`, `transfer_id`, `offer_id`, `pairing_request_id`. Clients must not parse them. The Host mints them; the one exception is a `transfer_id` a client echoes back from a Host-issued control message (§9).
+Ids are opaque, URL-safe random strings, unique per resource: `device_id`, `session_id`, `root_id`, `transfer_id`, `offer_id`, `pairing_request_id`. The `dev_`, `ses_`, `t_`, `off_`, `root_` and `pair_` prefixes in this document mark the kind for a reader only; no client may parse an id, and the Host may mint them without prefixes. The Host mints every id; the one exception is a `transfer_id` the Companion App echoes back from a Host-issued control message (§9).
 
 Times are integer milliseconds since the Unix epoch, field names suffixed `_ms`. Byte counts are integers. The Host preserves a file's modified time to the millisecond where the platform allows; HTTP `Last-Modified` carries only second precision and is a validator, not the source of truth.
 
@@ -67,7 +67,7 @@ Times are integer milliseconds since the Unix epoch, field names suffixed `_ms`.
 
 Paths are `/`-separated UTF-8 segments, each percent-encoded in URLs. The Host decodes them, canonicalizes the result, and refuses (`403 outside_root`) anything that resolves outside its root, including through symbolic links or junctions. Segments that are empty, `.`, `..`, or contain a backslash or a control character are refused (`400 invalid_path`). The Host never follows a link out of a root, and the Receive Folder paths obey the same rule.
 
-On Windows the Host replaces illegal filename characters (`< > : " / \ | ? *` and control characters), trims trailing dots and spaces, and avoids reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). Clients see the result as `final_name` and must show that name, never the source name, in a Transfer row.
+On Windows the Host replaces each illegal filename character (`< > : " / \ | ? *` and control characters) with `_`, trims trailing dots and spaces, and avoids reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). The Web Client and the Companion App see the result as `final_name` and must show that name, never the source name, in a Transfer row.
 
 Listing order is folders first, then case-insensitive name.
 
@@ -96,7 +96,7 @@ The app shows the message (or its own text keyed on `reason`) and stops; it must
 
 ## 3. Pairing, Approval, Sessions, revocation and rate limiting
 
-These are the client-visible rules. Creating and approving a Pairing request, toggling Approval and revoking a Device are control-face actions; only their effects appear here.
+These are the Device-visible rules. Creating and approving a Pairing request, toggling Approval and revoking a Device are control-face actions; only their effects appear here.
 
 ### Pairing
 
@@ -151,7 +151,7 @@ The waiting Device sees `status: "pending_approval"` and then `approved`, `denie
 
 ### Revocation
 
-Revoking a Device (Host window) deletes its `device_token` and ends its Session. The Device sees `session.ended` with reason `revoked` on the feed, or `session.revoked` and close code **4004** on the WebSocket, then `401 session_required` on HTTP. The app shows that the Host removed access and offers Pairing again; with no password, joining again needs Approval again.
+Revoking a Device (Host window) deletes its `device_token` and ends its Session. The Device sees `session.ended` with reason `revoked` on the feed, or the same `session.ended` message followed by WebSocket close code **4004**, then `401 session_required` on HTTP. The app shows that the Host removed access and offers Pairing again; with no password, joining again needs Approval again.
 
 ### Rate limiting
 
@@ -161,7 +161,7 @@ Failed credential attempts are counted per source address across `POST /api/pair
 {"error": {"code": "rate_limited", "message": "Too many failed attempts. Wait 60 seconds.", "retry_after_seconds": 60}}
 ```
 
-with `Retry-After: 60`. A success resets the counter. Pairing requests that are merely pending, approved, denied or expired do not count. The Host checks the limit before verifying the credential, so a blocked client learns nothing about whether its guess was right. Pairing Tokens are counted in the same bucket.
+with `Retry-After: 60`. A success resets the counter. Pairing requests that are merely pending, approved, denied or expired do not count. The Host checks the limit before verifying the credential, so a blocked Device learns nothing about whether its guess was right. Pairing Tokens are counted in the same bucket.
 
 ## 4. Routes
 
@@ -184,23 +184,23 @@ Every route the Web Client or the Companion App may call. `HEAD` is supported wh
 | GET | `/api/offers/{offer_id}` | — | 200, Offer | 401, 404 |
 | GET, HEAD | `/api/offers/{offer_id}/content` | `Range`, `If-Range` | 200 or 206, bytes | 401, 404, 416 |
 | GET | `/api/receive/resume` | Identity query | 200, resume match | 400, 401, 403 |
-| POST | `/api/receive` | Receive request | 200 or 201, Transfer state | 400, 401, 403, 404 |
+| POST | `/api/receive` | Receive request | 200 or 201, Transfer state | 400, 401, 403, 507 |
 | GET | `/api/receive/{transfer_id}` | — | 200, Transfer state | 401, 404 |
 | PUT | `/api/receive/{transfer_id}` | `X-Transfer-Offset`, bytes | 200, Transfer state | 400, 401, 404, 409, 413, 507 |
-| DELETE | `/api/receive/{transfer_id}?reason=` | — | 204 | 400, 401, 404 |
+| DELETE | `/api/receive/{transfer_id}?reason=` | — | 204 | 400, 401, 404, 409 |
 | GET | `/api/transfers` | — | 200, the Session's Transfers | 401 |
 | GET | `/api/events` | — | 200, `text/event-stream` | 401 |
 | GET | `/api/ws` | WebSocket upgrade | 101 | 401 |
 
 ### 4.1 `GET /api/host`
 
-Public. Lets a client check compatibility and choose the join form before pairing.
+Public. Lets the Companion App check compatibility and choose the join form before pairing.
 
 ```json
 {"host_name": "Amar-PC", "protocol_version": 1, "password_required": true, "approval_required": false}
 ```
 
-`approval_required` reports the current toggle, so a client can explain what will happen when no password is set.
+`approval_required` reports the current toggle, so the page or app can explain what will happen when no password is set.
 
 ### 4.2 `POST /api/pair`
 
@@ -313,59 +313,61 @@ A `GET` (not `HEAD`) starts or continues a Transfer: the starting offset is the 
 
 ### 5.4 `GET /api/zip/{root_id}/{path}`
 
-The Web Client's folder download: 200 with a streamed `application/zip` of the folder and everything inside it, as one `host_to_device` Transfer whose `size` is `null` (the total is not known up front). It accepts no `Range` and does not resume; a dropped connection fails the Transfer with `reason: "cancelled"` and the user downloads again. The zip is generated on the fly and not stored. The Web Client only; the Companion App moves folders as Folder Transfers (§10).
+The Web Client's folder Transfer: 200 with a streamed `application/zip` of the folder and everything inside it, as one `host_to_device` Transfer whose `size` is `null` (the total is not known up front). It accepts no `Range` and does not resume; a dropped connection fails the Transfer with `reason: "cancelled_by_user"` and the user starts it again. The zip is generated on the fly and not stored. The Web Client only; the Companion App moves folders as Folder Transfers (§10).
 
 ## 6. Receive Folder and Device→Host Transfers
 
-Device→Host bytes are sent to `/api/receive`, named for the Receive Folder they land in. There is no "upload" noun in the contract: the glossary reserves direction for the Transfer itself. Incoming files always land in the Receive Folder, optionally in a subfolder created on demand; Devices do not write into Shared Folders.
+Device→Host bytes are sent to `/api/receive`, named for the Receive Folder they land in. The act itself is always a Transfer; the route names the destination, not a direction. Incoming files always land in the Receive Folder, optionally in a subfolder created on demand; Devices do not write into Shared Folders.
 
 ### 6.1 Partial matching
 
 A Partial is the unfinished file in the Receive Folder plus its sidecar (Device, source, size, modified time, final name, bytes received). A new request resumes that Partial when all of these match what the sidecar recorded:
 
 - the same Device,
-- the same source name and, when the client reports one, source path,
+- the same source `name`, and the same `source_path` when the Companion App supplies one (a Web Client supplies none, so its name alone identifies the source),
 - the same size,
 - the same modified time,
 - the same destination folder under the Receive Folder.
 
-The destination folder is added to the four fields the spec names, because it decides where the finished file lands; two sends of the same file into different folders are different Transfers. Final names are assigned once and stay with the Partial, so a retry keeps the same collision-renamed name.
+The destination folder and `source_path` refine the four fields the spec names: the folder decides where the finished file lands, so two sends of the same file into different folders are different Transfers, and the path tells two same-named files from different phone folders apart. Final names are assigned once and stay with the Partial, so a retry keeps the same collision-renamed name.
 
 A Device→Host Transfer survives a Host restart: the sidecar persists, and the Companion App re-sends with the same identity when it reconnects; the Host answers with the bytes it holds and the PUT continues from there. This is the whole of story 57; the queue itself is not persisted.
 
 ### 6.2 `GET /api/receive/resume`
 
-The upload-resume byte query. All parameters optional except `name` and `size`:
+The resume byte query for a Device→Host Transfer. All parameters are optional except `name`, `size` and `modified_ms`:
 
 ```
-GET /api/receive/resume?name=VID_20261128.mp4&size=123456789&modified_ms=1730000000000&folder=Phone%20backups
+GET /api/receive/resume?name=VID_20261128.mp4&size=123456789&modified_ms=1730000000000&source_path=%2Fstorage%2Femulated%2F0%2FDCIM%2FVID_20261128.mp4&folder=Phone%20backups
 ```
 
 ```json
-{"match": {"transfer_id": "t_88ad", "existing_bytes": 52428800, "final_name": "VID_20261128.mp4"}}
+{"match": {"transfer_id": "t_88ad", "bytes": 52428800, "final_name": "VID_20261128.mp4"}}
 ```
 
 ```json
 {"match": null}
 ```
 
-`folder` is the destination under the Receive Folder; empty or absent means the Receive Folder itself. A `folder` that escapes its root is 403 `outside_root`.
+`folder` is the destination under the Receive Folder; empty or absent means the Receive Folder itself. `source_path` is the Device-side path when the Companion App has one; a Web Client omits it. A `folder` that escapes its root is 403 `outside_root`.
 
 ### 6.3 `POST /api/receive`
 
-Opens a Transfer for an incoming file (or resumes one). The transfer may be Host-initiated (`transfer.send` on the WebSocket, §9) or client-initiated; `transfer_id` binds it to a Host-issued Transfer when one exists, and is otherwise absent or ignored.
+Opens a Transfer for an incoming file (or resumes one). The Transfer may be Host-initiated (`transfer.send` on the WebSocket, §9) or started by the Companion App; `transfer_id` binds it to a Host-issued Transfer when one exists, and is otherwise absent.
 
 ```json
-{"name": "VID_20261128.mp4", "size": 123456789, "modified_ms": 1730000000000, "folder": "Phone backups/2026", "transfer_id": null}
+{"name": "VID_20261128.mp4", "size": 123456789, "modified_ms": 1730000000000, "source_path": "/storage/emulated/0/DCIM/VID_20261128.mp4", "folder": "Phone backups/2026", "transfer_id": null}
 ```
 
-Fresh Transfer: **201**; resumed Partial: **200**. Both return:
+`source_path` is optional; the Companion App sends it, a Web Client omits it.
+
+Fresh Transfer: **201**; resumed Partial: **200**. Both return the Transfer object of §8.1 with two extra fields, `final_folder` and `poll_after_ms`:
 
 ```json
-{"transfer_id": "t_88ad", "state": "running", "existing_bytes": 0, "size": 123456789, "final_name": "VID_20261128.mp4", "final_folder": "Phone backups/2026", "folder_transfer_id": null, "poll_after_ms": null}
+{"transfer_id": "t_88ad", "direction": "device_to_host", "name": "VID_20261128.mp4", "final_name": "VID_20261128.mp4", "size": 123456789, "bytes": 52428800, "state": "running", "reason": null, "device_id": "dev_9f3a", "folder_transfer_id": null, "created_ms": 1730200000000, "final_folder": "Phone backups/2026", "poll_after_ms": null}
 ```
 
-`state` is `running` when a slot is free (the concurrency limit is a Host setting) and `queued` otherwise. A queued response includes `poll_after_ms`; the client may also wait for the Transfer event on the feed or socket. `existing_bytes` is the number of bytes already held; the client may start sending immediately when `state` is `running`. The Host creates a missing destination folder, applies the name rules of §1, and never overwrites an existing file: a collision becomes `name (2).ext` and is reported as `final_name`.
+`state` is `running` when a slot is free (the default limit is **3** Transfers, the rest queue in arrival order, first in first out) and `queued` otherwise. A queued response includes `poll_after_ms`; the Companion App may also wait for the Transfer event on the socket. `bytes` is the number of bytes already held, so the Companion App starts sending at that offset. The Host creates a missing destination folder, applies the name rules of §1, and never overwrites an existing file: a collision becomes `name (2).ext` and is reported as `final_name`.
 
 ### 6.4 `PUT /api/receive/{transfer_id}`
 
@@ -377,35 +379,35 @@ X-Transfer-Offset: 52428800
 <the remaining bytes>
 ```
 
-The offset must equal the byte count the Host holds, or 409 `offset_mismatch` with the true `existing_bytes` in the body. A client may split a file into several sequential PUTs; each starts at the offset the previous response reported. A PUT to a queued or paused Transfer is 409 `transfer_not_running`; to a finished, failed or cancelled one, 409 `transfer_closed`. Sending more than the declared size is 413 `payload_too_large`. A disk failure is 507 `storage_full`.
+The offset must equal the byte count the Host holds, or 409 `offset_mismatch` with the true `bytes` in the body. The Companion App may split a file into several sequential PUTs; each starts at the offset the previous response reported. A PUT to a queued or paused Transfer is 409 `transfer_not_running`; to a finished, failed or cancelled one, 409 `transfer_closed`. Sending more than the declared size is 413 `payload_too_large`. A disk failure is 507 `storage_full`.
 
-A successful PUT returns 200 with the current state:
+A successful PUT returns 200 with the Transfer object of §8.1 plus `final_folder`:
 
 ```json
-{"transfer_id": "t_88ad", "state": "running", "bytes": 73400320, "size": 123456789, "final_name": "VID_20261128.mp4", "final_folder": "Phone backups/2026"}
+{"transfer_id": "t_88ad", "direction": "device_to_host", "name": "VID_20261128.mp4", "final_name": "VID_20261128.mp4", "size": 123456789, "bytes": 73400320, "state": "running", "reason": null, "device_id": "dev_9f3a", "folder_transfer_id": null, "created_ms": 1730200000000, "final_folder": "Phone backups/2026"}
 ```
 
 The final PUT, the one that brings `bytes` to `size`, returns `state: "done"`:
 
 ```json
-{"transfer_id": "t_88ad", "state": "done", "bytes": 123456789, "size": 123456789, "final_name": "VID_20261128.mp4", "final_folder": "Phone backups/2026"}
+{"transfer_id": "t_88ad", "direction": "device_to_host", "name": "VID_20261128.mp4", "final_name": "VID_20261128.mp4", "size": 123456789, "bytes": 123456789, "state": "done", "reason": null, "device_id": "dev_9f3a", "folder_transfer_id": null, "created_ms": 1730200000000, "final_folder": "Phone backups/2026"}
 ```
 
 When `bytes` reaches `size`, the Partial is renamed to `final_name`, the sidecar is removed, and `state` is `done`. Success requires the count to equal the declared size; a connection that ends early leaves the Partial and the state `paused` (or `failed` for a source change), never `done`.
 
 ### 6.5 `GET /api/receive/{transfer_id}`
 
-The held-byte query for a live Transfer:
+The held-byte query for a live Transfer: the Transfer object of §8.1 plus `final_folder`.
 
 ```json
-{"transfer_id": "t_88ad", "state": "paused", "bytes": 52428800, "size": 123456789, "final_name": "VID_20261128.mp4", "final_folder": "Phone backups/2026"}
+{"transfer_id": "t_88ad", "direction": "device_to_host", "name": "VID_20261128.mp4", "final_name": "VID_20261128.mp4", "size": 123456789, "bytes": 52428800, "state": "paused", "reason": "device_offline", "device_id": "dev_9f3a", "folder_transfer_id": null, "created_ms": 1730200000000, "final_folder": "Phone backups/2026"}
 ```
 
 404 once the Transfer has been renamed into place or removed.
 
 ### 6.6 `DELETE /api/receive/{transfer_id}`
 
-Cancels and deletes the Partial. `reason` is `cancelled` (default) or `source_changed`; the latter marks the Transfer failed with that reason so both UIs can explain it. Returns 204. A completed Transfer is 409 `transfer_closed` (cancel does not delete the finished file). This is also how the Web Client's Cancel button stops an in-flight upload; the Host closes the PUT.
+Cancels and deletes the Partial. `reason` is `cancelled_by_user` (default) or `source_changed`; the latter marks the Transfer failed with `source_changed` so both UIs can explain it. Returns 204. A completed Transfer is 409 `transfer_closed` (cancel does not delete the finished file). This is also how the Web Client's Cancel button stops a Device→Host Transfer while the page is sending; the Host closes the PUT.
 
 ## 7. Offers
 
@@ -456,9 +458,9 @@ A Transfer is one file in one direction; its bytes always move over HTTP, never 
 - `folder_transfer_id` groups the per-file Transfers of a Folder Transfer (§10).
 - `bytes` never decreases for a given Transfer. A retry that starts over creates a new Transfer.
 
-Only Transfers belonging to the Session are visible: a Web Client sees the ones its Session caused, a Companion App sees the ones to or from its Device. On both faces, a Transfer that is running, queued or paused occupies a concurrency slot until it is done, failed or cancelled; a failed Transfer releases its slot and keeps its Partial for Retry.
+Only Transfers belonging to the Session are visible: a Web Client sees the ones its Session caused, a Companion App sees the ones to or from its Device. A `running` Transfer holds one of the concurrency slots; a `queued` one waits its turn in arrival order; a `paused` one releases its slot and rejoins the queue head when it resumes, so a pause never blocks another Transfer. `done`, `failed` and `cancelled` hold no slot. A `failed` Transfer keeps its Partial (Device→Host) or its already-received bytes on the Device (`host_to_device`) so Retry can continue it.
 
-`done` and `cancelled` are terminal and leave the list as soon as the final event is sent. `failed` stays until the client retries or cancels it, so its row and Retry action survive a page reload. A `host_to_device` Transfer that paused because its connection dropped (or its Device went offline) shows `paused` with `reason: "device_offline"` and resumes on the next Range request.
+`done` and `cancelled` are terminal and leave the list as soon as the final event is sent. `failed` stays until the Device retries or cancels it, so its row and Retry action survive a page reload. A `host_to_device` Transfer that paused because its connection dropped (or its Device went offline) shows `paused` with `reason: "device_offline"` and resumes on the next Range request.
 
 ### 8.2 `GET /api/transfers`
 
@@ -499,13 +501,13 @@ data: {"reason": "host_stopped"}
 - `session.ended` reasons: `host_stopped`, `revoked`, `replaced`, `left`. The Host then closes the stream. There is no replay by `Last-Event-ID`: the snapshot on reconnect is the recovery path.
 - A comment line `: keepalive` every 15 s keeps proxies and phones from dropping the stream.
 
-The Web Client also sees its own XHR upload progress; the feed is the Host's view and is the one the PC shows too.
+The Web Client also shows its own send progress in the page; the feed is the Host's view and is the one the PC shows too.
 
 ## 9. Companion App control socket
 
 ### 9.1 Framing and the handshake
 
-`GET /api/ws` with the Session cookie upgrades to a WebSocket. Frames are UTF-8 JSON text, one message per frame; binary frames are closed with 1003. Max frame 1 MiB. Every message is an object with a `type`. A message that is a reply or a request carries an opaque `id`; the reply echoes it. Messages without `id` are events.
+`GET /api/ws` with the Session cookie upgrades to a WebSocket. **Control only:** no file bytes ever travel over this socket; every frame carries metadata (ids, paths, sizes, byte counts, state). Bytes move only in HTTP request and response bodies (§6, §5.3). Frames are UTF-8 JSON text, one message per frame; binary frames are closed with 1003. Max frame 1 MiB. Every message is an object with a `type`. A message that is a reply or a request carries an opaque `id`; the reply echoes it. Messages without `id` are events.
 
 The connection must begin with `hello` within **10 s**:
 
@@ -521,7 +523,7 @@ The Host checks the Session and the version, then answers:
 
 Immediately after `hello.ok` the Host sends `transfer.snapshot` with the Device's current Transfers. The app then fetches `GET /api/offers` for its Offers, kept current by `offer.added`/`offer.revoked`. Re-sending `hello` is an error (`invalid_request`) and closes the socket.
 
-`hello.rejected` is sent for a bad version (close 4001) or a dead Session (close 4003, `reason: "session_required"`). Close codes: **4001** incompatible protocol, **4002** handshake timeout, **4003** session required, **4004** session revoked, **4005** session replaced, **4006** idle timeout, **1000** client left, **1001** Host stopping.
+`hello.rejected` is sent for a bad version (close 4001) or a dead Session (close 4003, `reason: "session_required"`). Close codes: **4001** incompatible protocol, **4002** handshake timeout, **4003** session required, **4004** session revoked, **4005** session replaced, **4006** idle timeout, **1000** Companion App left, **1001** Host stopping.
 
 Keepalive: the app sends `ping` every 20 s; the Host answers `pong` and closes with 4006 after 60 s without any frame. The Host treats no reply to one of its own requests within **30 s** as a failed operation; a late reply is ignored.
 
@@ -529,7 +531,7 @@ Keepalive: the app sends `ping` every 20 s; the Host answers `pong` and closes w
 
 Every table row is a JSON object with `type` plus the listed fields, and `id` where it is a request or reply.
 
-Client → Host:
+Client → Host (the Companion App):
 
 | Type | Fields | Meaning |
 |---|---|---|
@@ -546,7 +548,7 @@ Client → Host:
 | `transfer.control` | `transfer_id`, `action` | User acted on the phone: `pause`, `resume`, `cancel`, `retry` |
 | `change_permission.set` | `enabled` | The switch changed |
 
-Host → Client:
+Host → Client (to the Companion App):
 
 | Type | Fields | Meaning |
 |---|---|---|
@@ -563,7 +565,22 @@ Host → Client:
 | `transfer` | `transfer` | A state change, same object as §8.1 |
 | `transfer.progress` | `transfer_id`, `bytes`, `size` | Byte ticks, coalesced like the feed |
 | `offer.added` / `offer.revoked` | `offer` / `offer_id` | Offers addressed to this Device |
+| `session.ended` | `reason` | The Session ended: `host_stopped`, `revoked`, `replaced`; a close follows |
 | `server.stopping` | `reason` | The Host is stopping; close follows |
+
+Two examples of a Host request and its reply:
+
+```json
+{"type": "storage.list", "id": "7", "path": "/storage/emulated/0/DCIM"}
+```
+
+```json
+{"type": "storage.list.ok", "id": "7", "path": "/storage/emulated/0/DCIM", "entries": [{"name": "Camera", "kind": "folder", "size": null, "modified_ms": 1730450000000}, {"name": "IMG_0001.jpg", "kind": "file", "size": 4123456, "modified_ms": 1730000000000}]}
+```
+
+```json
+{"type": "transfer.receive", "id": "12", "transfer_id": "t_88ad", "folder_transfer_id": null, "source": {"url": "/api/files/root_1a2b/Photos/IMG_0001.jpg", "name": "IMG_0001.jpg", "size": 4123456, "modified_ms": 1730000000000}, "folder": "/storage/emulated/0/DCIM/Camera", "name": "IMG_0001.jpg"}
+```
 
 Failures of a Host request use the error envelope over the socket:
 
@@ -583,11 +600,11 @@ Either side may `pause`, `resume`, `cancel` or `retry` over `transfer.control`; 
 
 ## 10. Folder Transfers
 
-A Folder Transfer is a group of per-file Transfers with a shared `folder_transfer_id`, each independently resumable. The client that starts a folder move enumerates it and creates one Transfer per file:
+A Folder Transfer is a group of per-file Transfers with a shared `folder_transfer_id`, each independently resumable. The side that starts a folder move enumerates it and creates one Transfer per file:
 
 - A Host→Device folder send: the Host sends one `transfer.receive` per file, each with the same `folder_transfer_id`, once that file is running.
-- A Device→Host folder send: the Host sends one `transfer.send` per file with the same group id; each app upload carries it in `POST /api/receive`.
-- The Web Client's folder download is one streamed zip, one Transfer, no group, non-resumable (§5.4).
+- A Device→Host folder send: the Host sends one `transfer.send` per file with the same group id; each send carries it in `POST /api/receive`.
+- The Web Client's folder Transfer is one streamed zip, one Transfer, no group, non-resumable (§5.4).
 
 Combined progress is the sum of the group's `bytes` over the sum of its `size`s; a Transfer in the group failing does not stop the others. There is no separate group endpoint: the group exists only in the `folder_transfer_id` field of the Transfers.
 
