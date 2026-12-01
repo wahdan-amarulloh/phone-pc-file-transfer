@@ -113,7 +113,7 @@ Lifecycle and settings
 Developer-facing
 
 75. As a developer, I want the Host core to have no dependency on the window toolkit, so that the window can be replaced if the toolkit proves unstable.
-76. As a developer, I want the Web Client to be static files talking only to a documented JSON API, so that I can rewrite it later without touching the Host.
+76. As a developer, I want the Web Client to be static files talking only to a documented JSON API and Progress Feed, so that I can rewrite it later without touching the Host.
 77. As a developer, I want the window toolkit dependencies pinned to exact versions with a committed lockfile, so that builds are reproducible.
 78. As a developer, I want the Companion App handshake to carry a protocol version, so that incompatible versions fail clearly instead of strangely.
 79. As a developer, I want all UI strings kept in one place in English, so that translation can be added later.
@@ -126,7 +126,7 @@ Architecture and modules
 - The Host core is UI-free. It contains the network server (HTTP plus WebSocket), the Session and Device registry, Pairing and authentication, Shared Folder access, the Transfer engine, Offers, and the mDNS advertiser. Its public interface has a network face (what clients use) and a control face (what the window and tests use: start, stop, Approval, Offers, Shared Folder and Receive Folder settings, revoke, list Transfers and events).
 - The Host window uses GPUI through `gpui-component`, pinned to exact versions with a committed lockfile. It provides a left sidebar (Connection, Devices, Settings, Start/Stop), a dual-pane Explorer, a Transfers panel docked at the bottom, and right-click context menus. There is no tray icon.
 - A spike precedes M1 development: a Windows window with a Table having per-row right-click menus, dragging between panes, dropping OS files onto the window, and progress bars. If the spike fails, Tauri v2 is the fallback toolkit.
-- The Web Client is plain HTML plus a little JavaScript with no build step, served from files embedded in the Host binary, talking only to the Host's JSON API so it can be replaced wholesale.
+- The Web Client is plain HTML plus a little JavaScript with no build step, served from files embedded in the Host binary, talking only to the Host's JSON API and Progress Feed so it can be replaced wholesale.
 - The Companion App is a Flutter Android app with Kotlin platform channels only where plugins fall short (foreground service, storage access). It is for personal sideloaded use and relies on the "All files access" permission.
 
 Connection model
@@ -176,7 +176,6 @@ Lifecycle and settings
 
 Assumed defaults, not yet confirmed by the developer
 
-- The Web Client talks only to a JSON API.
 - Settings live in the user's app-data folder.
 - Device names: the Companion App reports its model name; Web Client Sessions show browser and address; both can be renamed.
 - Properties shows size, modified time, and path.
@@ -186,10 +185,12 @@ Assumed defaults, not yet confirmed by the developer
 
 A good test exercises external behavior through a seam and never reaches into implementation details such as internal types, file layouts of Partials beyond their observable effect, or private helper functions.
 
-Proposed seams (to be confirmed with the developer before publishing):
+Confirmed seams (agreed for M1; the contract is `docs/host-api.md`, whose JSON examples are the fixtures):
 
 1. The Host core's public interface, in-process. A test starts a Host core on an ephemeral port with temporary Shared Folders and a temporary Receive Folder, drives the control face (Start/Stop, Approval, Offers, revoke), and drives the network face with a test client that behaves like the Web Client (HTTP only) or like the Companion App (WebSocket control plus HTTP bytes). This single seam covers Pairing and authentication, Approval, rate-limiting, Sessions, visibility, path safety, Transfers (resume, Partials, naming, integrity, queue), Offers, revocation, and lifecycle behavior such as stopping with active Transfers.
 2. The Companion App's Host-protocol client (the Dart layer that speaks Pairing, WebSocket control, and HTTP bytes), tested against a real headless Host core started by the test harness. If the harness proves too costly, fall back in M2 to contract tests against a fake, and record that decision.
+
+Tests assert only what `docs/host-api.md` makes observable: status codes, headers, JSON payloads, bytes on disk, and feed or socket messages.
 
 Behaviors that must be covered at the first seam include: resuming an interrupted transfer in both directions; resuming Device→Host after a Host restart; refusing resume when the source's size or modified time changed; collision auto-rename; illegal-character replacement; refusing path escapes through a link; failing on size mismatch; failing when the source changes mid-Transfer; Approval required and not required; password rate-limiting; revoking a Device; Offers valid until revoked and gone after Host stop; the concurrency limit of 3 with queueing; and the Web Client's zip download.
 
@@ -213,7 +214,8 @@ Prior art: none. The project is greenfield, so the first tests at each seam set 
 
 ## Further Notes
 
-- Domain vocabulary is defined in CONTEXT.md (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Approval, Transfer, Folder Transfer, Partial, Explorer).
+- Domain vocabulary is defined in CONTEXT.md (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed).
+- The Host's HTTP/JSON routes, Progress Feed and WebSocket control messages are specified in `docs/host-api.md`.
 - Build order: M1 is the Host core plus the Web Client (Shared Folder, password and Approval, QR, download and upload with progress and resume) with the GPUI spike up front. M2 is the Companion App (Pairing, the WebSocket, browsing Device Storage, Transfers over HTTP, mDNS). M3 is Offers, the Change Permission switch, and polish (Properties, drag-and-drop, "Send file…").
 - Risks to spike early: GPUI on Windows with pinned dependencies; Android cleartext opt-in, a foreground service with Wi-Fi and wake locks so Transfers survive screen lock, mDNS reliability, and the "All files access" grant flow; the Windows Firewall prompt on first Start.
 - ADR candidates not yet written: plain HTTP in v1; the Host as the only server with an outbound Companion App; GPUI instead of Tauri.

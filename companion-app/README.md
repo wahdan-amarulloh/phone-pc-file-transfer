@@ -12,3 +12,5 @@ Responsibilities:
 - Send a protocol version in the handshake and report an incompatible Host clearly.
 
 Use Kotlin through platform channels only where plugins fall short (foreground service, storage access). Cleartext HTTP must be allowed in the Android network security config (see ADR 0001).
+
+The handshake, protocol version, WebSocket messages and HTTP routes it must implement are in [`docs/host-api.md`](../docs/host-api.md).
