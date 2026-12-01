@@ -1,0 +1,25 @@
+# Agent guide
+
+Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Approval, Transfer, Folder Transfer, Partial, Explorer). The spec is `docs/spec.md`; decisions are in `docs/adr/`.
+
+## Architecture rules
+
+- `host-core` has no dependency on any window toolkit. The Host window lives in a separate crate (added after the GPUI spike).
+- The Host is the only server. The Companion App holds an outbound WebSocket for control only. All bytes move over plain HTTP requests made to the Host (ADR 0002).
+- Plain HTTP in v1 (ADR 0001). Do not add TLS without a new ADR.
+- The Web Client is plain HTML and a little JavaScript, no build step, talking only to a JSON API, so it can be rewritten later.
+- Resume uses one rule in both directions: the receiver reports bytes held, the sender continues. A Transfer succeeds only on a size match.
+- Canonicalize every path. Refuse anything that resolves outside a Shared Folder, including through symlinks or junctions.
+- Pin GPUI-related dependencies to exact versions and commit `Cargo.lock`.
+
+## Testing
+
+- Test external behavior through a seam, never internals.
+- Seam 1: the Host core's public interface (control face plus network face), in-process on an ephemeral port with temporary folders.
+- Seam 2: the Companion App's protocol client (Dart), against a headless Host core.
+- The GPUI window, the Web Client page, and Android-specific behavior are covered by spikes and manual checklists in `docs/roadmap.md`.
+
+## Not decided yet
+
+- The HTTP/JSON route shapes and WebSocket message types.
+- Whether the proposed test seams are accepted (the spec marks them as pending).

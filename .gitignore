@@ -1,0 +1,16 @@
+# Rust (commit Cargo.lock: GPUI-related dependencies are pinned through it)
+/target/
+
+# Flutter / Dart (companion-app)
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+*.iml
+local.properties
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
