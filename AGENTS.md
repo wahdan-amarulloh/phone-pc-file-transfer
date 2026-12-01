@@ -23,3 +23,17 @@ Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, 
 
 - The HTTP/JSON route shapes and WebSocket message types.
 - Whether the proposed test seams are accepted (the spec marks them as pending).
+
+## Agent skills
+
+### Issue tracker
+
+Issues live as GitHub Issues in this repo, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five roles: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context. The glossary is `CONTEXT.md` at the repo root; decisions are in `docs/adr/`. See `docs/agents/domain.md`.
