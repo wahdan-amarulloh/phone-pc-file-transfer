@@ -8,9 +8,9 @@
 
 ## Before M1
 
-1. **Design the Host API contract:** HTTP/JSON routes, the progress feed, the Companion App handshake (including the protocol version), and the WebSocket control messages. Record it under `docs/`.
+1. **Design the Host API contract — done.** [`docs/host-api.md`](host-api.md) specifies the HTTP/JSON routes, the Progress Feed, the Companion App WebSocket control messages, the Pairing handshake with its protocol version, and the client-visible Pairing, Approval, Session, revoke and rate-limiting rules.
 2. **GPUI spike:** a Windows window with a Table having per-row right-click menus, dragging a file between two panes, dropping OS files onto the window, and progress bars. Pin exact versions and commit `Cargo.lock`. If it fails, switch to Tauri v2 and update ADR 0003.
-3. **Confirm the test seams** proposed in `docs/spec.md`.
+3. **Confirm the test seams — done.** Both seams are confirmed and the pending language is removed from [`docs/spec.md`](spec.md).
 
 ## Android spike (before M2)
 

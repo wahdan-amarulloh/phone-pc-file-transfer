@@ -9,3 +9,5 @@ Scope for v1:
 - Upload files with a progress bar, Cancel, and resume.
 - Download a folder as one streamed zip (non-resumable in v1).
 - Show Offers addressed to this Device, and Host-driven progress for downloads.
+
+The routes it calls, and the Progress Feed it follows, are in [`docs/host-api.md`](../docs/host-api.md).

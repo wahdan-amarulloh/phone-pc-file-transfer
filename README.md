@@ -13,7 +13,7 @@ Design phase. There is no application code yet.
 - Decisions: [`docs/adr/`](docs/adr/) (plain HTTP in v1, Host-only server, GPUI)
 - UI design in Figma: 4 screens and a component library built, 6 states still to build. See [`docs/design/README.md`](docs/design/README.md)
 - Plan: [`docs/roadmap.md`](docs/roadmap.md)
-- Not designed yet: the HTTP/JSON routes and WebSocket message types. Designing that contract is the first task of M1.
+- Host API contract: [`docs/host-api.md`](docs/host-api.md) (HTTP/JSON routes, Progress Feed, WebSocket control messages, Pairing handshake)
 
 ## How it fits together
 
@@ -46,7 +46,6 @@ web-client/           plain HTML + JS Web Client (not created yet; notes only)
 ## First steps
 
 1. Run the GPUI spike described in [`docs/roadmap.md`](docs/roadmap.md).
-2. Design the Host API contract (routes and WebSocket messages).
-3. Build M1: Host core plus the Web Client.
+2. Build M1 against the contract in [`docs/host-api.md`](docs/host-api.md).
 
 The Rust skeleton was written without a toolchain available, so run `cargo test` once to confirm it builds.

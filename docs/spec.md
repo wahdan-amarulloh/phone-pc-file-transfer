@@ -186,10 +186,12 @@ Assumed defaults, not yet confirmed by the developer
 
 A good test exercises external behavior through a seam and never reaches into implementation details such as internal types, file layouts of Partials beyond their observable effect, or private helper functions.
 
-Proposed seams (to be confirmed with the developer before publishing):
+Confirmed seams (agreed for M1; the contract is `docs/host-api.md`, whose JSON examples are the fixtures):
 
 1. The Host core's public interface, in-process. A test starts a Host core on an ephemeral port with temporary Shared Folders and a temporary Receive Folder, drives the control face (Start/Stop, Approval, Offers, revoke), and drives the network face with a test client that behaves like the Web Client (HTTP only) or like the Companion App (WebSocket control plus HTTP bytes). This single seam covers Pairing and authentication, Approval, rate-limiting, Sessions, visibility, path safety, Transfers (resume, Partials, naming, integrity, queue), Offers, revocation, and lifecycle behavior such as stopping with active Transfers.
 2. The Companion App's Host-protocol client (the Dart layer that speaks Pairing, WebSocket control, and HTTP bytes), tested against a real headless Host core started by the test harness. If the harness proves too costly, fall back in M2 to contract tests against a fake, and record that decision.
+
+Tests assert only what `docs/host-api.md` makes observable: status codes, headers, JSON payloads, bytes on disk, and feed or socket messages.
 
 Behaviors that must be covered at the first seam include: resuming an interrupted transfer in both directions; resuming Device→Host after a Host restart; refusing resume when the source's size or modified time changed; collision auto-rename; illegal-character replacement; refusing path escapes through a link; failing on size mismatch; failing when the source changes mid-Transfer; Approval required and not required; password rate-limiting; revoking a Device; Offers valid until revoked and gone after Host stop; the concurrency limit of 3 with queueing; and the Web Client's zip download.
 
@@ -213,7 +215,8 @@ Prior art: none. The project is greenfield, so the first tests at each seam set 
 
 ## Further Notes
 
-- Domain vocabulary is defined in CONTEXT.md (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Approval, Transfer, Folder Transfer, Partial, Explorer).
+- Domain vocabulary is defined in CONTEXT.md (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed).
+- The Host's HTTP/JSON routes, Progress Feed and WebSocket control messages are specified in `docs/host-api.md`.
 - Build order: M1 is the Host core plus the Web Client (Shared Folder, password and Approval, QR, download and upload with progress and resume) with the GPUI spike up front. M2 is the Companion App (Pairing, the WebSocket, browsing Device Storage, Transfers over HTTP, mDNS). M3 is Offers, the Change Permission switch, and polish (Properties, drag-and-drop, "Send file…").
 - Risks to spike early: GPUI on Windows with pinned dependencies; Android cleartext opt-in, a foreground service with Wi-Fi and wake locks so Transfers survive screen lock, mDNS reliability, and the "All files access" grant flow; the Windows Firewall prompt on first Start.
 - ADR candidates not yet written: plain HTTP in v1; the Host as the only server with an outbound Companion App; GPUI instead of Tauri.

@@ -48,9 +48,21 @@ _Avoid_: Login, connection
 A Device joining the Host for the first time, by scanning the QR code or opening the URL.
 _Avoid_: Connecting, registration
 
+**Pairing Token**:
+The single-use, short-lived secret in the QR code that admits a Device when a password is set.
+_Avoid_: Pair code, invite, join token
+
+**Device Token**:
+The long-lived secret the Companion App stores after its first Pairing, so a later Session needs no Approval.
+_Avoid_: API key, auth token
+
 **Approval**:
 The Host user's explicit consent to admit a new Device when no password is set.
 _Avoid_: Confirmation, permission
+
+**Progress Feed**:
+The Host-driven stream of Transfer and Offer state a client follows, carrying no file bytes.
+_Avoid_: Event log, updates, notifications
 
 **Transfer**:
 One file moving between Host and Device in a single direction, with progress the user can watch.

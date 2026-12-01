@@ -1,6 +1,6 @@
 # Agent guide
 
-Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Approval, Transfer, Folder Transfer, Partial, Explorer). The spec is `docs/spec.md`; decisions are in `docs/adr/`.
+Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed). The spec is `docs/spec.md`; the network contract is `docs/host-api.md`; decisions are in `docs/adr/`.
 
 ## Architecture rules
 
@@ -21,8 +21,7 @@ Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, 
 
 ## Not decided yet
 
-- The HTTP/JSON route shapes and WebSocket message types.
-- Whether the proposed test seams are accepted (the spec marks them as pending).
+- Whether GPUI passes its spike; Tauri v2 stays the fallback (ADR 0003).
 
 ## Agent skills
 
