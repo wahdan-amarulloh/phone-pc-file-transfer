@@ -6,9 +6,50 @@
 
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::{
-    div, px, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Window,
+    div, px, rgba, App, AppContext as _, Context, Div, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
+
+/// The payload carried while a row is dragged. Names the file being moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraggedFile {
+    /// The file the drag started on.
+    pub name: SharedString,
+}
+
+/// The pane a drop landed on. The spike has a single destination, the Drop
+/// target pane on the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropPane {
+    /// The Drop target pane.
+    Target,
+}
+
+/// The outcome of a drop: which file landed on which pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropReport {
+    /// The file that was dropped.
+    pub file: SharedString,
+    /// The pane that accepted it.
+    pub target: DropPane,
+}
+
+/// The little card that follows the cursor while a row is dragged.
+struct DragPreview {
+    name: SharedString,
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded_md()
+            .bg(rgba(0x3b82f6cc))
+            .child(self.name.clone())
+    }
+}
 
 /// Lock state of a sample row. `Locked` rows will have Delete disabled once the
 /// Explorer grows actions; the spike only proves the shape renders.
@@ -107,6 +148,68 @@ impl Render for ExplorerPane {
     }
 }
 
+/// The spike's window: the Explorer pane beside the Drop target pane, holding
+/// the report of the last drop so a headless test can assert it.
+pub struct SpikeWorkspace {
+    explorer: Entity<ExplorerPane>,
+    last_drop: Option<DropReport>,
+}
+
+impl SpikeWorkspace {
+    /// Build the workspace, constructing its Explorer pane against the window.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let explorer = cx.new(|cx| ExplorerPane::new(window, cx));
+        Self {
+            explorer,
+            last_drop: None,
+        }
+    }
+
+    /// The report of the most recent drop, if any file has been dropped on the
+    /// Drop target pane.
+    pub fn last_drop(&self) -> Option<&DropReport> {
+        self.last_drop.as_ref()
+    }
+}
+
+impl Render for SpikeWorkspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let report = match &self.last_drop {
+            Some(report) => format!("Dropped {} on the Drop target pane", report.file),
+            None => "Nothing dropped yet".to_string(),
+        };
+        div()
+            .flex()
+            .size_full()
+            .child(div().flex_1().h_full().child(self.explorer.clone()))
+            .child(
+                div()
+                    .id("drop-target")
+                    .w(px(320.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .border_l_1()
+                    .border_color(rgba(0xffffff22))
+                    .drag_over::<DraggedFile>(|style, _, _, _| {
+                        style.bg(rgba(0x3b82f633)).border_color(rgba(0x3b82f6cc))
+                    })
+                    .on_drop(cx.listener(|this, file: &DraggedFile, _window, cx| {
+                        this.last_drop = Some(DropReport {
+                            file: file.name.clone(),
+                            target: DropPane::Target,
+                        });
+                        cx.notify();
+                    }))
+                    .test_support()
+                    .child("Drop target pane")
+                    .child(report),
+            )
+    }
+}
+
 impl TableDelegate for ExplorerDelegate {
     fn columns_count(&self, _: &App) -> usize {
         3
@@ -152,6 +255,28 @@ impl TableDelegate for ExplorerDelegate {
             _ => row.lock_label().to_string(),
         }
     }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let mut row = div().id(("row", row_ix));
+        if let Some(explorer_row) = self.rows.get(row_ix) {
+            row = row.on_drag(
+                DraggedFile {
+                    name: SharedString::from(explorer_row.name),
+                },
+                |file: &DraggedFile, _offset, _window, cx| {
+                    cx.new(|_| DragPreview {
+                        name: file.name.clone(),
+                    })
+                },
+            );
+        }
+        row
+    }
 }
 
 #[cfg(test)]
@@ -195,5 +320,63 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_row_onto_the_target_pane_reports_the_file_and_destination(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+
+        let (window, workspace) = open_workspace(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag_to(("row", 0usize), "drop-target", cx);
+
+            workspace.update(cx, |workspace, _| {
+                let report = workspace
+                    .last_drop()
+                    .expect("dropping on the target pane reports the file");
+                assert_eq!(report.file.as_ref(), "holiday-photo.jpg");
+                assert_eq!(report.target, DropPane::Target);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dropping_a_row_outside_the_target_pane_reports_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let (window, workspace) = open_workspace(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.drag_to(("row", 0usize), ("row", 2usize), cx);
+
+            workspace.update(cx, |workspace, _| {
+                assert!(
+                    workspace.last_drop().is_none(),
+                    "a drop off the target pane must report nothing"
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    /// Opens the spike's two-pane workspace and returns its window and entity.
+    fn open_workspace(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<SpikeWorkspace>) {
+        let mut workspace = None;
+        let build = |window: &mut Window, cx: &mut Context<Root>| {
+            let view = cx.new(|cx| SpikeWorkspace::new(window, cx));
+            workspace = Some(view.clone());
+            Root::new(view, window, cx)
+        };
+        let window = cx.open_window(size(px(900.), px(600.)), build);
+        let workspace = workspace.expect("the window ran its builder");
+        (window.into(), workspace)
     }
 }

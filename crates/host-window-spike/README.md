@@ -9,15 +9,21 @@ Host window on Windows? It is not production code and is not part of M1.
 cargo run -p host-window-spike
 ```
 
-This opens a single Windows window showing the Explorer pane as a Table with a
-header and four sample rows. The rows are deliberately misleading shapes — an
-unlocked file, a locked one (Delete will be disabled later), and two plain
-ones — so later slices can build actions against realistic data.
+This opens a single Windows window with two panes. The left pane is the
+Explorer as a Table with a header and four sample rows. The right pane is the
+Drop target pane. The rows are deliberately misleading shapes — an unlocked
+file, a locked one (Delete will be disabled later), and two plain ones — so
+later slices can build actions against realistic data.
+
+Drag a row from the Explorer onto the Drop target pane to see the drop
+reported. Hovering a dragged row over the target highlights it.
 
 ## Tests
 
-The headless test opens the view, renders a frame, and asserts the delegate
-reports four rows and that a known row is present:
+The headless tests open the view, render frames, and assert the delegate
+reports four rows, that a known row is present, and that dragging a row onto
+the Drop target pane reports the file and the destination while dropping it
+elsewhere reports nothing:
 
 ```sh
 cargo test -p host-window-spike

@@ -1,9 +1,10 @@
-//! Opens a real Windows window showing the Explorer pane as a Table.
+//! Opens a real Windows window with the Explorer pane beside the Drop target
+//! pane, so a row can be dragged from one to the other.
 
 use gpui_kit::{
     px, size, AppContext as _, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions,
 };
-use host_window_spike::ExplorerPane;
+use host_window_spike::SpikeWorkspace;
 
 fn main() {
     gpui_kit::application()
@@ -12,7 +13,7 @@ fn main() {
             gpui_kit::init(cx);
             let options = explorer_window_options(cx);
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ExplorerPane::new(window, cx))
+                cx.new(|cx| SpikeWorkspace::new(window, cx))
             })
             .detach_and_log_err(cx);
         });
