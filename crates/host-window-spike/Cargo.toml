@@ -1,0 +1,13 @@
+# Throwaway spike for issue #2: prove GPUI can carry the Host window.
+# See docs/roadmap.md "Before M1" item 2. If the spike fails, this crate is removed.
+[package]
+name = "host-window-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gpui-kit = "=0.13.0"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }
