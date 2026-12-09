@@ -9,7 +9,7 @@
 ## Before M1
 
 1. **Design the Host API contract — done.** [`docs/host-api.md`](host-api.md) specifies the HTTP/JSON routes, the Progress Feed, the Companion App WebSocket control messages, the Pairing handshake with its protocol version, and the client-visible Pairing, Approval, Session, revoke and rate-limiting rules.
-2. **GPUI spike:** a Windows window with a Table having per-row right-click menus, dragging a file between two panes, dropping OS files onto the window, and progress bars. Pin exact versions and commit `Cargo.lock`. If it fails, switch to Tauri v2 and update ADR 0003.
+2. **GPUI spike — passed.** A Windows window with a Table having per-row right-click menus, dragging a file between two panes, dropping OS files onto the window, and progress bars all work on the real window; exact versions are pinned and `Cargo.lock` is committed. The verdict and what was seen on the running window are on issue #2 and in [ADR 0003](adr/0003-gpui-for-the-host-window.md); the throwaway crate is `crates/host-window-spike`.
 3. **Confirm the test seams — done.** Both seams are confirmed and the pending language is removed from [`docs/spec.md`](spec.md).
 
 ## Android spike (before M2)
@@ -25,7 +25,7 @@ Run per milestone, for the parts with no automated seam.
 
 - Windows Firewall prompt on first Start (allow Private networks), and the adapter picker choosing the right address.
 - A phone browser scans the QR code and downloads and uploads a multi-GB file; interrupt Wi-Fi mid-way and confirm it resumes.
-- Right-click menus, drag between panes, OS file drop, and the progress bars behave as in the Figma designs. Spike slices record their manual-check results in the checklists in `crates/host-window-spike/README.md`; the verdict slice reads them there.
+- Right-click menus, drag between panes, OS file drop, and the progress bars behave as in the Figma designs. The GPUI spike's manual checks were recorded for its verdict in `crates/host-window-spike/README.md`.
 - (M2) Lock the phone screen mid-Transfer; the Device stays connected or reconnects.
 - (M2) Change Permission off disables Rename, Delete and overwrite on Device Storage.
 

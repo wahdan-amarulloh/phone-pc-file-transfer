@@ -25,7 +25,7 @@ Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, 
 
 ## Not decided yet
 
-- Whether GPUI passes its spike; Tauri v2 stays the fallback (ADR 0003).
+- Nothing outstanding: the GPUI spike passed on Windows (ADR 0003), so GPUI carries the Host window; Tauri v2 stays the documented fallback.
 
 ## Agent skills
 

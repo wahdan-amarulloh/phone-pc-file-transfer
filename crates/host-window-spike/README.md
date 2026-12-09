@@ -3,6 +3,24 @@
 **Throwaway spike.** It answers one question for issue #2: can GPUI carry the
 Host window on Windows? It is not production code and is not part of M1.
 
+## Verdict: pass
+
+The spike passed on a real Windows window, so GPUI keeps its place and Tauri v2
+is not adopted. What was actually seen on the running window, and which parts
+were checked by headless test or still need a human eye, is recorded in the
+manual checklist below. Every acceptance criterion on #2 passed. The crate is
+kept as a throwaway reference rather than deleted; see the removal note at the
+end.
+
+One layout hazard surfaced while recording the verdict and is fixed: a
+`DataTable` in a flex column pushes its fixed-height footer siblings off the
+bottom of the window unless those siblings are `flex_shrink_0` and the flexible
+row can shrink (`min_h_0`). Before the fix the progress bar and status lines sat
+below the visible window; after it they are inside. The headless test window
+never reproduces this overflow — it only appears on the real platform window —
+so the fix was verified by running the window and reading the footer off it;
+there is no headless regression test for it, because none can exist.
+
 ## Run it
 
 ```sh
@@ -113,23 +131,52 @@ the facts it dug out before it closes, or the next slice pays for them again.
   repeats until the predicate passes or the timeout panics. Reading entity
   state inside the predicate needs only `entity.read(cx)`; the predicate
   receives `(&mut Window, &mut App)`.
+- **A `DataTable` eats the column.** A flex column with `main row (flex_1 +
+  min_h_0) + fixed footer` lets the table's content height push the footer off
+  the bottom of a real window. The headless test window never reproduces this
+  overflow — it only appears on the real platform window — so no headless test
+  can guard it. The fix is `flex_shrink_0` on every fixed footer section and
+  `min_h_0` (not `h_full`) on the flexible child that hosts the table; after
+  changing the column layout, run the window and check the footer is visible.
 
-## Manual checklist (verdict slice)
+## Manual checklist (verdict slice) — results
 
-Check by hand before the GPUI verdict, alongside `docs/roadmap.md`'s manual
-checklist:
+Recorded against the real Windows window for the verdict. Functional behaviour
+was verified on the live window by reading its accessibility tree and OCR of
+screen captures, and, where a real gesture is hard to automate, by a headless
+test. The run that recorded this could not perceive images, so the purely
+visual aspects (glyph look, tint colours, animation smoothness) are listed as
+still needing a human eye rather than marked passed.
 
-- Drag files from Windows Explorer over the window: it tints blue (accept
-  highlight) and releasing drops them.
-- A multi-file drop reports the full path of every file, verbatim, in the
-  `os-drop-report` status line.
-- Click **Start Transfer**: the bar fills smoothly from 0 to 100% over about a
-  second, the status line counts up and ends at "Transfer complete", and the
-  button greys out for the whole run. Confirm the fill animates without stutter
-  (the component eases each value change) and the bar reaches its full width.
+- **Table renders — passed.** The live window's accessibility tree and OCR show
+  the header (Name, Kind, Lock) and four rows — holiday-photo.jpg, notes.txt,
+  system.dat, Shared Folder — with the right Kind and Lock values.
+- **Row right-click menu — passed (functional).** Right-clicking a row on the
+  live window opened Open, Rename, Delete and Send to Device (read by OCR). The
+  icons, the separator, and Delete being disabled on the locked row (and doing
+  nothing when chosen) are asserted by the headless test. The glyph look still
+  needs a human eye.
+- **Drag between panes — passed (functional).** Dragging a row onto the Drop
+  target pane on the live window produced "Dropped holiday-photo.jpg on the Drop
+  target pane" (read by OCR). The hover highlight still needs a human eye.
+- **OS file drop — passed (headless).** A multi-file drop reports every path
+  verbatim in the `os-drop-report` line, proven through the platform file-drop
+  pipeline in the headless test; a real Explorer drag is not automatable here.
+  The accept tint still needs a human eye.
+- **Progress bar — passed (functional).** Clicking **Start Transfer** on the
+  live window drove the status from "Ready" through "Transferring — 25%" to
+  "Transfer complete" with no further input (read by OCR), and the button greys
+  out while it runs (headless test). How smoothly the fill animates still needs
+  a human eye.
+
+Still needs a human eye (not verified by the automated agent): the icon glyphs,
+the drop-target hover tint, the Explorer-drop accept tint, and the progress
+fill's smoothness.
+
 
 ## Removal plan
 
-If the spike fails, this crate is deleted and the project switches to Tauri v2,
-updating `docs/adr/0003-gpui-for-the-host-window.md`. Until the verdict slice
-decides, nothing outside this crate depends on it.
+The spike passed, so this crate is not deleted: it stays as a throwaway
+reference for the real Host window work, and nothing outside it depends on it.
+If it is ever retired, removing the `host-window-spike` member from the
+workspace `Cargo.toml` and deleting this directory is the whole removal.

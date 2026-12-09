@@ -300,7 +300,10 @@ impl ExplorerPane {
 
 impl Render for ExplorerPane {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(DataTable::new(&self.table))
+        div()
+            .size_full()
+            .min_h_0()
+            .child(DataTable::new(&self.table))
     }
 }
 
@@ -420,7 +423,7 @@ impl Render for SpikeWorkspace {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(div().flex_1().h_full().child(self.explorer.clone()))
+                    .child(div().flex_1().min_h_0().child(self.explorer.clone()))
                     .child(
                         div()
                             .id("drop-target")
@@ -452,6 +455,7 @@ impl Render for SpikeWorkspace {
                     .id("command-report")
                     .w_full()
                     .h(px(32.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .px(px(8.))
@@ -465,6 +469,7 @@ impl Render for SpikeWorkspace {
                     .id("os-drop-report")
                     .w_full()
                     .h(px(48.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .px(px(8.))
@@ -478,6 +483,7 @@ impl Render for SpikeWorkspace {
                     .id("transfer-section")
                     .w_full()
                     .h(px(64.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.))
