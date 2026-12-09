@@ -8,10 +8,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::{
-    div, px, rgba, App, AppContext as _, Context, Div, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    div, px, rgba, App, AppContext as _, Context, Div, Entity, ExternalPaths,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
+use std::path::PathBuf;
 
 /// The payload carried while a row is dragged. Names the file being moved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +36,18 @@ pub struct DropReport {
     pub file: SharedString,
     /// The pane that accepted it.
     pub target: DropPane,
+}
+
+/// The paths the operating system handed to the window when files were dropped
+/// on it from outside the app, such as from Windows Explorer.
+///
+/// This is the OS-level drop path, distinct from the in-app drag a row starts.
+/// Paths are kept as the platform delivered them, at full length, so the window
+/// can report them verbatim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsFileDropReport {
+    /// Every path in the drop, in the order the platform reported them.
+    pub paths: Vec<PathBuf>,
 }
 
 /// The little card that follows the cursor while a row is dragged.
@@ -232,6 +245,7 @@ impl Render for ExplorerPane {
 pub struct SpikeWorkspace {
     explorer: Entity<ExplorerPane>,
     last_drop: Option<DropReport>,
+    last_os_drop: Option<OsFileDropReport>,
 }
 
 impl SpikeWorkspace {
@@ -241,6 +255,7 @@ impl SpikeWorkspace {
         Self {
             explorer,
             last_drop: None,
+            last_os_drop: None,
         }
     }
 
@@ -248,6 +263,12 @@ impl SpikeWorkspace {
     /// Drop target pane.
     pub fn last_drop(&self) -> Option<&DropReport> {
         self.last_drop.as_ref()
+    }
+
+    /// The paths reported by the most recent OS file drop, if any files have
+    /// been dragged onto the window from outside the app.
+    pub fn last_os_drop(&self) -> Option<&OsFileDropReport> {
+        self.last_os_drop.as_ref()
     }
 
     /// The command most recently chosen from a row menu, if any.
@@ -266,10 +287,27 @@ impl Render for SpikeWorkspace {
             Some(report) => format!("{} {}", report.command.label(), report.file),
             None => "No command chosen yet".to_string(),
         };
+        let os_drop = match &self.last_os_drop {
+            Some(report) => report
+                .paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            None => "Nothing dropped from Explorer yet".to_string(),
+        };
         div()
+            .id("window-drop-zone")
             .flex()
             .flex_col()
             .size_full()
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgba(0x3b82f622)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.last_os_drop = Some(OsFileDropReport {
+                    paths: paths.paths().to_vec(),
+                });
+                cx.notify();
+            }))
             .child(
                 div()
                     .flex()
@@ -314,6 +352,19 @@ impl Render for SpikeWorkspace {
                     .border_color(rgba(0xffffff22))
                     .test_support()
                     .child(command),
+            )
+            .child(
+                div()
+                    .id("os-drop-report")
+                    .w_full()
+                    .h(px(48.))
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .border_t_1()
+                    .border_color(rgba(0xffffff22))
+                    .test_support()
+                    .child(os_drop),
             )
     }
 }
@@ -441,7 +492,10 @@ impl TableDelegate for ExplorerDelegate {
 mod tests {
     use super::*;
     use gpui_kit::test::TestWindowExt as _;
-    use gpui_kit::{base::Root, px, size, TestAppContext};
+    use gpui_kit::{
+        base::Root, point, px, size, ExternalPaths, FileDropEvent, InputEvent as _, TestAppContext,
+    };
+    use std::path::PathBuf;
 
     #[gpui_kit::test]
     fn explorer_table_reports_the_sample_rows(cx: &mut TestAppContext) {
@@ -634,6 +688,73 @@ mod tests {
             );
             assert_eq!(report.file.as_ref(), "system.dat");
         });
+    }
+
+    #[gpui_kit::test]
+    fn dropping_explorer_files_on_the_window_reports_every_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let (window, workspace) = open_workspace(cx);
+
+        let first = PathBuf::from(r"C:\Users\me\Pictures\holiday photo.jpg");
+        let second = PathBuf::from(r"D:\Shared Folder\report final.pdf");
+
+        cx.update_window(window, |_, window, cx| {
+            dispatch_os_file_drop(window, cx, vec![first.clone(), second.clone()], true);
+        })
+        .unwrap();
+
+        workspace.update(cx, |workspace, _| {
+            let report = workspace
+                .last_os_drop()
+                .expect("dropping Explorer files on the window reports their paths");
+            assert_eq!(
+                report.paths,
+                vec![first, second],
+                "every path in a multi-file drop is reported verbatim"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dropping_files_outside_a_submit_reports_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let (window, workspace) = open_workspace(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            dispatch_os_file_drop(window, cx, vec![PathBuf::from(r"C:\t\touched.txt")], false);
+        })
+        .unwrap();
+
+        workspace.update(cx, |workspace, _| {
+            assert!(
+                workspace.last_os_drop().is_none(),
+                "a drag that leaves the window without a Submit must report no drop"
+            );
+        });
+    }
+
+    /// Drives the platform file-drop pipeline headlessly: Entered at a position
+    /// inside the window, then either a Submit (released) or an Exited (left
+    /// without dropping). `paths` is handed over the way Explorer hands them.
+    fn dispatch_os_file_drop(window: &mut Window, cx: &mut App, paths: Vec<PathBuf>, submit: bool) {
+        window.render_frame(cx);
+        let position = point(px(120.), px(120.));
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(paths.into()),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+        if submit {
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        }
+        window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+        window.dispatch_event(FileDropEvent::Ended.to_platform_input(), cx);
     }
 
     /// Opens the spike's two-pane workspace and returns its window and entity.

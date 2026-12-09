@@ -18,6 +18,11 @@ later slices can build actions against realistic data.
 Drag a row from the Explorer onto the Drop target pane to see the drop
 reported. Hovering a dragged row over the target highlights it.
 
+Drag files from Windows Explorer onto the window to see them accepted: the
+window tints blue while a platform file drag hovers over it, and releasing
+reports every dropped path at full length in the status line. The whole window
+accepts the drop, so a file released over either pane is reported.
+
 Right-click a row to open its menu: Open and Rename carry icons, a separator
 splits them from Delete and Send to Device, and a disabled item cannot be
 chosen. Delete is disabled on the locked row; Send to Device is always disabled
@@ -29,8 +34,10 @@ file it ran on in the status line at the bottom of the window.
 The headless tests open the view, render frames, and assert the delegate
 reports four rows, that a known row is present, that dragging a row onto the
 Drop target pane reports the file and the destination while dropping it
-elsewhere reports nothing, and that the row menu reports the chosen command's
-file (and that choosing Delete on the locked row reports nothing):
+elsewhere reports nothing, that the row menu reports the chosen command's
+file (and that choosing Delete on the locked row reports nothing), and that an
+OS file drop onto the window reports every path in a multi-file drop verbatim
+while a drag that leaves without a Submit reports nothing:
 
 ```sh
 cargo test -p host-window-spike
@@ -64,11 +71,30 @@ spike slice, so #32, #33 and #34 don't pay for them again.
   its UI (the popup menu) after `cx.run_until_parked()`. Every later read or
   interaction needs a fresh `window.render_frame(cx)` inside
   `cx.update_window(..)` first, then `window.find(..)` / `window.within("popup-menu")`.
+- **OS file drop.** GPUI's platform turns a Windows Explorer drag into an
+  internal drag carrying `ExternalPaths`, so the same `drag_over` / `on_drop`
+  seam serves it: bind `.drag_over::<ExternalPaths>(..)` for the accept
+  highlight and `.on_drop(cx.listener(|this, paths: &ExternalPaths, ..| ..))`
+  to read `paths.paths()`. The drop fires only on a `Submit`; a drag that only
+  `Entered` then `Exited` reports nothing. The budget hint is `FileDropEvent`
+  with `Entered { position, paths }` / `Submit { position }` / `Exited` /
+  `Ended`, each `.to_platform_input()`.
 - **Test-support ids.** Rows are found as `("row", row_ix)` (the id set in
   `render_tr`); the drop target and menu carry the ids `"drop-target"` and
   `"popup-menu"`. Any element you want to find needs `.test_support()` on its
   div. Menu items are addressed by index inside the menu, and a separator
-  occupies an index and is inert.
+  occupies an index and is inert. The OS-drop zone is `"window-drop-zone"`;
+  reporting it is covered by `SpikeWorkspace::last_os_drop()`.
+
+## Manual checklist (verdict slice)
+
+Check by hand before the GPUI verdict, alongside `docs/roadmap.md`'s manual
+checklist:
+
+- Drag files from Windows Explorer over the window: it tints blue (accept
+  highlight) and releasing drops them.
+- A multi-file drop reports the full path of every file, verbatim, in the
+  `os-drop-report` status line.
 
 ## Removal plan
 
