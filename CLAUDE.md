@@ -1,6 +1,6 @@
 # Agent guide
 
-Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed). The spec is `docs/spec.md`; the network contract is `docs/host-api.md`; decisions are in `docs/adr/`.
+Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, Web Client, Device Storage, Shared Folder, Offer, Receive Folder, Change Permission, Session, Pairing, Pairing Token, Device Token, Approval, Transfer, Folder Transfer, Partial, Explorer, Progress Feed). The spec is `docs/spec.md`; the network contract is `docs/host-api.md`; decisions are in `docs/adr/`. The Host window design is `docs/design/README.md`, with the color tokens in `docs/design/tokens.json`; any Host window UI work follows it (layout, component inventory, unbuilt-state specs), and `crates/host-window-spike` is a throwaway reference, not a design source.
 
 ## Architecture rules
 

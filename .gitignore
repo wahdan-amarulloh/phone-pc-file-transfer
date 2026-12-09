@@ -14,3 +14,6 @@ local.properties
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Agent scratch space (breakdown sub-tickets before they become GitHub issues)
+.scratch/
