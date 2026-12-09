@@ -12,18 +12,25 @@ cargo run -p host-window-spike
 This opens a single Windows window with two panes. The left pane is the
 Explorer as a Table with a header and four sample rows. The right pane is the
 Drop target pane. The rows are deliberately misleading shapes — an unlocked
-file, a locked one (Delete will be disabled later), and two plain ones — so
+file, a locked one (Delete disabled in its row menu), and two plain ones — so
 later slices can build actions against realistic data.
 
 Drag a row from the Explorer onto the Drop target pane to see the drop
 reported. Hovering a dragged row over the target highlights it.
 
+Right-click a row to open its menu: Open and Rename carry icons, a separator
+splits them from Delete and Send to Device, and a disabled item cannot be
+chosen. Delete is disabled on the locked row; Send to Device is always disabled
+because the spike has no Device. Choosing a command reports the command and the
+file it ran on in the status line at the bottom of the window.
+
 ## Tests
 
 The headless tests open the view, render frames, and assert the delegate
-reports four rows, that a known row is present, and that dragging a row onto
-the Drop target pane reports the file and the destination while dropping it
-elsewhere reports nothing:
+reports four rows, that a known row is present, that dragging a row onto the
+Drop target pane reports the file and the destination while dropping it
+elsewhere reports nothing, and that the row menu reports the chosen command's
+file (and that choosing Delete on the locked row reports nothing):
 
 ```sh
 cargo test -p host-window-spike
