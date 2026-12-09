@@ -3490,6 +3490,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "host-window"
+version = "0.1.0"
+dependencies = [
+ "gpui-kit",
+ "host-core",
+ "tokio",
+]
+
+[[package]]
 name = "host-window-spike"
 version = "0.1.0"
 dependencies = [

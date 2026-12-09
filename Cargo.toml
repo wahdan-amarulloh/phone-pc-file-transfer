@@ -1,4 +1,7 @@
-# The Host window crate (GPUI) is added after the GPUI spike; see docs/roadmap.md.
 [workspace]
 resolver = "2"
-members = ["crates/host-core", "crates/host-window-spike"]
+members = [
+    "crates/host-core",
+    "crates/host-window",
+    "crates/host-window-spike",
+]

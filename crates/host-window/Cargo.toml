@@ -1,0 +1,17 @@
+[package]
+name = "host-window"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+host-core = { path = "../host-core" }
+# GPUI-related dependencies are pinned to exact versions, with Cargo.lock
+# committed (ADR 0003). The same pin style as crates/host-window-spike.
+gpui-kit = "=0.13.0"
+# The Host's own runtime: the GPUI executor and the server runtime stay
+# separate (ADR 0005). Pinned like the Host core's tokio.
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "fs", "io-util", "time", "sync"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }

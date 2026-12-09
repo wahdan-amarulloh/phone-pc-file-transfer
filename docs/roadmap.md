@@ -24,6 +24,7 @@
 Run per milestone, for the parts with no automated seam.
 
 - Windows Firewall prompt on first Start (allow Private networks), and the adapter picker choosing the right address.
+- (M1, #38) Quit on close: closing the Host window exits the process, and a running Host is stopped and its port released. Checked on the running window by closing it and confirming the process exited and the Host URL stopped answering; no Start button exists yet, so a scratch build that started the Host at boot stood in for a running Host.
 - A phone browser scans the QR code and downloads and uploads a multi-GB file; interrupt Wi-Fi mid-way and confirm it resumes.
 - Right-click menus, drag between panes, OS file drop, and the progress bars behave as in the Figma designs. The GPUI spike's manual checks were recorded for its verdict in `crates/host-window-spike/README.md`.
 - (M2) Lock the phone screen mid-Transfer; the Device stays connected or reconnects.
