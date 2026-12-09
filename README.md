@@ -9,7 +9,7 @@ Start the Host, press Start, and it shows a URL and a QR code. A phone opens the
 Design phase. There is no application code yet.
 
 - Spec: [`docs/spec.md`](docs/spec.md) (79 user stories, implementation and testing decisions)
-- Glossary: [`CLAUDE.md`](CLAUDE.md)
+- Glossary: [`CONTEXT.md`](CONTEXT.md)
 - Decisions: [`docs/adr/`](docs/adr/) (plain HTTP in v1, Host-only server, GPUI)
 - UI design in Figma: 4 screens and a component library built, 6 states still to build. See [`docs/design/README.md`](docs/design/README.md)
 - Plan: [`docs/roadmap.md`](docs/roadmap.md)
@@ -31,8 +31,10 @@ The Host is the only server. Clients connect inward; the phone exposes nothing. 
 ## Repository layout
 
 ```
-CLAUDE.md            domain glossary
+CONTEXT.md            domain glossary
 CLAUDE.md             rules for coding agents
+justfile              the `just check` guardrail (fmt, clippy, tests)
+.githooks/            pre-commit hook that runs `just check`
 docs/spec.md          the spec
 docs/roadmap.md       milestones, spikes, checklists, open decisions
 docs/adr/             architecture decision records
@@ -47,5 +49,8 @@ web-client/           plain HTML + JS Web Client (not created yet; notes only)
 
 1. Run the GPUI spike described in [`docs/roadmap.md`](docs/roadmap.md).
 2. Build M1 against the contract in [`docs/host-api.md`](docs/host-api.md).
+
+Run `just check` before committing (formatting, clippy, tests). To enable the
+pre-commit hook once per clone: `git config core.hooksPath .githooks`.
 
 The Rust skeleton was written without a toolchain available, so run `cargo test` once to confirm it builds.

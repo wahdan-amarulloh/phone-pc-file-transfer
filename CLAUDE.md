@@ -19,6 +19,12 @@ Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, 
 - Seam 2: the Companion App's protocol client (Dart), against a headless Host core.
 - The GPUI window, the Web Client page, and Android-specific behavior are covered by spikes and manual checklists in `docs/roadmap.md`.
 
+## Guardrails
+
+- Run `just check` before committing. It runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+- CI runs the same `just check` on Windows (see `.github/workflows/ci.yml`).
+- Enable the pre-commit hook once per clone: `git config core.hooksPath .githooks`.
+
 ## Not decided yet
 
 - Whether GPUI passes its spike; Tauri v2 stays the fallback (ADR 0003).
@@ -35,4 +41,4 @@ Default five roles: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-
 
 ### Domain docs
 
-Single-context. The glossary is `CLAUDE.md` at the repo root; decisions are in `docs/adr/`. See `docs/agents/domain.md`.
+Single-context. The glossary is `CONTEXT.md` at the repo root; decisions are in `docs/adr/`. See `docs/agents/domain.md`.

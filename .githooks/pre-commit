@@ -1,0 +1,7 @@
+#!/bin/sh
+# Enable once per clone: git config core.hooksPath .githooks
+if ! command -v just >/dev/null 2>&1; then
+  echo "pre-commit: 'just' is not installed; skipping checks (install: cargo install just)"
+  exit 0
+fi
+just check

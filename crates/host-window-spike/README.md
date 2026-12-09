@@ -43,6 +43,33 @@ the GPUI crates it pulls in are pinned through the committed workspace
 `Cargo.lock`. GPUI ships no semver promise, so a moving version could break the
 window between runs.
 
+## GPUI Kit notes
+
+Facts that cost registry excavation to learn. Read this before starting a
+spike slice, so #32, #33 and #34 don't pay for them again.
+
+- **Assets.** A real window must register the asset bundle before opening
+  anything: `gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| { gpui_kit::init(cx); ... })`.
+  Without `AllAssets`, icons and the theme's embedded assets don't resolve.
+  Headless tests need only `cx.update(gpui_kit::init)`.
+- **Context-menu seam.** A row's right-click menu is built in
+  `TableDelegate::context_menu(row_ix, menu, window, cx) -> PopupMenu`. Capture
+  the table entity with `cx.entity()` before building items, then build each
+  item with `PopupMenuItem::new(label).icon(IconName::..).disabled(..).danger().on_click(..)`;
+  in the handler, record into the delegate with `table.update(cx, |table, cx| { table.delegate_mut()..; cx.notify(); })`
+  and call `window.refresh()`. The row's own state decides per-item
+  enablement, so a locked row can disable Delete while others keep it.
+- **The `run_until_parked` + frame dance.** In a `#[gpui_kit::test]`, an
+  input event (`window.right_click(..)`, `window.drag_to(..)`) only produces
+  its UI (the popup menu) after `cx.run_until_parked()`. Every later read or
+  interaction needs a fresh `window.render_frame(cx)` inside
+  `cx.update_window(..)` first, then `window.find(..)` / `window.within("popup-menu")`.
+- **Test-support ids.** Rows are found as `("row", row_ix)` (the id set in
+  `render_tr`); the drop target and menu carry the ids `"drop-target"` and
+  `"popup-menu"`. Any element you want to find needs `.test_support()` on its
+  div. Menu items are addressed by index inside the menu, and a separator
+  occupies an index and is inert.
+
 ## Removal plan
 
 If the spike fails, this crate is deleted and the project switches to Tauri v2,
