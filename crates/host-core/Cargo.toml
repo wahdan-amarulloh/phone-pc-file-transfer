@@ -7,3 +7,11 @@ publish = false
 [dependencies]
 axum = { version = "=0.8.9", features = ["ws"] }
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "fs", "io-util", "time", "sync"] }
+
+# Dev-only: the seam-1 harness drives the network face like a Web Client
+# (an HTTP client with a cookie jar) and needs temporary folders. These are
+# not window-toolkit dependencies; the guardrail test (tests/guardrail.rs)
+# checks only the [dependencies] section above.
+[dev-dependencies]
+reqwest = { version = "=0.12.24", default-features = false, features = ["cookies"] }
+tempfile = "=3.27.0"
