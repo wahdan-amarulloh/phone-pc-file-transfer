@@ -53,7 +53,8 @@ window between runs.
 ## GPUI Kit notes
 
 Facts that cost registry excavation to learn. Read this before starting a
-spike slice, so #32, #33 and #34 don't pay for them again.
+spike slice, so #32, #33 and #34 don't pay for them again. Every slice appends
+the facts it dug out before it closes, or the next slice pays for them again.
 
 - **Assets.** A real window must register the asset bundle before opening
   anything: `gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx| { gpui_kit::init(cx); ... })`.

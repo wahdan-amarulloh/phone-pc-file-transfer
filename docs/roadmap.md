@@ -25,7 +25,7 @@ Run per milestone, for the parts with no automated seam.
 
 - Windows Firewall prompt on first Start (allow Private networks), and the adapter picker choosing the right address.
 - A phone browser scans the QR code and downloads and uploads a multi-GB file; interrupt Wi-Fi mid-way and confirm it resumes.
-- Right-click menus, drag between panes, OS file drop, and the progress bars behave as in the Figma designs.
+- Right-click menus, drag between panes, OS file drop, and the progress bars behave as in the Figma designs. Spike slices record their manual-check results in the checklists in `crates/host-window-spike/README.md`; the verdict slice reads them there.
 - (M2) Lock the phone screen mid-Transfer; the Device stays connected or reconnects.
 - (M2) Change Permission off disables Rename, Delete and overwrite on Device Storage.
 

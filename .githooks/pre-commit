@@ -1,7 +1,11 @@
 #!/bin/sh
 # Enable once per clone: git config core.hooksPath .githooks
-if ! command -v just >/dev/null 2>&1; then
-  echo "pre-commit: 'just' is not installed; skipping checks (install: cargo install just)"
-  exit 0
+# Runs `just check` when `just` is installed, else the same checks directly, so
+# a clone without `just` still guards its commits instead of silently skipping.
+if command -v just >/dev/null 2>&1; then
+  exec just check
 fi
-just check
+echo "pre-commit: 'just' not found; running cargo checks directly (install: cargo install just)"
+cargo fmt --all --check || exit 1
+cargo clippy --workspace --all-targets -- -D warnings || exit 1
+cargo test --workspace || exit 1

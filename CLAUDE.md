@@ -21,9 +21,7 @@ Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, 
 
 ## Guardrails
 
-- Run `just check` before committing. It runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
-- CI runs the same `just check` on Windows (see `.github/workflows/ci.yml`).
-- Enable the pre-commit hook once per clone: `git config core.hooksPath .githooks`.
+- `just check` runs fmt, clippy and tests. The pre-commit hook and CI (`.github/workflows/ci.yml`) both run it; enable the hook once per clone with `git config core.hooksPath .githooks`. Without `just` the hook runs the same cargo checks directly.
 
 ## Not decided yet
 
