@@ -12,6 +12,9 @@
 /// Bump it on any incompatible change to the control or byte-moving protocol.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// The router type behind the network face; the stack choice is recorded in ADR 0005.
+pub type HttpRouter = axum::Router;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19,5 +22,17 @@ mod tests {
     #[test]
     fn protocol_version_starts_at_one() {
         assert_eq!(PROTOCOL_VERSION, 1);
+    }
+
+    #[test]
+    fn http_stack_compiles() {
+        use axum::{extract::ws::WebSocketUpgrade, response::Response, routing::get, Router};
+
+        async fn ws_upgrade(ws: WebSocketUpgrade) -> Response {
+            ws.on_upgrade(|_socket| async {})
+        }
+
+        let _app: Router = Router::new().route("/api/ws", get(ws_upgrade));
+        let _runtime = tokio::runtime::Runtime::new().unwrap();
     }
 }

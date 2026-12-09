@@ -5,3 +5,5 @@ edition = "2021"
 publish = false
 
 [dependencies]
+axum = { version = "=0.8.9", features = ["ws"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "fs", "io-util", "time", "sync"] }
