@@ -1,0 +1,23 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": ["CLAUDE.md"],
+  "provider": {
+    "polystrata": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "PolyStrata (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1"
+      },
+      "models": {
+        "qwen4-35b-a3b-ud-iq2_xs": {
+          "name": "Qwen4-35B-A3B UD-IQ2_XS",
+          "limit": {
+            "context": 131072,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "model": "polystrata/qwen4-35b-a3b-ud-iq2_xs"
+}
