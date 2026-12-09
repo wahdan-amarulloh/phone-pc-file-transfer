@@ -34,11 +34,13 @@ const PLACEHOLDER_PAGE: &str = concat!(
 
 /// The Host core's control face: the window and tests drive the server through it.
 ///
-/// A `Host` owns its runtime task. `start` binds an ephemeral port and reports
-/// the bound URL; `stop` ends the server and releases the port so the same value
-/// can be started again on a new ephemeral port.
-#[derive(Default)]
+/// A `Host` accepts its runtime (ADR 0005) and runs every task on it, so tests
+/// run it headless and the Host window runs it on a background runtime while the
+/// GPUI executor stays separate. `start` binds an ephemeral port and reports the
+/// bound URL; `stop` ends the server and releases the port so the same value can
+/// be started again on a new ephemeral port.
 pub struct Host {
+    runtime: tokio::runtime::Handle,
     server: Option<RunningServer>,
 }
 
@@ -48,9 +50,12 @@ struct RunningServer {
 }
 
 impl Host {
-    /// Creates a stopped Host.
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates a stopped Host that runs its tasks on `runtime`.
+    pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            runtime,
+            server: None,
+        }
     }
 
     /// Starts the network face on an ephemeral port and reports the Host URL.
@@ -62,14 +67,30 @@ impl Host {
             return Ok(server.url.clone());
         }
 
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-        let addr = listener.local_addr()?;
         let app = router();
-
-        let task = tokio::spawn(async move {
+        let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+        let task = self.runtime.spawn(async move {
+            let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    let _ = addr_tx.send(Err(error));
+                    return;
+                }
+            };
+            let addr = match listener.local_addr() {
+                Ok(addr) => addr,
+                Err(error) => {
+                    let _ = addr_tx.send(Err(error));
+                    return;
+                }
+            };
+            let _ = addr_tx.send(Ok(addr));
             let _ = axum::serve(listener, app).await;
         });
 
+        let addr = addr_rx
+            .await
+            .map_err(|_| std::io::Error::other("the Host stopped before it could start"))??;
         let url = format!("http://{addr}");
         self.server = Some(RunningServer {
             url: url.clone(),
@@ -88,10 +109,14 @@ impl Host {
 }
 
 fn router() -> HttpRouter {
+    use axum::http::header;
     use axum::routing::get;
 
-    async fn placeholder_page() -> axum::response::Html<&'static str> {
-        axum::response::Html(PLACEHOLDER_PAGE)
+    async fn placeholder_page() -> impl axum::response::IntoResponse {
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::response::Html(PLACEHOLDER_PAGE),
+        )
     }
 
     HttpRouter::new().route("/", get(placeholder_page))
@@ -133,7 +158,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_serves_the_embedded_placeholder_page() {
-        let mut host = Host::new();
+        let mut host = Host::new(tokio::runtime::Handle::current());
         let url = host.start().await.expect("the Host should start");
         assert!(
             url.starts_with("http://"),
@@ -151,13 +176,17 @@ mod tests {
             response.contains("<!doctype html>"),
             "GET / serves the embedded placeholder page, got: {response}"
         );
+        assert!(
+            response.to_lowercase().contains("cache-control: no-store"),
+            "GET / carries Cache-Control: no-store (docs/host-api.md), got: {response}"
+        );
 
         host.stop().await;
     }
 
     #[tokio::test]
     async fn stop_releases_the_port_and_start_binds_a_new_ephemeral_port() {
-        let mut host = Host::new();
+        let mut host = Host::new(tokio::runtime::Handle::current());
 
         let first_url = host.start().await.expect("the Host should start");
         let first_addr = first_url.trim_start_matches("http://").to_string();
