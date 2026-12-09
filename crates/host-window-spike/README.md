@@ -29,15 +29,24 @@ chosen. Delete is disabled on the locked row; Send to Device is always disabled
 because the spike has no Device. Choosing a command reports the command and the
 file it ran on in the status line at the bottom of the window.
 
+The bottom strip is a Transfer progress bar. At rest it sits at zero and reads
+"Ready". Click **Start Transfer** to run a task that advances the bar to
+completion over about a second, with no further input; the status line reports
+the running percentage and then "Transfer complete". While a Transfer runs the
+button is disabled, so it cannot be started twice.
+
 ## Tests
 
 The headless tests open the view, render frames, and assert the delegate
 reports four rows, that a known row is present, that dragging a row onto the
 Drop target pane reports the file and the destination while dropping it
 elsewhere reports nothing, that the row menu reports the chosen command's
-file (and that choosing Delete on the locked row reports nothing), and that an
+file (and that choosing Delete on the locked row reports nothing), that an
 OS file drop onto the window reports every path in a multi-file drop verbatim
-while a drag that leaves without a Submit reports nothing:
+while a drag that leaves without a Submit reports nothing, and that a Transfer
+exposes its progress bar to assistive technology, cannot be started twice while
+running, holds a partial value mid-flight, and advances on its own to a reported
+completion with the bar at 100%:
 
 ```sh
 cargo test -p host-window-spike
@@ -86,6 +95,24 @@ the facts it dug out before it closes, or the next slice pays for them again.
   div. Menu items are addressed by index inside the menu, and a separator
   occupies an index and is inert. The OS-drop zone is `"window-drop-zone"`;
   reporting it is covered by `SpikeWorkspace::last_os_drop()`.
+- **Progress bar.** `gpui_kit::component::progress::Progress` is the styled bar:
+  `.value(0..=100)` clamps, and the component hands assistive technology the
+  `ProgressIndicator` role, the percentage as its numeric value, min 0, max 100,
+  and the accessible name from `.accessibility_label(..)`. It is observable
+  without extra marking (the underlying base element already registers
+  `test_support`). A disabled flag only reads as `Some(true)` from
+  `ElementSnapshot::disabled()`; `None` is absence, not evidence.
+- **Code-driven updates.** A view that moves on its own needs
+  `cx.spawn(async move |this, cx| { .. })`: inside, `this` is a
+  `WeakEntity<Self>`, and `this.update(cx, |this, cx| ..)` returns a `Result`
+  that is `Err` once the entity is released — `.unwrap_or(..)` ends the loop on
+  teardown. Sleep with `cx.background_executor().timer(Duration).await`; in
+  tests the same call drives the fake clock. A test then waits with
+  `cx.wait_for(window, timeout, |window, cx| ..)` (`gpui_kit::test::TestAppContextExt`),
+  which renders a frame, runs the predicate, advances the test clock 10 ms and
+  repeats until the predicate passes or the timeout panics. Reading entity
+  state inside the predicate needs only `entity.read(cx)`; the predicate
+  receives `(&mut Window, &mut App)`.
 
 ## Manual checklist (verdict slice)
 
@@ -96,6 +123,10 @@ checklist:
   highlight) and releasing drops them.
 - A multi-file drop reports the full path of every file, verbatim, in the
   `os-drop-report` status line.
+- Click **Start Transfer**: the bar fills smoothly from 0 to 100% over about a
+  second, the status line counts up and ends at "Transfer complete", and the
+  button greys out for the whole run. Confirm the fill animates without stutter
+  (the component eases each value change) and the bar reaches its full width.
 
 ## Removal plan
 

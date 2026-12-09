@@ -5,14 +5,18 @@
 //! host a real Windows window; see `README.md` and `docs/roadmap.md`.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::{
     div, px, rgba, App, AppContext as _, Context, Div, Entity, ExternalPaths,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// The payload carried while a row is dragged. Names the file being moved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +52,67 @@ pub struct DropReport {
 pub struct OsFileDropReport {
     /// Every path in the drop, in the order the platform reported them.
     pub paths: Vec<PathBuf>,
+}
+
+/// How often the running transfer's task advances the bar.
+const TRANSFER_TICK: Duration = Duration::from_millis(40);
+
+/// How far the bar advances per tick, in percent. Twenty ticks carry it to 100.
+const TRANSFER_STEP: f32 = 5.0;
+
+/// The state of the spike's one Transfer: how far its bar has advanced, and
+/// whether the task is still running or has finished.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransferProgress {
+    /// How far the bar has advanced, from 0 to 100.
+    percent: f32,
+    /// Whether the transfer's task is still advancing the bar.
+    running: bool,
+    /// Whether the transfer reached 100 and stopped.
+    completed: bool,
+}
+
+impl TransferProgress {
+    /// Build a state. Private so callers go through the named states below,
+    /// which keep `running` and `completed` from drifting apart.
+    fn new(percent: f32, running: bool, completed: bool) -> Self {
+        Self {
+            percent,
+            running,
+            completed,
+        }
+    }
+
+    /// A Transfer at rest: an empty bar that has not started.
+    fn idle() -> Self {
+        Self::new(0., false, false)
+    }
+
+    /// How far the bar has advanced, from 0 to 100.
+    pub fn percent(&self) -> f32 {
+        self.percent
+    }
+
+    /// Whether the transfer's task is still advancing the bar.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// Whether the transfer reached 100 and stopped.
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    /// The line the workspace reports for this state.
+    fn status(&self) -> String {
+        if self.completed {
+            "Transfer complete".to_string()
+        } else if self.running {
+            format!("Transferring — {}%", self.percent.round() as u32)
+        } else {
+            "Ready".to_string()
+        }
+    }
 }
 
 /// The little card that follows the cursor while a row is dragged.
@@ -246,6 +311,7 @@ pub struct SpikeWorkspace {
     explorer: Entity<ExplorerPane>,
     last_drop: Option<DropReport>,
     last_os_drop: Option<OsFileDropReport>,
+    transfer: TransferProgress,
 }
 
 impl SpikeWorkspace {
@@ -256,6 +322,7 @@ impl SpikeWorkspace {
             explorer,
             last_drop: None,
             last_os_drop: None,
+            transfer: TransferProgress::idle(),
         }
     }
 
@@ -274,6 +341,46 @@ impl SpikeWorkspace {
     /// The command most recently chosen from a row menu, if any.
     pub fn last_command(&self, cx: &App) -> Option<CommandReport> {
         self.explorer.read(cx).last_command(cx)
+    }
+
+    /// The state of the spike's one Transfer: its bar's percentage and whether
+    /// the task is running or has completed.
+    pub fn transfer(&self) -> TransferProgress {
+        self.transfer
+    }
+
+    /// Start a Transfer: a task that advances the bar to completion over time,
+    /// without further input. Returns `false`, with no effect, while one runs.
+    pub fn start_transfer(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.transfer.is_running() {
+            return false;
+        }
+        self.transfer = TransferProgress::new(0., true, false);
+        cx.notify();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(TRANSFER_TICK).await;
+            let running = this
+                .update(cx, |this, cx| this.advance_transfer(cx))
+                .unwrap_or(false);
+            if !running {
+                break;
+            }
+        })
+        .detach();
+        true
+    }
+
+    /// Advance the running Transfer by one step and report whether it still
+    /// runs. A completed step moves the Transfer to 100 and stops the task.
+    fn advance_transfer(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.transfer.is_running() {
+            return false;
+        }
+        let percent = (self.transfer.percent() + TRANSFER_STEP).min(100.);
+        let completed = percent >= 100.;
+        self.transfer = TransferProgress::new(percent, !completed, completed);
+        cx.notify();
+        self.transfer.is_running()
     }
 }
 
@@ -365,6 +472,39 @@ impl Render for SpikeWorkspace {
                     .border_color(rgba(0xffffff22))
                     .test_support()
                     .child(os_drop),
+            )
+            .child(
+                div()
+                    .id("transfer-section")
+                    .w_full()
+                    .h(px(64.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .border_t_1()
+                    .border_color(rgba(0xffffff22))
+                    .child(
+                        Button::new("start-transfer")
+                            .label("Start Transfer")
+                            .disabled(self.transfer.is_running())
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.start_transfer(cx);
+                            })),
+                    )
+                    .child(
+                        Progress::new("transfer-progress")
+                            .value(self.transfer.percent())
+                            .accessibility_label("Transfer progress")
+                            .w(px(240.)),
+                    )
+                    .child(
+                        div()
+                            .id("transfer-status")
+                            .test_support()
+                            .aria_label(self.transfer.status())
+                            .child(self.transfer.status()),
+                    ),
             )
     }
 }
@@ -491,11 +631,12 @@ impl TableDelegate for ExplorerDelegate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
     use gpui_kit::{
         base::Root, point, px, size, ExternalPaths, FileDropEvent, InputEvent as _, TestAppContext,
     };
     use std::path::PathBuf;
+    use std::time::Duration;
 
     #[gpui_kit::test]
     fn explorer_table_reports_the_sample_rows(cx: &mut TestAppContext) {
@@ -733,6 +874,123 @@ mod tests {
                 "a drag that leaves the window without a Submit must report no drop"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    async fn starting_a_transfer_advances_the_bar_to_completion(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let (window, workspace) = open_workspace(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let bar = window.find("transfer-progress");
+            assert_eq!(
+                bar.role(),
+                Some(gpui_kit::Role::ProgressIndicator),
+                "the progress bar exposes the progress indicator role"
+            );
+            assert_eq!(
+                bar.label(),
+                Some("Transfer progress"),
+                "the progress bar carries an accessible name"
+            );
+            assert!(bar.visible(), "the progress bar is rendered at rest");
+        })
+        .unwrap();
+
+        workspace.update(cx, |workspace, _| {
+            let transfer = workspace.transfer();
+            assert_eq!(transfer.percent(), 0.0, "the bar rests at zero");
+            assert!(!transfer.is_running(), "nothing is running at rest");
+            assert!(!transfer.is_completed(), "nothing is complete at rest");
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.start_transfer(cx), "an idle transfer starts");
+            assert!(
+                !workspace.start_transfer(cx),
+                "a running transfer cannot be started again"
+            );
+            assert!(workspace.transfer().is_running(), "the transfer is running");
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("start-transfer").disabled(),
+                Some(true),
+                "the Start button is disabled while a transfer runs"
+            );
+        })
+        .unwrap();
+
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            workspace.read(cx).transfer().is_completed()
+        })
+        .await;
+
+        workspace.update(cx, |workspace, _| {
+            let transfer = workspace.transfer();
+            assert!(transfer.is_completed(), "completion is reported");
+            assert_eq!(transfer.percent(), 100.0, "the bar reaches its final value");
+            assert!(!transfer.is_running(), "the transfer stopped");
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("transfer-status").label(),
+                Some("Transfer complete"),
+                "the UI reports completion"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn a_running_transfer_shows_partial_progress_before_completing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let (window, workspace) = open_workspace(cx);
+
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.start_transfer(cx));
+        });
+
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            let percent = workspace.read(cx).transfer().percent();
+            percent > 0. && percent < 100.
+        })
+        .await;
+
+        let percent = workspace.update(cx, |workspace, _| {
+            let transfer = workspace.transfer();
+            assert!(
+                transfer.percent() > 0. && transfer.percent() < 100.,
+                "mid-flight the bar holds a partial value, not {}",
+                transfer.percent()
+            );
+            assert!(
+                transfer.is_running(),
+                "the transfer is still running mid-flight"
+            );
+            assert!(!transfer.is_completed());
+            transfer.percent()
+        });
+
+        // The status line's accessible label carries the running percentage,
+        // so assistive technology can read it and a headless test can assert it.
+        let expected = format!("Transferring — {}%", percent.round() as u32);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("transfer-status").label(),
+                Some(expected.as_str()),
+                "the running percentage is exposed to assistive technology"
+            );
+        })
+        .unwrap();
     }
 
     /// Drives the platform file-drop pipeline headlessly: Entered at a position
