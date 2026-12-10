@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Phone–PC File Transfer</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        line-height: 1.5;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        padding: 1.5rem;
+        box-sizing: border-box;
+      }
+      main {
+        width: min(28rem, 100%);
+      }
+      h1 {
+        font-size: 1.375rem;
+        margin: 0 0 1rem;
+      }
+      section {
+        display: grid;
+        gap: 1rem;
+      }
+      section[hidden] {
+        display: none;
+      }
+      p {
+        margin: 0;
+      }
+      #device-name {
+        font-weight: 600;
+      }
+      button {
+        justify-self: start;
+        font: inherit;
+        padding: 0.5rem 1rem;
+        border-radius: 0.375rem;
+        border: 1px solid currentColor;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+      }
+      button:hover {
+        background: rgba(127, 127, 127, 0.15);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1 id="heading"></h1>
+
+      <section id="loading" hidden>
+        <p id="loading-message"></p>
+      </section>
+
+      <section id="join" hidden>
+        <p id="join-note"></p>
+        <button id="join-button" type="button"></button>
+      </section>
+
+      <section id="pending" hidden>
+        <p id="pending-message"></p>
+        <button id="try-again" type="button" hidden></button>
+      </section>
+
+      <section id="connected" hidden>
+        <p><span id="connected-label"></span> <span id="device-name"></span></p>
+        <button id="sign-out" type="button"></button>
+      </section>
+
+      <section id="stopped" hidden>
+        <p id="stopped-message"></p>
+        <button id="rejoin" type="button"></button>
+      </section>
+    </main>
+
+    <script>
+      "use strict";
+
+      // Every UI string in one place, in English, so the page can be lifted for
+      // translation later (docs/roadmap.md, "UI strings are English").
+      const STRINGS = {
+        heading: "Phone–PC File Transfer",
+        loading: "Loading…",
+        joinApproval: "This Host asks you to approve new Devices on the PC.",
+        joinOpen: "Join this Host to send and receive files.",
+        join: "Join",
+        waiting: "Waiting for approval on the PC…",
+        denied: "The PC declined the request. You can try again.",
+        expired: "The request expired. You can try again.",
+        tryAgain: "Try again",
+        connectedLabel: "Connected as",
+        signOut: "Sign out",
+        stopped: "The Host stopped — rejoin when it is back.",
+        rejoin: "Rejoin",
+      };
+
+      const SECTIONS = ["loading", "join", "pending", "connected", "stopped"];
+
+      const view = {
+        heading: document.getElementById("heading"),
+        loadingMessage: document.getElementById("loading-message"),
+        joinNote: document.getElementById("join-note"),
+        joinButton: document.getElementById("join-button"),
+        pendingMessage: document.getElementById("pending-message"),
+        tryAgain: document.getElementById("try-again"),
+        connectedLabel: document.getElementById("connected-label"),
+        deviceName: document.getElementById("device-name"),
+        signOut: document.getElementById("sign-out"),
+        stoppedMessage: document.getElementById("stopped-message"),
+        rejoin: document.getElementById("rejoin"),
+      };
+
+      let pollTimer = null;
+
+      function show(name) {
+        for (const section of SECTIONS) {
+          document.getElementById(section).hidden = section !== name;
+        }
+      }
+
+      function stopPolling() {
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      function applyStaticText() {
+        view.heading.textContent = STRINGS.heading;
+        view.loadingMessage.textContent = STRINGS.loading;
+        view.joinButton.textContent = STRINGS.join;
+        view.tryAgain.textContent = STRINGS.tryAgain;
+        view.connectedLabel.textContent = STRINGS.connectedLabel;
+        view.signOut.textContent = STRINGS.signOut;
+        view.stoppedMessage.textContent = STRINGS.stopped;
+        view.rejoin.textContent = STRINGS.rejoin;
+      }
+
+      // The Host is the only server (ADR 0002), so every call is same-origin.
+      async function request(path, options) {
+        return fetch(path, options);
+      }
+
+      function hostStopped() {
+        stopPolling();
+        show("stopped");
+      }
+
+      // Loading: GET /api/session. 200 -> connected view; 401 -> join view.
+      async function boot() {
+        stopPolling();
+        show("loading");
+        let response;
+        try {
+          response = await request("/api/session");
+        } catch {
+          hostStopped();
+          return;
+        }
+        if (response.status === 200) {
+          await renderConnected();
+          return;
+        }
+        if (response.status === 401) {
+          await renderJoin();
+          return;
+        }
+        hostStopped();
+      }
+
+      // Join view: GET /api/host first, to say whether Approval is required.
+      async function renderJoin() {
+        stopPolling();
+        view.joinNote.textContent = STRINGS.joinOpen;
+        show("join");
+        try {
+          const response = await request("/api/host");
+          if (response.ok) {
+            const info = await response.json();
+            if (info && info.approval_required) {
+              view.joinNote.textContent = STRINGS.joinApproval;
+            }
+          }
+        } catch {
+          // The Host may be stopping; the Join action reports it if so.
+        }
+      }
+
+      // One Join action issues POST /api/pair with client:"web" and no fields.
+      async function join() {
+        stopPolling();
+        show("loading");
+        let response;
+        try {
+          response = await request("/api/pair", {
+            method: "POST",
+            headers: { "Content-Type": "application/json; charset=utf-8" },
+            body: JSON.stringify({ client: "web" }),
+          });
+        } catch {
+          hostStopped();
+          return;
+        }
+        if (response.status === 200) {
+          await renderConnected();
+          return;
+        }
+        if (response.status === 202) {
+          const pending = await response.json();
+          startPolling(pending.pairing_request_id, pending.poll_after_ms);
+          return;
+        }
+        hostStopped();
+      }
+
+      // Pending view: poll GET /api/pair/{id} every poll_after_ms.
+      function startPolling(pairingRequestId, pollAfterMs) {
+        stopPolling();
+        view.pendingMessage.textContent = STRINGS.waiting;
+        view.tryAgain.hidden = true;
+        show("pending");
+        schedulePoll(pairingRequestId, pollAfterMs);
+      }
+
+      function schedulePoll(pairingRequestId, pollAfterMs) {
+        pollTimer = setTimeout(
+          () => poll(pairingRequestId, pollAfterMs),
+          typeof pollAfterMs === "number" ? pollAfterMs : 2000
+        );
+      }
+
+      async function poll(pairingRequestId, pollAfterMs) {
+        let response;
+        try {
+          response = await request(
+            "/api/pair/" + encodeURIComponent(pairingRequestId)
+          );
+        } catch {
+          hostStopped();
+          return;
+        }
+        if (response.status !== 200) {
+          hostStopped();
+          return;
+        }
+        const status = await response.json();
+        if (status.status === "approved") {
+          await renderConnected();
+          return;
+        }
+        if (status.status === "denied") {
+          view.pendingMessage.textContent = STRINGS.denied;
+          view.tryAgain.hidden = false;
+          return;
+        }
+        if (status.status === "expired") {
+          view.pendingMessage.textContent = STRINGS.expired;
+          view.tryAgain.hidden = false;
+          return;
+        }
+        // Still pending (or an unknown status): keep polling.
+        schedulePoll(pairingRequestId, pollAfterMs);
+      }
+
+      // Connected view: the Device's display name plus a sign-out.
+      async function renderConnected() {
+        stopPolling();
+        let response;
+        try {
+          response = await request("/api/session");
+        } catch {
+          hostStopped();
+          return;
+        }
+        if (response.status !== 200) {
+          // The Session is gone (the Host stopped or ended it).
+          hostStopped();
+          return;
+        }
+        const session = await response.json();
+        view.deviceName.textContent =
+          session && session.device ? session.device.display_name : "";
+        show("connected");
+      }
+
+      // Sign-out ends the Session and returns to the join view.
+      async function signOut() {
+        stopPolling();
+        try {
+          await request("/api/session", { method: "DELETE" });
+        } catch {
+          // The Host may already be gone; the join view still follows.
+        }
+        await renderJoin();
+      }
+
+      applyStaticText();
+      view.joinButton.addEventListener("click", join);
+      view.tryAgain.addEventListener("click", join);
+      view.signOut.addEventListener("click", signOut);
+      view.rejoin.addEventListener("click", boot);
+      boot();
+    </script>
+  </body>
+</html>

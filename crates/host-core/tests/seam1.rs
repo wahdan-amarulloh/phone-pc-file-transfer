@@ -57,8 +57,17 @@ async fn start_serves_the_web_client_page_over_http() {
     let page = response.text().await.expect("GET / returns a body");
     assert!(
         page.contains("<!doctype html>"),
-        "GET / serves the embedded placeholder page, got: {page}"
+        "GET / serves the embedded Web Client page, got: {page}"
     );
+    // The real page is the no-password join flow (issue #47): its join, pending
+    // and connected elements are in the markup the Host serves, even before the
+    // page's JavaScript runs. The page's own behavior is a manual checklist.
+    for element in ["id=\"join\"", "id=\"pending\"", "id=\"connected\""] {
+        assert!(
+            page.contains(element),
+            "the Web Client page has the {element} element, got: {page}"
+        );
+    }
 
     host.stop().await;
 }

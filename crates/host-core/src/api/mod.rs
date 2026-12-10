@@ -105,27 +105,17 @@ pub(crate) fn revoke_device(
     registry::lock(state).revoke_device(device_id)
 }
 
-/// The placeholder page served at `GET /` until the Web Client exists.
+/// The Web Client page served at `GET /` (issue #47).
 ///
-/// It is embedded in the binary so the Host never reads its own page from disk.
-const PLACEHOLDER_PAGE: &str = concat!(
-    "<!doctype html>\n",
-    "<html lang=\"en\">\n",
-    "  <head>\n",
-    "    <meta charset=\"utf-8\">\n",
-    "    <title>Phone-to-PC File Transfer</title>\n",
-    "  </head>\n",
-    "  <body>\n",
-    "    <h1>Phone-to-PC File Transfer</h1>\n",
-    "    <p>The Host is running. The Web Client arrives in a later milestone.</p>\n",
-    "  </body>\n",
-    "</html>\n",
-);
+/// It is one self-contained `web-client/index.html` — plain HTML and a little
+/// JavaScript, inline CSS, no build step and no external assets (ADR 0004) —
+/// embedded in the binary so the Host never reads its own page from disk.
+const WEB_CLIENT_PAGE: &str = include_str!("../../../../web-client/index.html");
 
 /// Builds the network face's router over `state`.
 pub(crate) fn router(state: SharedRegistry) -> HttpRouter {
     axum::Router::<SharedRegistry>::new()
-        .route("/", get(placeholder_page))
+        .route("/", get(web_client_page))
         .route("/api/host", get(host_info))
         .route("/api/pair", post(pair))
         .route("/api/pair/{pairing_request_id}", get(poll_pair))
@@ -133,13 +123,13 @@ pub(crate) fn router(state: SharedRegistry) -> HttpRouter {
         .with_state(state)
 }
 
-/// Serves the embedded placeholder page (see [`PLACEHOLDER_PAGE`]).
-async fn placeholder_page() -> Response {
+/// Serves the embedded Web Client page (see [`WEB_CLIENT_PAGE`]).
+async fn web_client_page() -> Response {
     response(
         StatusCode::OK,
         header::CONTENT_TYPE,
         "text/html; charset=utf-8",
-        || Body::from(PLACEHOLDER_PAGE),
+        || Body::from(WEB_CLIENT_PAGE),
     )
 }
 

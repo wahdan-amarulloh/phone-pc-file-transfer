@@ -837,7 +837,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_serves_the_embedded_placeholder_page() {
+    async fn start_serves_the_embedded_web_client_page() {
         let mut host = Host::new(tokio::runtime::Handle::current());
         let bound = host
             .start(BindSpec::Loopback)
@@ -864,7 +864,7 @@ mod tests {
         );
         assert!(
             response.contains("<!doctype html>"),
-            "GET / serves the embedded placeholder page, got: {response}"
+            "GET / serves the embedded Web Client page, got: {response}"
         );
         assert!(
             response.to_lowercase().contains("cache-control: no-store"),
