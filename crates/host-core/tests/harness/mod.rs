@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 
 use host_core::{
     AdapterEnumerator, BindSpec, BoundAddr, ConnectedDevice, DeviceActionError, Host,
-    NetworkAdapter, PairingActionError, PeerAddressSource, PendingPairingRequest, SystemAdapters,
+    NetworkAdapter, PairingActionError, PairingToken, PeerAddressSource, PendingPairingRequest,
+    SystemAdapters,
 };
 use tempfile::TempDir;
 
@@ -252,6 +253,27 @@ impl TestHost {
     /// observe the 429 and its expiry quickly.
     pub fn set_rate_limit(&self, max_failures: u32, window_ms: u64, block_ms: u64) {
         self.host.set_rate_limit(max_failures, window_ms, block_ms)
+    }
+
+    /// The current Pairing Token (issue #58): the value it would put in the QR
+    /// code and the time it expires, or `None` while no password is set, the
+    /// token has expired, or it was spent.
+    pub fn pairing_token(&self) -> Option<PairingToken> {
+        self.host.pairing_token()
+    }
+
+    /// Replaces the Pairing Token through the control face (issue #58): the old
+    /// value is invalid immediately. `None` while no password is set.
+    pub fn regenerate_pairing_token(&self) -> Option<PairingToken> {
+        self.host.regenerate_pairing_token()
+    }
+
+    /// Sets how long a Pairing Token stays valid, in milliseconds (issue #58).
+    /// The default is 2 minutes (docs/host-api.md §3); a seam-1 test shortens
+    /// it to observe `invalid_pair_token` without waiting out the real 2
+    /// minutes.
+    pub fn set_pairing_token_expiry_ms(&self, ms: u64) {
+        self.host.set_pairing_token_expiry_ms(ms)
     }
 
     /// The pending Pairing requests in arrival order (issue #78), excluding

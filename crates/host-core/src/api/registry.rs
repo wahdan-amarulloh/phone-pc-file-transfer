@@ -107,6 +107,15 @@ pub(crate) struct Registry {
     /// Default 5 minutes (docs/host-api.md §3); configurable so a seam-1 test
     /// uses a short expiry and observes `expired`.
     pairing_expiry_ms: u64,
+    /// The single-use Pairing Token (issue #58): the value the QR carries and
+    /// the time it expires, valid while a password is set and `now_ms <
+    /// expires_at_ms`. `None` while no password is set, after it is spent, or
+    /// after a Stop clears the run. Lives in memory for the Host run only.
+    pairing_token: Option<(String, u64)>,
+    /// How long a Pairing Token stays valid, in milliseconds. Default 2 minutes
+    /// (docs/host-api.md §3); a seam-1 test shortens it to observe `expired`
+    /// without waiting out the real 2 minutes.
+    pairing_token_expiry_ms: u64,
     /// The failed-credential rate limit (issue #57): `max_failures` within
     /// `window_ms` trigger a `block_ms` block. Defaults from
     /// docs/host-api.md §3 (5 within 60 s → 60 s); the control face shortens
@@ -141,6 +150,8 @@ impl Registry {
             sessions: std::collections::HashMap::new(),
             pairing_requests: Vec::new(),
             pairing_expiry_ms: PAIRING_EXPIRY_MS,
+            pairing_token: None,
+            pairing_token_expiry_ms: PAIRING_TOKEN_EXPIRY_MS,
             rate_limit_max_failures: RATE_LIMIT_MAX_FAILURES,
             rate_limit_window_ms: RATE_LIMIT_WINDOW_MS,
             rate_limit_block_ms: RATE_LIMIT_BLOCK_MS,
@@ -222,6 +233,64 @@ impl Registry {
     /// it; `None` returns the Host to Approval-governed joins.
     pub(crate) fn set_password_hash(&mut self, hash: Option<String>) {
         self.password_hash = hash;
+    }
+
+    /// Sets how long a Pairing Token stays valid, in milliseconds (issue #58).
+    /// The default is 2 minutes (docs/host-api.md §3); the Host window and
+    /// seam-1 tests alike use this normal config hook, so a test can shorten
+    /// the expiry and observe `invalid_pair_token` without waiting out the real
+    /// 2 minutes. Applies to tokens minted afterwards.
+    pub(crate) fn set_pairing_token_expiry_ms(&mut self, ms: u64) {
+        self.pairing_token_expiry_ms = ms;
+    }
+
+    /// Mints a fresh Pairing Token (issue #58): a 256-bit random, URL-safe
+    /// value valid for the configured expiry, replacing any current token so the
+    /// old value is invalid immediately. Returns the value and its expiry.
+    pub(crate) fn mint_pairing_token(&mut self, now_ms: u64) -> (String, u64) {
+        let token = super::mint_id("", 32);
+        let expires_at_ms = now_ms.saturating_add(self.pairing_token_expiry_ms);
+        self.pairing_token = Some((token.clone(), expires_at_ms));
+        (token, expires_at_ms)
+    }
+
+    /// The live Pairing Token, if any: its value and expiry (issue #58).
+    ///
+    /// An expired token reads as absent and is dropped lazily, so the QR never
+    /// shows a token that no longer admits. `None` while no password is set,
+    /// after the token is spent, or after a Stop cleared the run.
+    pub(crate) fn pairing_token(&mut self, now_ms: u64) -> Option<(String, u64)> {
+        let (token, expires_at_ms) = self.pairing_token.clone()?;
+        if now_ms >= expires_at_ms {
+            self.pairing_token = None;
+            return None;
+        }
+        Some((token, expires_at_ms))
+    }
+
+    /// Spends the Pairing Token `presented` (issue #58): `true` only when it is
+    /// the current, unexpired token, which is then removed so it admits exactly
+    /// once. Any other value — used, expired, regenerated or unknown — is
+    /// `false` and leaves no valid token behind.
+    pub(crate) fn spend_pairing_token(&mut self, presented: &str, now_ms: u64) -> bool {
+        let Some((token, expires_at_ms)) = self.pairing_token.clone() else {
+            return false;
+        };
+        if now_ms >= expires_at_ms {
+            self.pairing_token = None;
+            return false;
+        }
+        if token == presented {
+            self.pairing_token = None;
+            return true;
+        }
+        false
+    }
+
+    /// Discards the Pairing Token (issue #58): on `clear_password`, so removing
+    /// the password discards the token, and on `clear_run`, so a Stop clears it.
+    pub(crate) fn clear_pairing_token(&mut self) {
+        self.pairing_token = None;
     }
 
     /// Sets the pending-Pairing expiry in milliseconds (issue #78). The Host
@@ -365,13 +434,15 @@ impl Registry {
     }
 
     /// Ends every Session, drops every Device record and every Pairing request,
-    /// and clears the failed-credential buckets. Called on `stop`, so a cookie
-    /// from before a Stop is unknown after the next Start, and a restart clears
-    /// the rate limit (issue #57).
+    /// discards the Pairing Token, and clears the failed-credential buckets.
+    /// Called on `stop`, so a cookie from before a Stop is unknown after the
+    /// next Start, a QR token from a previous run is rejected (issue #58), and a
+    /// restart clears the rate limit (issue #57).
     pub(crate) fn clear_run(&mut self) {
         self.devices.clear();
         self.sessions.clear();
         self.pairing_requests.clear();
+        self.pairing_token = None;
         self.rate_limit_buckets.clear();
     }
 
@@ -501,6 +572,9 @@ impl Registry {
 
 /// The default pending-Pairing expiry: 5 minutes (docs/host-api.md §3).
 const PAIRING_EXPIRY_MS: u64 = 5 * 60 * 1000;
+
+/// The default Pairing Token validity: 2 minutes (docs/host-api.md §3).
+const PAIRING_TOKEN_EXPIRY_MS: u64 = 2 * 60 * 1000;
 
 /// The default failed-credential threshold: 5 failures within the window
 /// (docs/host-api.md §3).

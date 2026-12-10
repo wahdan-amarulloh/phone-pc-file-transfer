@@ -79,6 +79,21 @@ impl std::fmt::Display for PairingActionError {
 
 impl std::error::Error for PairingActionError {}
 
+/// A Pairing Token as the control face reports it (issue #58): the single-use,
+/// short-lived secret in the QR code that admits a Device when a password is
+/// set. The window puts `token` in the QR (`?pair_token=…`) and shows the time
+/// it `expires_at_ms`, after which the QR is stale and must be regenerated.
+///
+/// A token exists only while a password is set; it lives in memory for the Host
+/// run, is spent on its one successful use, and a Stop clears it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingToken {
+    /// The 256-bit random, URL-safe value the QR code carries.
+    pub token: String,
+    /// When the token stops admitting, in milliseconds since the Unix epoch.
+    pub expires_at_ms: u64,
+}
+
 /// A connected Device as the control face lists it (issue #79): a Device with a
 /// live Session, each carrying its display name, kind and remote address.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -660,27 +675,67 @@ impl Host {
     /// hash or the plaintext. Setting a password gates *new* joins — the
     /// Pairing and sign-in routes then need it, with no Approval step — but it
     /// does not end existing Sessions. The memory-hard hash is computed on this
-    /// synchronous control-face call, not on the async worker. Fails when the
-    /// settings cannot be persisted; on failure nothing changes.
+    /// synchronous control-face call, not on the async worker. Setting a
+    /// password also mints a fresh Pairing Token for the QR code (issue #58).
+    /// Fails when the settings cannot be persisted; on failure nothing changes.
     pub fn set_password(&mut self, password: &str) -> std::io::Result<()> {
         let hash = password::hash(password);
         let mut next = self.settings.clone();
         next.password_hash = Some(hash);
         self.commit(next)?;
         api::set_password_hash(&self.state, self.settings.password_hash.clone());
+        // Setting a password mints the Pairing Token the QR carries (issue
+        // #58), so the Host user can show a fresh QR at once.
+        api::mint_pairing_token(&self.state);
         Ok(())
     }
 
     /// Removes the Host's password (issue #56), returning it to the no-password
     /// behaviour of #46: the Approval toggle governs new Devices again and the
-    /// password path admits no one. Existing Sessions are not ended. Fails when
-    /// the settings cannot be persisted; on failure nothing changes.
+    /// password path admits no one. The Pairing Token is discarded with it
+    /// (issue #58), since it only admits while a password is set. Existing
+    /// Sessions are not ended. Fails when the settings cannot be persisted; on
+    /// failure nothing changes.
     pub fn clear_password(&mut self) -> std::io::Result<()> {
         let mut next = self.settings.clone();
         next.password_hash = None;
         self.commit(next)?;
         api::set_password_hash(&self.state, None);
+        api::clear_pairing_token(&self.state);
         Ok(())
+    }
+
+    /// The current Pairing Token (issue #58): the value the QR code carries and
+    /// the time it expires. `None` while no password is set, after the token
+    /// has expired or been spent, or after a Stop cleared the run.
+    pub fn pairing_token(&self) -> Option<PairingToken> {
+        api::pairing_token(&self.state).map(|(token, expires_at_ms)| PairingToken {
+            token,
+            expires_at_ms,
+        })
+    }
+
+    /// Replaces the Pairing Token with a fresh one (issue #58), invalidating the
+    /// previous value immediately, and returns it. `None` while no password is
+    /// set: there is nothing to regenerate then.
+    pub fn regenerate_pairing_token(&self) -> Option<PairingToken> {
+        if !api::password_set(&self.state) {
+            return None;
+        }
+        let (token, expires_at_ms) = api::mint_pairing_token(&self.state);
+        Some(PairingToken {
+            token,
+            expires_at_ms,
+        })
+    }
+
+    /// Sets how long a Pairing Token stays valid, in milliseconds (issue #58).
+    /// The default is 2 minutes (docs/host-api.md §3); the Host window and
+    /// seam-1 tests alike use this normal config hook, so a test can shorten
+    /// the expiry and observe `invalid_pair_token`. Applies to tokens minted
+    /// afterwards. In-memory only.
+    pub fn set_pairing_token_expiry_ms(&self, ms: u64) {
+        api::set_pairing_token_expiry_ms(&self.state, ms);
     }
 
     /// Sets the Approval toggle. The change applies immediately to the network

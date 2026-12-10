@@ -63,6 +63,34 @@ pub(crate) fn set_password_hash(state: &SharedRegistry, hash: Option<String>) {
     registry::lock(state).set_password_hash(hash);
 }
 
+/// Whether a password is currently set (issue #56).
+pub(crate) fn password_set(state: &SharedRegistry) -> bool {
+    registry::lock(state).password_hash().is_some()
+}
+
+/// Sets the Pairing Token validity in milliseconds (issue #58). The default is
+/// 2 minutes (docs/host-api.md §3); a seam-1 test shortens it to observe
+/// `invalid_pair_token` without waiting out the real 2 minutes.
+pub(crate) fn set_pairing_token_expiry_ms(state: &SharedRegistry, ms: u64) {
+    registry::lock(state).set_pairing_token_expiry_ms(ms);
+}
+
+/// Mints a fresh Pairing Token (issue #58), replacing the current one, and
+/// returns its value and expiry.
+pub(crate) fn mint_pairing_token(state: &SharedRegistry) -> (String, u64) {
+    registry::lock(state).mint_pairing_token(now_ms())
+}
+
+/// The live Pairing Token (issue #58), if any: value and expiry for the QR.
+pub(crate) fn pairing_token(state: &SharedRegistry) -> Option<(String, u64)> {
+    registry::lock(state).pairing_token(now_ms())
+}
+
+/// Discards the Pairing Token (issue #58): on `clear_password` and on Stop.
+pub(crate) fn clear_pairing_token(state: &SharedRegistry) {
+    registry::lock(state).clear_pairing_token();
+}
+
 /// Sets the pending-Pairing expiry in milliseconds (issue #78). The default is
 /// 5 minutes; a seam-1 test shortens it to observe `expired`.
 pub(crate) fn set_pairing_expiry_ms(state: &SharedRegistry, ms: u64) {
@@ -213,6 +241,11 @@ struct PairRequest {
     /// The optional Host password (issue #56); `None` while no password is set.
     #[serde(default)]
     password: Option<String>,
+    /// The single-use Pairing Token from the QR code (issue #58), the
+    /// alternative to the password when one is set. Ignored while no password
+    /// is set.
+    #[serde(default)]
+    pair_token: Option<String>,
 }
 
 /// The immediate-success pair result of §4.2, without `device_token` (that is
@@ -281,9 +314,10 @@ async fn pair(
     // the runtime.
     let stored_hash = registry::lock(&state.registry).password_hash();
     if let Some(hash) = stored_hash {
-        // The rate limit is checked *before* the credential is verified, so a
+        // The rate limit is checked *before* any credential is verified, so a
         // blocked Device learns nothing about whether its guess was right
-        // (issue #57, docs/host-api.md §3).
+        // (issue #57, docs/host-api.md §3). A Pairing Token counts in the same
+        // bucket as a password (issue #58).
         let blocked = {
             let registry = registry::lock(&state.registry);
             registry.check_rate_limited(&source_addr, now_ms())
@@ -292,7 +326,43 @@ async fn pair(
             return rate_limited(retry_after_seconds);
         }
 
-        if !verify_off_worker(hash, request.password).await {
+        // A `pair_token` is the alternative to the password (issue #58). An
+        // empty value is treated as absent, so a client may send `null` or `""`.
+        let presented_token = request.pair_token.as_deref().map(str::trim);
+        let presented_password = request.password;
+
+        if let Some(pair_token) = presented_token.filter(|token| !token.is_empty()) {
+            // Spend the token: only the current, unexpired value admits, and it
+            // is removed here so it admits exactly once.
+            let spent = {
+                let mut registry = registry::lock(&state.registry);
+                registry.spend_pairing_token(pair_token, now_ms())
+            };
+            if !spent {
+                // A used, expired, regenerated or unknown token counts as a
+                // failed credential (issue #58, in #57's bucket).
+                registry::lock(&state.registry).record_failed_credential(&source_addr, now_ms());
+                return invalid_pair_token();
+            }
+            // A success resets the counter (issue #57).
+            registry::lock(&state.registry).reset_rate_limit(&source_addr);
+
+            let browser = user_agent::browser_family(user_agent).to_string();
+            let mut registry = registry::lock(&state.registry);
+            let (admitted, _session, token) =
+                registry.admit_or_repair(browser, remote_ip, display_name, kind);
+            drop(registry);
+            return json_with_cookie(
+                StatusCode::OK,
+                &PairApproved {
+                    status: "approved",
+                    device: admitted,
+                },
+                cookies::session_cookie(&token),
+            );
+        }
+
+        if !verify_off_worker(hash, presented_password).await {
             registry::lock(&state.registry).record_failed_credential(&source_addr, now_ms());
             return invalid_credential("The password is wrong or missing.");
         }
@@ -585,6 +655,7 @@ async fn post_session(
 /// The stable error codes this slice's routes use (docs/host-api.md §1).
 const INVALID_REQUEST: &str = "invalid_request";
 const INVALID_CREDENTIAL: &str = "invalid_credential";
+const INVALID_PAIR_TOKEN: &str = "invalid_pair_token";
 const SESSION_REQUIRED: &str = "session_required";
 const NOT_FOUND: &str = "not_found";
 const RATE_LIMITED: &str = "rate_limited";
@@ -607,6 +678,17 @@ fn session_required() -> Response {
 /// #56): a wrong or missing password.
 fn invalid_credential(message: &str) -> Response {
     error(StatusCode::UNAUTHORIZED, INVALID_CREDENTIAL, message)
+}
+
+/// A 401 `invalid_pair_token` error in the contract's error envelope (issue
+/// #58): a used, expired, regenerated or unknown Pairing Token. The client's
+/// cue to ask for a new QR and fall back to the password.
+fn invalid_pair_token() -> Response {
+    error(
+        StatusCode::UNAUTHORIZED,
+        INVALID_PAIR_TOKEN,
+        "The Pairing Token is expired, used, or unknown; ask for a new QR code.",
+    )
 }
 
 /// A 429 `rate_limited` error in the contract's error envelope (issue #57),
