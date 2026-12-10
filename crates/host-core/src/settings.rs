@@ -54,6 +54,15 @@ pub(crate) struct Settings {
     /// Start — in the same run or a fresh launch — skips the explanation.
     #[serde(default)]
     pub(crate) firewall_explanation_seen: bool,
+    /// The port the Host prefers on Start (issue #45), or `None` until the Host
+    /// user chooses one; the default port ([`crate::DEFAULT_PORT`]) then applies.
+    #[serde(default)]
+    pub(crate) preferred_port: Option<u16>,
+    /// The selected adapter's IPv4 address (issue #45), a stable identity that
+    /// survives adapter reordering, or `None` until the Host user chooses one;
+    /// the private-LAN default then applies.
+    #[serde(default)]
+    pub(crate) selected_adapter: Option<std::net::Ipv4Addr>,
 }
 
 fn default_concurrency() -> u32 {
@@ -68,6 +77,8 @@ impl Default for Settings {
             concurrency: DEFAULT_CONCURRENCY,
             start_on_launch: false,
             firewall_explanation_seen: false,
+            preferred_port: None,
+            selected_adapter: None,
         }
     }
 }

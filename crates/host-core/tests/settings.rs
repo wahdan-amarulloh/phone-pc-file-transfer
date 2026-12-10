@@ -6,6 +6,7 @@
 //! observable disk state (one valid settings file, no stray temp files) —
 //! never on the Host's internals or the file's exact JSON shape.
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use host_core::{Host, SystemAdapters};
@@ -67,6 +68,16 @@ fn a_host_over_a_fresh_app_data_reports_the_defaults() {
         host.receive_folder(),
         None,
         "no explicit Receive Folder and no Shared Folder to default from"
+    );
+    assert_eq!(
+        host.preferred_port(),
+        None,
+        "no preferred port is stored, so the default port applies"
+    );
+    assert_eq!(
+        host.selected_adapter(),
+        None,
+        "no selected adapter is stored, so the private-LAN default applies"
     );
 }
 
@@ -287,6 +298,88 @@ fn mutations_survive_a_relaunch_over_the_same_app_data() {
 }
 
 #[test]
+fn the_preferred_port_round_trips_and_persists() {
+    let app_data = TempDir::new().expect("the app-data folder should exist");
+    let runtime = test_runtime();
+
+    {
+        let mut host = host_over(runtime.handle(), app_data.path());
+        host.set_preferred_port(Some(8080))
+            .expect("setting the preferred port should persist");
+        assert_eq!(
+            host.preferred_port(),
+            Some(8080),
+            "the preferred port round-trips on the control face"
+        );
+    }
+
+    let relaunched = host_over(runtime.handle(), app_data.path());
+    assert_eq!(
+        relaunched.preferred_port(),
+        Some(8080),
+        "a fresh launch over the same app-data sees the stored preferred port"
+    );
+
+    let mut relaunched = relaunched;
+    relaunched
+        .set_preferred_port(None)
+        .expect("clearing the preferred port should persist");
+    assert_eq!(
+        relaunched.preferred_port(),
+        None,
+        "clearing the preferred port falls back to the default port"
+    );
+}
+
+#[test]
+fn a_zero_preferred_port_is_rejected() {
+    let app_data = TempDir::new().expect("the app-data folder should exist");
+    let runtime = test_runtime();
+    let mut host = host_over(runtime.handle(), app_data.path());
+
+    assert!(
+        host.set_preferred_port(Some(0)).is_err(),
+        "port zero is not a usable preferred port"
+    );
+    assert_eq!(host.preferred_port(), None);
+}
+
+#[test]
+fn the_selected_adapter_round_trips_and_persists() {
+    let app_data = TempDir::new().expect("the app-data folder should exist");
+    let runtime = test_runtime();
+    let selected = Ipv4Addr::new(10, 0, 0, 2);
+
+    {
+        let mut host = host_over(runtime.handle(), app_data.path());
+        host.set_selected_adapter(Some(selected))
+            .expect("setting the selected adapter should persist");
+        assert_eq!(
+            host.selected_adapter(),
+            Some(selected),
+            "the selected adapter round-trips on the control face"
+        );
+    }
+
+    let relaunched = host_over(runtime.handle(), app_data.path());
+    assert_eq!(
+        relaunched.selected_adapter(),
+        Some(selected),
+        "a fresh launch over the same app-data sees the stored adapter identity"
+    );
+
+    let mut relaunched = relaunched;
+    relaunched
+        .set_selected_adapter(None)
+        .expect("clearing the selected adapter should persist");
+    assert_eq!(
+        relaunched.selected_adapter(),
+        None,
+        "clearing the selected adapter falls back to the private-LAN default"
+    );
+}
+
+#[test]
 fn the_firewall_explanation_flag_round_trips_and_persists() {
     let app_data = TempDir::new().expect("the app-data folder should exist");
     let runtime = test_runtime();
@@ -321,6 +414,10 @@ fn deleting_the_settings_file_restores_the_defaults() {
             .expect("adding the Shared Folder should persist");
         host.set_concurrency(9)
             .expect("setting the concurrency limit should persist");
+        host.set_preferred_port(Some(12345))
+            .expect("setting the preferred port should persist");
+        host.set_selected_adapter(Some(Ipv4Addr::new(172, 20, 10, 3)))
+            .expect("setting the selected adapter should persist");
         host.set_firewall_explanation_seen(true)
             .expect("recording the explanation should persist");
     }
@@ -333,6 +430,8 @@ fn deleting_the_settings_file_restores_the_defaults() {
     assert_eq!(relaunched.receive_folder(), None);
     assert_eq!(relaunched.concurrency(), DEFAULT_CONCURRENCY);
     assert!(!relaunched.start_on_launch());
+    assert_eq!(relaunched.preferred_port(), None);
+    assert_eq!(relaunched.selected_adapter(), None);
     assert!(
         !relaunched.firewall_explanation_seen(),
         "deleting the flag makes the explanation appear on the next first Start"

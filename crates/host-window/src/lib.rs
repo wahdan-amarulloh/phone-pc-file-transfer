@@ -166,28 +166,42 @@ pub struct Shell {
 
 impl Shell {
     /// Builds the shell around the given stopped Host and starts loading the
-    /// adapter list from the Host's control face.
+    /// adapter list from the Host's control face, restoring the persisted
+    /// preferred port and selected adapter (by IPv4 identity) from the settings
+    /// store before falling back to the private-LAN default (issue #45).
     pub fn new(_window: &mut Window, cx: &mut Context<Self>, host: SharedHost) -> Self {
         let loading_host = Arc::clone(&host);
         cx.spawn(async move |this, cx| {
             let loaded = {
                 let host = loading_host.lock().await;
                 let adapters = host.list_adapters().unwrap_or_default();
-                default_adapter(&adapters).map(|selection| {
-                    let url = host.url_for(&selection.adapter);
-                    (adapters, selection.adapter, url)
-                })
+                let preferred_port = host
+                    .preferred_port()
+                    .filter(|port| *port > 0)
+                    .unwrap_or(DEFAULT_PORT);
+                let selected = host
+                    .selected_adapter()
+                    .and_then(|ipv4| {
+                        adapters
+                            .iter()
+                            .find(|adapter| adapter.ipv4 == ipv4)
+                            .cloned()
+                    })
+                    .or_else(|| default_adapter(&adapters).map(|selection| selection.adapter));
+                let url = selected.as_ref().and_then(|adapter| host.url_for(adapter));
+                (adapters, selected, preferred_port, url)
             };
-            if let Some((adapters, adapter, url)) = loaded {
-                let _ = this.update(cx, |this, cx| {
-                    this.adapters = adapters;
-                    this.selected_adapter = Some(adapter);
-                    if this.server.is_running() {
-                        this.connection_url = url;
-                    }
-                    cx.notify();
-                });
-            }
+            let (adapters, selected, preferred_port, url) = loaded;
+            let _ = this.update(cx, |this, cx| {
+                this.adapters = adapters;
+                this.selected_adapter = selected;
+                if this.server.is_running() {
+                    this.connection_url = url;
+                }
+                this.preferred_port = preferred_port;
+                this.port_input = preferred_port.to_string();
+                cx.notify();
+            });
         })
         .detach();
 
@@ -264,6 +278,15 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let (started, show_firewall_tip) = {
                 let mut host = host.lock().await;
+                // Persist the preferred port and the shown adapter (issue #45),
+                // best-effort: a failed write must not block Start. The bind
+                // starts from the persisted preferred port, then falls back
+                // when it is busy; the URL still reports the actually bound
+                // port (#41).
+                let _ = host.set_preferred_port(Some(preferred_port));
+                if let Some(adapter) = &selected {
+                    let _ = host.set_selected_adapter(Some(adapter.ipv4));
+                }
                 // The explanation is informational, never a gate: Start runs
                 // first, and only a successful first Start records the flag and
                 // asks the window to show the explanation.
@@ -341,24 +364,30 @@ impl Shell {
     }
 
     /// Selects an adapter in the picker. Changing the selection only recomposes
-    /// the URL for the running Host; the bind never changes. `url_for` runs on
-    /// the control face while the Host is locked.
+    /// the URL for the running Host; the bind never changes. The selection is
+    /// persisted by the adapter's IPv4 identity so a relaunch re-selects it
+    /// even if the adapter order changed (issue #45). `url_for` runs on the
+    /// control face while the Host is locked.
     fn select_adapter(&mut self, adapter: NetworkAdapter, cx: &mut Context<Self>) {
         self.selected_adapter = Some(adapter.clone());
         self.adapter_menu_open = false;
-        if self.server.is_running() {
-            let host = Arc::clone(&self.host);
-            cx.spawn(async move |this, cx| {
-                let url = host.lock().await.url_for(&adapter);
-                let _ = this.update(cx, |this, cx| {
-                    this.connection_url = url;
-                    cx.notify();
-                });
-            })
-            .detach();
-        } else {
+        if !self.server.is_running() {
             self.connection_url = None;
         }
+        let host = Arc::clone(&self.host);
+        let ipv4 = adapter.ipv4;
+        cx.spawn(async move |this, cx| {
+            let mut host = host.lock().await;
+            // Best-effort: the selection persists; a failed write must not undo
+            // the in-memory selection or the composed URL.
+            let _ = host.set_selected_adapter(Some(ipv4));
+            let url = host.url_for(&adapter);
+            let _ = this.update(cx, |this, cx| {
+                this.connection_url = url;
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -942,6 +971,9 @@ mod tests {
         window: gpui_kit::AnyWindowHandle,
         shell: Entity<Shell>,
         _runtime: Arc<tokio::runtime::Runtime>,
+        /// The app-data folder a helper created for the Host's settings, kept
+        /// alive for the whole test. `None` when the caller owns it.
+        _app_data: Option<TempDir>,
     }
 
     /// Opens the shell in a headless 1440 × 900 window, backed by a real Host
@@ -949,36 +981,51 @@ mod tests {
     fn open_shell_window(cx: &mut TestAppContext) -> TestShell {
         let runtime = Arc::new(test_runtime());
         let host: SharedHost = Arc::new(Mutex::new(Host::new(runtime.handle().clone())));
-        open_shell_window_for(cx, host, runtime)
+        open_shell_window_for(cx, host, runtime, None)
     }
 
     /// Opens the shell around a Host that reports a fixed adapter list, so the
     /// Connection screen's default selection and URL composition are
-    /// deterministic and never touch the real interfaces.
+    /// deterministic and never touch the real interfaces. The Host's settings
+    /// live in a fresh temporary app-data folder, so persisted port/adapter
+    /// state never leaks in from the real user profile (issue #45).
     fn open_shell_window_with_adapters(
         cx: &mut TestAppContext,
         adapters: Vec<NetworkAdapter>,
     ) -> TestShell {
         let runtime = Arc::new(test_runtime());
-        let host: SharedHost = Arc::new(Mutex::new(Host::with_enumerator(
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let host: SharedHost = Arc::new(Mutex::new(Host::with_app_data(
             runtime.handle().clone(),
+            app_data.path(),
             move || Ok(adapters.clone()),
         )));
-        open_shell_window_for(cx, host, runtime)
+        open_shell_window_for(cx, host, runtime, Some(app_data))
     }
 
     /// Opens the shell around a Host whose settings live in `app_data`, with a
     /// fixed adapter list, so the first-Start firewall flag writes to a
     /// temporary folder and never touches the real user profile (issue #40).
     fn open_shell_window_with_app_data(cx: &mut TestAppContext, app_data: &Path) -> TestShell {
-        let runtime = Arc::new(test_runtime());
         let adapters = adapters(&[(1, "Ethernet", "192.168.1.5")]);
+        open_shell_window_with_app_data_and_adapters(cx, app_data, adapters)
+    }
+
+    /// Opens the shell around a Host whose settings live in `app_data` and that
+    /// reports `adapters`, so a persistence test can relaunch over the same
+    /// store and observe the reloaded values (issue #45).
+    fn open_shell_window_with_app_data_and_adapters(
+        cx: &mut TestAppContext,
+        app_data: &Path,
+        adapters: Vec<NetworkAdapter>,
+    ) -> TestShell {
+        let runtime = Arc::new(test_runtime());
         let host: SharedHost = Arc::new(Mutex::new(Host::with_app_data(
             runtime.handle().clone(),
             app_data,
             move || Ok(adapters.clone()),
         )));
-        open_shell_window_for(cx, host, runtime)
+        open_shell_window_for(cx, host, runtime, None)
     }
 
     /// A fixed adapter list, in the given (index, name, IPv4) order.
@@ -1007,6 +1054,7 @@ mod tests {
         cx: &mut TestAppContext,
         host: SharedHost,
         runtime: Arc<tokio::runtime::Runtime>,
+        app_data: Option<TempDir>,
     ) -> TestShell {
         let mut built = None;
         let build = |window: &mut Window, cx: &mut Context<Root>| {
@@ -1022,6 +1070,7 @@ mod tests {
             window,
             shell,
             _runtime: runtime,
+            _app_data: app_data,
         }
     }
 
@@ -1275,6 +1324,7 @@ mod tests {
             window,
             shell,
             _runtime,
+            _app_data,
         } = open_shell_window(cx);
 
         cx.update_window(window, |_, window, cx| {
@@ -1363,6 +1413,7 @@ mod tests {
             window,
             shell,
             _runtime,
+            _app_data,
         } = open_shell_window(cx);
 
         cx.update_window(window, |_, window, cx| {
@@ -1415,6 +1466,7 @@ mod tests {
             window,
             shell,
             _runtime,
+            _app_data,
         } = open_shell_window_with_app_data(cx, app_data.path());
 
         // Nothing is explained before the first Start.
@@ -1527,6 +1579,7 @@ mod tests {
             window,
             shell,
             _runtime,
+            _app_data,
         } = open_shell_window_with_app_data(cx, app_data.path());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -1655,6 +1708,7 @@ mod tests {
             window,
             shell,
             _runtime,
+            _app_data,
         } = open_shell_window_with_adapters(
             cx,
             adapters(&[(1, "Ethernet", "192.168.1.5"), (5, "vEthernet", "10.0.0.2")]),
@@ -1787,6 +1841,7 @@ mod tests {
             window,
             shell,
             _runtime,
+            _app_data,
         } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
 
         // Discover a free port and keep it occupied, so the Host must fall
@@ -1912,6 +1967,7 @@ mod tests {
             window,
             shell,
             _runtime,
+            _app_data,
         } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
 
         cx.update_window(window, |_, window, cx| {
@@ -1984,6 +2040,7 @@ mod tests {
             window,
             shell,
             _runtime,
+            _app_data,
         } = open_shell_window_with_adapters(
             cx,
             adapters(&[(1, "Ethernet", "192.168.1.5"), (5, "vEthernet", "10.0.0.2")]),
@@ -2131,5 +2188,384 @@ mod tests {
         })
         .unwrap();
         assert!(cx.read(|cx| shell.read(cx).rendered_qr().is_none()));
+    }
+
+    /// When the persisted preferred port is busy at Start, the URL shows the
+    /// fallback port while the port field keeps the persisted preferred port,
+    /// exactly as it will on the next launch (issue #45, #41).
+    #[gpui_kit::test]
+    fn a_busy_persisted_preferred_port_shows_the_fallback_in_the_url_but_keeps_the_field(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+
+        // Hold a discovered port on every interface: the preferred port to
+        // persist, kept busy through the Start.
+        let occupied = std::net::TcpListener::bind("0.0.0.0:0")
+            .expect("the dummy listener holds a free preferred port");
+        let preferred = occupied
+            .local_addr()
+            .expect("the dummy listener reports its address")
+            .port();
+
+        {
+            let runtime = test_runtime();
+            let mut previous =
+                Host::with_app_data(runtime.handle().clone(), app_data.path(), || {
+                    Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+                });
+            previous
+                .set_preferred_port(Some(preferred))
+                .expect("the preferred port should persist");
+        }
+
+        let shell_under_test = open_shell_window_with_app_data_and_adapters(
+            cx,
+            app_data.path(),
+            adapters(&[(1, "Ethernet", "192.168.1.5")]),
+        );
+        cx.update_window(shell_under_test.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, shell_under_test.window, |window, _| {
+            window
+                .try_find("port-field")
+                .and_then(|field| field.label().map(str::to_string))
+                == Some(preferred.to_string())
+        });
+
+        cx.update_window(shell_under_test.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell_under_test.shell, |state| {
+            matches!(state, ServerState::Running(_))
+        });
+
+        wait_for_window(cx, shell_under_test.window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+
+        let (field_port, url_port) = cx
+            .update_window(shell_under_test.window, |_, window, cx| {
+                window.render_frame(cx);
+                let field_port = window
+                    .find("port-field")
+                    .label()
+                    .expect("the port is shown")
+                    .to_string();
+                let url_port = window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .trim_start_matches("http://192.168.1.5:")
+                    .to_string();
+                (field_port, url_port)
+            })
+            .unwrap();
+        assert_eq!(
+            field_port,
+            preferred.to_string(),
+            "the port field keeps the persisted preferred port"
+        );
+        assert_ne!(
+            url_port, field_port,
+            "the URL shows the fallback port, not the busy persisted preferred port"
+        );
+
+        drop(occupied);
+    }
+
+    /// A fresh launch loads the persisted preferred port and selected adapter
+    /// from the settings store, re-resolving the adapter by its IPv4 identity
+    /// rather than its position (issue #45).
+    #[gpui_kit::test]
+    fn a_launch_loads_the_persisted_port_and_adapter_from_the_settings_store(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let list = adapters(&[(1, "Ethernet", "192.168.1.5"), (5, "vEthernet", "10.0.0.2")]);
+
+        // A previous launch stored a non-default port and the second adapter.
+        {
+            let runtime = test_runtime();
+            let stored = list.clone();
+            let mut previous =
+                Host::with_app_data(runtime.handle().clone(), app_data.path(), move || {
+                    Ok(stored.clone())
+                });
+            previous
+                .set_preferred_port(Some(8080))
+                .expect("the preferred port should persist");
+            previous
+                .set_selected_adapter(Some(std::net::Ipv4Addr::new(10, 0, 0, 2)))
+                .expect("the selected adapter should persist");
+        }
+
+        let shell_under_test =
+            open_shell_window_with_app_data_and_adapters(cx, app_data.path(), list);
+
+        cx.update_window(shell_under_test.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, shell_under_test.window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                == Some("vEthernet (10.0.0.2)".to_string())
+        });
+
+        cx.update_window(shell_under_test.window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("port-field").label(),
+                Some("8080"),
+                "the port field opens with the persisted preferred port"
+            );
+            assert_eq!(
+                window.find("adapter-picker").label(),
+                Some("vEthernet (10.0.0.2)"),
+                "the adapter picker re-selects the persisted adapter"
+            );
+        })
+        .unwrap();
+
+        assert_eq!(
+            cx.read(|cx| shell_under_test.shell.read(cx).preferred_port()),
+            8080,
+            "the entity applies the persisted preferred port"
+        );
+        assert_eq!(
+            cx.read(|cx| shell_under_test
+                .shell
+                .read(cx)
+                .selected_adapter()
+                .map(|adapter| adapter.ipv4)),
+            Some(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+            "the entity selects the persisted adapter"
+        );
+    }
+
+    /// A persisted adapter that no longer exists never breaks the screen: the
+    /// selection falls back to the private-LAN default (issue #45, #42).
+    #[gpui_kit::test]
+    fn a_missing_persisted_adapter_falls_back_to_the_private_lan_default(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+
+        // A previous launch stored an adapter that has since disappeared.
+        {
+            let runtime = test_runtime();
+            let mut previous =
+                Host::with_app_data(runtime.handle().clone(), app_data.path(), || {
+                    Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+                });
+            previous
+                .set_selected_adapter(Some(std::net::Ipv4Addr::new(192, 168, 1, 99)))
+                .expect("the selected adapter should persist");
+        }
+
+        let shell_under_test = open_shell_window_with_app_data_and_adapters(
+            cx,
+            app_data.path(),
+            adapters(&[(1, "Ethernet", "192.168.1.5"), (5, "vEthernet", "10.0.0.2")]),
+        );
+
+        cx.update_window(shell_under_test.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, shell_under_test.window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                == Some("Ethernet (192.168.1.5)".to_string())
+        });
+
+        cx.update_window(shell_under_test.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("adapter-picker").label(),
+                Some("Ethernet (192.168.1.5)"),
+                "a gone persisted adapter falls back to the private-LAN default"
+            );
+        })
+        .unwrap();
+
+        assert_eq!(
+            cx.read(|cx| shell_under_test
+                .shell
+                .read(cx)
+                .selected_adapter()
+                .map(|adapter| adapter.ipv4)),
+            Some(std::net::Ipv4Addr::new(192, 168, 1, 5)),
+            "the entity selects the private-LAN default"
+        );
+    }
+
+    /// Choosing a port and an adapter and starting persists both; a relaunch
+    /// over the same store shows them again, and deleting the store restores
+    /// the defaults (issue #45).
+    #[gpui_kit::test]
+    fn choosing_a_port_and_adapter_persists_across_launches_and_deleting_the_store_restores_defaults(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let list = adapters(&[(1, "Ethernet", "192.168.1.5"), (5, "vEthernet", "10.0.0.2")]);
+
+        // First launch: choose port 8080 and the second adapter, then Start.
+        let first = open_shell_window_with_app_data_and_adapters(cx, app_data.path(), list.clone());
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, first.window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                == Some("Ethernet (192.168.1.5)".to_string())
+        });
+
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("port-field", cx);
+            for _ in 0..5 {
+                window.press("backspace", cx);
+            }
+            window.input("8080", cx);
+        })
+        .unwrap();
+
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("adapter-picker", cx);
+        })
+        .unwrap();
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("adapter-option-5", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, first.window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                == Some("vEthernet (10.0.0.2)".to_string())
+        });
+
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &first.shell, |state| {
+            matches!(state, ServerState::Running(_))
+        });
+
+        // Both values reached the store.
+        {
+            let runtime = test_runtime();
+            let stored = list.clone();
+            let reloaded =
+                Host::with_app_data(runtime.handle().clone(), app_data.path(), move || {
+                    Ok(stored.clone())
+                });
+            assert_eq!(
+                reloaded.preferred_port(),
+                Some(8080),
+                "Start persists the chosen preferred port"
+            );
+            assert_eq!(
+                reloaded.selected_adapter(),
+                Some(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                "choosing an adapter persists its IPv4 identity"
+            );
+        }
+
+        // Stop the first launch so its port is released before the relaunch.
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &first.shell, |state| {
+            matches!(state, ServerState::Stopped)
+        });
+
+        // Relaunch over the same store: the screen opens with both values.
+        let second =
+            open_shell_window_with_app_data_and_adapters(cx, app_data.path(), list.clone());
+        cx.update_window(second.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, second.window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                == Some("vEthernet (10.0.0.2)".to_string())
+        });
+        cx.update_window(second.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("port-field").label(),
+                Some("8080"),
+                "the relaunch shows the persisted preferred port"
+            );
+            assert_eq!(
+                window.find("adapter-picker").label(),
+                Some("vEthernet (10.0.0.2)"),
+                "the relaunch shows the persisted adapter selected"
+            );
+        })
+        .unwrap();
+
+        // Deleting the store restores the defaults on the next launch.
+        std::fs::remove_file(app_data.path().join("settings.json"))
+            .expect("the settings file to dissolve");
+
+        let third = open_shell_window_with_app_data_and_adapters(cx, app_data.path(), list);
+        cx.update_window(third.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, third.window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                == Some("Ethernet (192.168.1.5)".to_string())
+        });
+        cx.update_window(third.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("port-field").label(),
+                Some("45152"),
+                "deleting the store restores the default preferred port"
+            );
+            assert_eq!(
+                window.find("adapter-picker").label(),
+                Some("Ethernet (192.168.1.5)"),
+                "deleting the store restores the private-LAN default adapter"
+            );
+        })
+        .unwrap();
     }
 }

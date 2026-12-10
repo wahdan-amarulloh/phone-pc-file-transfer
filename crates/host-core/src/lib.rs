@@ -443,6 +443,51 @@ impl Host {
         self.settings.firewall_explanation_seen
     }
 
+    /// The port the Host prefers on Start (issue #45), `None` while the Host
+    /// user has not chosen one and [`DEFAULT_PORT`] applies. This is the
+    /// starting point of [`BindSpec::AllInterfaces`] fallback, not the port the
+    /// Host necessarily bound: a busy preferred port still falls back.
+    pub fn preferred_port(&self) -> Option<u16> {
+        self.settings.preferred_port
+    }
+
+    /// Sets the port the Host prefers on Start, or clears the choice with
+    /// `None` so [`DEFAULT_PORT`] applies again. Port zero is rejected, since
+    /// it is never a usable preferred port. Fails when the settings cannot be
+    /// persisted; on failure nothing changes.
+    pub fn set_preferred_port(&mut self, port: Option<u16>) -> std::io::Result<()> {
+        if port == Some(0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the preferred port must be between 1 and 65535",
+            ));
+        }
+        let mut next = self.settings.clone();
+        next.preferred_port = port;
+        self.commit(next)
+    }
+
+    /// The selected adapter's IPv4 address (issue #45), a stable identity that
+    /// survives adapter reordering, or `None` while no choice is stored and
+    /// the private-LAN default applies. A stored adapter that has since
+    /// disappeared is still reported; the caller re-resolves it against the
+    /// current adapter list and falls back when it is gone.
+    pub fn selected_adapter(&self) -> Option<std::net::Ipv4Addr> {
+        self.settings.selected_adapter
+    }
+
+    /// Sets the selected adapter by its IPv4 address, or clears the choice with
+    /// `None` so the private-LAN default applies again. Fails when the settings
+    /// cannot be persisted; on failure nothing changes.
+    pub fn set_selected_adapter(
+        &mut self,
+        adapter: Option<std::net::Ipv4Addr>,
+    ) -> std::io::Result<()> {
+        let mut next = self.settings.clone();
+        next.selected_adapter = adapter;
+        self.commit(next)
+    }
+
     /// Records whether the first-Start Windows Firewall explanation has been
     /// shown, so later Starts skip it. Fails when the settings cannot be
     /// persisted; on failure nothing changes.
