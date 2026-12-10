@@ -253,9 +253,11 @@ pub struct Shell {
     /// Whether a password is currently set, read from the control face's
     /// `password_required` (issue #60).
     password_set: bool,
-    /// The current Pairing Token read from the control face (issue #61): the
-    /// value the QR carries and when it expires. `None` while no password is
-    /// set, after a Stop, or once the token has expired or been spent.
+    /// The Pairing Token the QR carries (issue #61), cached from the control
+    /// face when the shell loads and on Start, set-password and Regenerate.
+    /// `None` while no password is set, after a Stop, or after a password is
+    /// removed. The window never expires it itself: a spent or expired token
+    /// simply stops admitting host-side until Regenerate mints a fresh one.
     pairing_token: Option<PairingToken>,
     /// The password card's inline flow (set form / remove confirmation).
     password_flow: PasswordFlow,
@@ -562,9 +564,11 @@ impl Shell {
         }
     }
 
-    /// The text the QR encodes (issue #61): the composed URL plus the Pairing
-    /// Token (`?pair_token=…`) while a password is set and the control face
-    /// offers a live token, and the bare URL otherwise (docs/host-api.md §3).
+    /// The text the QR encodes (issue #61): the composed URL plus the cached
+    /// Pairing Token (`?pair_token=…`) while a password is set, and the bare URL
+    /// otherwise (docs/host-api.md §3). The token is whatever the control face
+    /// last reported; the window does not re-read or expire it at render, so a
+    /// spent or expired token keeps showing until Regenerate replaces it.
     /// `None` while stopped, when there is no URL to encode.
     fn qr_payload(&self) -> Option<String> {
         let url = self.connection_url.as_deref()?;
@@ -833,10 +837,13 @@ impl Shell {
     /// pairing-token QR is #61.
     fn render_connection(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         // Re-encode the QR payload on every render, so the QR tracks the adapter
-        // and port (#44) and the Pairing Token (#61): the address plus
-        // `?pair_token=…` while a password is set and a live token exists, the
-        // bare URL otherwise. `None` while stopped hides the code. Stored for
-        // the headless test to compare against a freshly encoded payload.
+        // and port (#44) and the cached Pairing Token (#61): the address plus
+        // `?pair_token=…` while a password is set and a token is cached, the
+        // bare URL otherwise. The window never re-reads the control face or
+        // expires the token here, so an expired or spent token keeps showing
+        // until Regenerate (or a reload, Start, or set-password) replaces it.
+        // `None` while stopped hides the code. Stored for the headless test to
+        // compare against a freshly encoded payload.
         let qr = self
             .qr_payload()
             .as_deref()
