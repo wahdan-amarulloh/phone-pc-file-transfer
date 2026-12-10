@@ -16,6 +16,13 @@ if-addrs = "=0.16.0"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
 dunce = "=1.0.5"
+# The mDNS advertiser (issue #75): a pure-Rust multicast DNS service discovery
+# library, used to announce the Host's service on the LAN and, in tests, to
+# browse for it. Pinned exactly per repo convention (ADR 0003).
+mdns-sd = "=0.22.1"
+# The Host's machine name, used as the mDNS instance name and `host` TXT value
+# (issue #75).
+gethostname = "=1.1.0"
 
 # Dev-only: the seam-1 harness drives the network face like a Web Client
 # (an HTTP client with a cookie jar) and needs temporary folders. These are

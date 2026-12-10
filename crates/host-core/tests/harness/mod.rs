@@ -13,6 +13,10 @@
 //! codes, headers, bodies) and on the control face's reported bound address —
 //! never on the Host's internals.
 
+// One shared module backs several integration-test files, each of which
+// exercises a different subset of its helpers; dead-code is expected per file.
+#![allow(dead_code)]
+
 use std::path::Path;
 
 use host_core::{AdapterEnumerator, BindSpec, BoundAddr, Host, NetworkAdapter, SystemAdapters};
@@ -150,6 +154,12 @@ impl TestHost {
     /// The composed URL for `adapter` on the running Host's bound port.
     pub fn url_for(&self, adapter: &NetworkAdapter) -> Option<String> {
         self.host.url_for(adapter)
+    }
+
+    /// The mDNS advertisement the running Host reports on its control face,
+    /// or `None` while stopped (or when the bind is loopback-only).
+    pub fn advertisement(&self) -> Option<host_core::Advertisement> {
+        self.host.advertisement()
     }
 }
 

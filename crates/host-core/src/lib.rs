@@ -10,10 +10,14 @@
 //! Its public interface has two faces: a network face for clients and a control
 //! face for the window and for tests (see docs/spec.md, "Testing Decisions").
 
+mod mdns;
 mod settings;
 
+pub use mdns::{machine_name, Advertisement, AdvertisementStatus};
+pub use mdns::{SERVICE_TYPE, TXT_HOST, TXT_PROTO};
 pub use settings::{default_app_data_dir, APP_DATA_ENV};
 
+use mdns::Advertiser;
 use settings::Settings;
 use std::path::{Path, PathBuf};
 
@@ -269,6 +273,8 @@ pub struct Host {
 struct RunningServer {
     bound: BoundAddr,
     task: tokio::task::JoinHandle<()>,
+    advertisement: Option<Advertisement>,
+    advertiser: Option<Advertiser>,
 }
 
 impl Host {
@@ -541,13 +547,84 @@ impl Host {
         let bound = addr_rx
             .await
             .map_err(|_| std::io::Error::other("the Host stopped before it could start"))??;
-        self.server = Some(RunningServer { bound, task });
+        let (advertisement, advertiser) = self.advertise(bind, bound);
+        self.server = Some(RunningServer {
+            bound,
+            task,
+            advertisement,
+            advertiser,
+        });
         Ok(bound)
+    }
+
+    /// Best-effort mDNS advertisement for a server that just bound (#75).
+    ///
+    /// Only an all-interfaces bind is advertised: a loopback-only Host is not
+    /// reachable on the LAN. A failure is logged and reported on the control
+    /// face; it never fails `start`.
+    fn advertise(
+        &self,
+        bind: BindSpec,
+        bound: BoundAddr,
+    ) -> (Option<Advertisement>, Option<Advertiser>) {
+        if !matches!(bind, BindSpec::AllInterfaces { .. }) {
+            return (None, None);
+        }
+
+        let machine_name = mdns::machine_name();
+        let advertisement = Advertisement {
+            service_type: SERVICE_TYPE.to_string(),
+            instance_name: machine_name.clone(),
+            port: bound.port,
+            ipv4: self.advertised_ipv4(),
+            proto: PROTOCOL_VERSION,
+            host_name: machine_name.clone(),
+            status: AdvertisementStatus::Registered,
+        };
+
+        match Advertiser::advertise(&machine_name, advertisement.ipv4, bound.port) {
+            Ok(advertiser) => (Some(advertisement), Some(advertiser)),
+            Err(error) => {
+                eprintln!("mDNS advertisement failed; the Host still serves: {error}");
+                let failed = Advertisement {
+                    status: AdvertisementStatus::Failed { error },
+                    ..advertisement
+                };
+                (Some(failed), None)
+            }
+        }
+    }
+
+    /// The IPv4 address the mDNS A record carries: the default adapter
+    /// selection (private-LAN first, like the Connection screen's URL), or
+    /// loopback when no adapter enumerates.
+    fn advertised_ipv4(&self) -> std::net::Ipv4Addr {
+        let adapters = self.list_adapters().unwrap_or_default();
+        default_adapter(&adapters)
+            .map(|selection| selection.adapter.ipv4)
+            .unwrap_or(std::net::Ipv4Addr::LOCALHOST)
+    }
+
+    /// The mDNS service the running Host advertises, or tried to advertise
+    /// (issue #75): `None` while stopped, or while bound loopback-only.
+    ///
+    /// The `port` is always the port the current `start` bound; a Stop →
+    /// Start cycle re-advertises the newly bound port. `status` reports
+    /// whether the service is registered on the LAN, or the best-effort
+    /// failure that never stopped Start.
+    pub fn advertisement(&self) -> Option<Advertisement> {
+        self.server
+            .as_ref()
+            .and_then(|server| server.advertisement.clone())
     }
 
     /// Stops the network face, releasing the port it was bound to.
     pub async fn stop(&mut self) {
         if let Some(server) = self.server.take() {
+            // Withdraw the mDNS advertisement along with the listener (#75).
+            if let Some(advertiser) = server.advertiser {
+                advertiser.withdraw();
+            }
             server.task.abort();
             let _ = server.task.await;
         }

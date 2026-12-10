@@ -611,7 +611,7 @@ Combined progress is the sum of the group's `bytes` over the sum of its `size`s;
 ## 11. Not in this contract
 
 - The control face (start/stop, Approval, Offers, settings, revoke, rename, Clear partial files, the Transfers queue) is the Host core's Rust interface, not HTTP.
-- mDNS advertising and discovery (M2); the QR code contents are described only as URL plus optional `pair_token`.
+- The Companion App's discovery and its fallback ladder (M2, #76). The service identity the Host advertises over mDNS is in §13; the QR code contents are described only as URL plus optional `pair_token`.
 - The Web Client's static files and JavaScript; only `/` is contracted.
 - Device Storage's Android-side permission flow, foreground service, and path rules beyond `storage.*` message shapes.
 - Pagination, search and sorting beyond the listing rule in §1; uncompressed folder zips; hashing; thumbnails. These are out of scope in v1.
@@ -624,3 +624,17 @@ The two seams in `docs/spec.md` are confirmed as proposed, and this document is 
 - **Seam 2, the Companion App's Dart protocol client** against a real headless Host core. Its tests reuse the same fixtures and speak the same messages. If the harness is too costly, the M2 fallback to contract tests against a fake is recorded in the spec's seam 2.
 
 The JSON examples in this document are the fixtures for both seams; a change to one is a contract change and bumps the version when a v1 client would misread it.
+
+## 13. mDNS service identity
+
+While its network face is running, the Host advertises itself over mDNS so the Companion App can find it again (#75 is the Host half; the app's discovery is #76). This section records the identity the app matches on. The advertisement is best-effort: a failure (firewall, no multicast route, name already taken) is logged and reported on the Host's control face, and Start still succeeds — discovery is the app's fallback ladder, not a Host requirement.
+
+- Service type: `_ppft._tcp.local.` (made-up, stable).
+- Instance name: the Host's machine name, e.g. `Amar-PC`, unique per Host on the LAN. A conflict is resolved by the mDNS stack (RFC 6762 §9); only the announced instance name changes, never the TXT values.
+- SRV port: the port the current `start` bound. A Stop → Start cycle re-advertises the newly bound port (the port-fallback rule from #41 may change it); the Host never advertises a cached port.
+- A record: the default adapter selection's IPv4 — the same private-LAN address the Connection screen shows.
+- TXT records:
+  - `proto=<PROTOCOL_VERSION>` (§2), so the app can refuse a mismatch before making a request;
+  - `host=<machine name>`, the same value as the instance name.
+
+`stop` withdraws the advertisement along with the listener, and a second `start` while already running neither rebinds nor re-registers. A loopback-only bind is never advertised: it is not reachable on the LAN.
