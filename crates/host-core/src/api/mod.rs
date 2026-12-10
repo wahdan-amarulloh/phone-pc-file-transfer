@@ -47,6 +47,13 @@ pub(crate) fn set_approval_required(state: &SharedRegistry, required: bool) {
     registry::lock(state).set_approval_required(required);
 }
 
+/// Sets the Host's password hash on the shared registry (issue #56): the
+/// control face persists it and then points the network face at it, so a
+/// running Host gates new joins immediately. `None` clears it.
+pub(crate) fn set_password_hash(state: &SharedRegistry, hash: Option<String>) {
+    registry::lock(state).set_password_hash(hash);
+}
+
 /// Sets the pending-Pairing expiry in milliseconds (issue #78). The default is
 /// 5 minutes; a seam-1 test shortens it to observe `expired`.
 pub(crate) fn set_pairing_expiry_ms(state: &SharedRegistry, ms: u64) {
@@ -119,7 +126,10 @@ pub(crate) fn router(state: SharedRegistry) -> HttpRouter {
         .route("/api/host", get(host_info))
         .route("/api/pair", post(pair))
         .route("/api/pair/{pairing_request_id}", get(poll_pair))
-        .route("/api/session", get(session).delete(delete_session))
+        .route(
+            "/api/session",
+            get(session).post(post_session).delete(delete_session),
+        )
         .with_state(state)
 }
 
@@ -144,11 +154,17 @@ struct HostInfo {
 
 /// Serves `GET /api/host`: public, `Cache-Control: no-store`.
 async fn host_info(State(state): State<SharedRegistry>) -> Response {
-    let approval_required = approval_required(&state);
+    let (password_required, approval_required) = {
+        let registry = registry::lock(&state);
+        (
+            registry.password_hash().is_some(),
+            registry.approval_required(),
+        )
+    };
     let info = HostInfo {
         host_name: machine_name(),
         protocol_version: PROTOCOL_VERSION,
-        password_required: false,
+        password_required,
         approval_required,
     };
     json(StatusCode::OK, &info)
@@ -165,6 +181,9 @@ struct PairRequest {
     device_name: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    /// The optional Host password (issue #56); `None` while no password is set.
+    #[serde(default)]
+    password: Option<String>,
 }
 
 /// The immediate-success pair result of §4.2, without `device_token` (that is
@@ -192,10 +211,14 @@ struct PairPollStatus {
 
 /// Serves `POST /api/pair`.
 ///
-/// A malformed body or an unknown `client` is 400 `invalid_request`. A valid
-/// pair is held (202 pending shape, the request stored and pollable, issue
-/// #78) while Approval is on, and admitted at once (200 plus a Session cookie)
-/// while Approval is off.
+/// A malformed body or an unknown `client` is 400 `invalid_request`. While a
+/// password is set, only the correct password admits — at once, with a Session
+/// cookie and **no** Approval step (docs/host-api.md §3, the Approval table) —
+/// and a wrong or missing password is 401 `invalid_credential` (issue #56).
+/// With no password, the route behaves exactly as #46 left it: a valid pair is
+/// held (202 pending shape, the request stored and pollable, issue #78) while
+/// Approval is on, and admitted at once (200 plus a Session cookie) while
+/// Approval is off.
 async fn pair(
     State(state): State<SharedRegistry>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
@@ -221,6 +244,30 @@ async fn pair(
         .unwrap_or("");
     let remote_ip = remote.ip().to_string();
     let display_name = derive_display_name(kind, &request, user_agent, &remote_ip);
+
+    // The password gate: while a password is set it decides admission, with no
+    // Approval step. The hash is copied out and the lock released before the
+    // memory-hard check runs off the async worker, so a slow hash never stalls
+    // the runtime.
+    let stored_hash = registry::lock(&state).password_hash();
+    if let Some(hash) = stored_hash {
+        if !verify_off_worker(hash, request.password).await {
+            return invalid_credential("The password is wrong or missing.");
+        }
+        let browser = user_agent::browser_family(user_agent).to_string();
+        let mut registry = registry::lock(&state);
+        let (admitted, _session, token) =
+            registry.admit_or_repair(browser, remote_ip, display_name, kind);
+        drop(registry);
+        return json_with_cookie(
+            StatusCode::OK,
+            &PairApproved {
+                status: "approved",
+                device: admitted,
+            },
+            cookies::session_cookie(&token),
+        );
+    }
 
     let mut registry = registry::lock(&state);
     if registry.approval_required() {
@@ -252,7 +299,8 @@ async fn pair(
     }
 
     let browser = user_agent::browser_family(user_agent).to_string();
-    let (admitted, token) = registry.admit_or_repair(browser, remote_ip, display_name, kind);
+    let (admitted, _session, token) =
+        registry.admit_or_repair(browser, remote_ip, display_name, kind);
     drop(registry);
 
     json_with_cookie(
@@ -399,8 +447,78 @@ async fn delete_session(State(state): State<SharedRegistry>, headers: HeaderMap)
         .expect("a static header set builds")
 }
 
+/// The JSON body of `POST /api/session` (docs/host-api.md §4.4).
+///
+/// Only the fields this slice reads are declared; the Companion App's
+/// `device_token` path is #16 and stays out of scope, so an unknown field is
+/// simply ignored (docs/host-api.md §1).
+#[derive(Deserialize)]
+struct SessionRequest {
+    client: String,
+    /// The Host password (issue #56). Optional in the body: absent is a
+    /// missing credential, not a malformed request.
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// Serves `POST /api/session`: the Web Client's password sign-in (issue #56).
+///
+/// A matching password returns 200 with the Session object and `Set-Cookie`.
+/// A wrong or missing password is 401 `invalid_credential` — a missing
+/// credential is not a 400 — and with no password set there is no credential
+/// to sign in with, so every attempt is 401 `invalid_credential` too. A
+/// malformed body or an unknown `client` is 400 `invalid_request`.
+async fn post_session(
+    State(state): State<SharedRegistry>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let body = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_else(|_| axum::body::Bytes::new());
+    let request: SessionRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return invalid_request("The body must be a JSON session request."),
+    };
+    let kind = match request.client.as_str() {
+        "web" => "web",
+        "companion" => "companion",
+        _ => return invalid_request("The client must be \"web\" or \"companion\"."),
+    };
+
+    let stored_hash = registry::lock(&state).password_hash();
+    let Some(hash) = stored_hash else {
+        return invalid_credential("No password is set; pair to join instead.");
+    };
+    if !verify_off_worker(hash, request.password).await {
+        return invalid_credential("The password is wrong or missing.");
+    }
+
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let remote_ip = remote.ip().to_string();
+    let display_name = user_agent::display_name(user_agent, &remote_ip);
+    let browser = user_agent::browser_family(user_agent).to_string();
+
+    let mut registry = registry::lock(&state);
+    let (device, session, token) = registry.admit_or_repair(browser, remote_ip, display_name, kind);
+    drop(registry);
+
+    let view = SessionView {
+        session_id: session.session_id,
+        device,
+        kind,
+        host_protocol_version: PROTOCOL_VERSION,
+    };
+    json_with_cookie(StatusCode::OK, &view, cookies::session_cookie(&token))
+}
+
 /// The stable error codes this slice's routes use (docs/host-api.md §1).
 const INVALID_REQUEST: &str = "invalid_request";
+const INVALID_CREDENTIAL: &str = "invalid_credential";
 const SESSION_REQUIRED: &str = "session_required";
 const NOT_FOUND: &str = "not_found";
 
@@ -416,6 +534,26 @@ fn session_required() -> Response {
         SESSION_REQUIRED,
         "A live Session is required.",
     )
+}
+
+/// A 401 `invalid_credential` error in the contract's error envelope (issue
+/// #56): a wrong or missing password.
+fn invalid_credential(message: &str) -> Response {
+    error(StatusCode::UNAUTHORIZED, INVALID_CREDENTIAL, message)
+}
+
+/// Whether `presented` matches the stored argon2id `hash` (issue #56).
+///
+/// The memory-hard check runs on the blocking pool (`spawn_blocking`), off the
+/// async worker, so a slow hash never stalls the runtime. A missing password
+/// fails without hashing; a panicking or cancelled worker fails closed.
+async fn verify_off_worker(hash: String, presented: Option<String>) -> bool {
+    let Some(presented) = presented else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || crate::password::verify(&hash, &presented))
+        .await
+        .unwrap_or(false)
 }
 
 /// A 404 `not_found` error in the contract's error envelope.

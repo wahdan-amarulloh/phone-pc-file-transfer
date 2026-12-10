@@ -40,6 +40,7 @@ pub(crate) struct Device {
 }
 
 /// A live Session: one per Device, keyed by the opaque 256-bit cookie token.
+#[derive(Clone)]
 pub(crate) struct Session {
     pub(crate) session_id: String,
     pub(crate) device_id: String,
@@ -93,6 +94,11 @@ pub(crate) struct PairingRequest {
 /// The registry behind [`super::SharedRegistry`].
 pub(crate) struct Registry {
     approval_required: bool,
+    /// The Host's optional password, stored only as an argon2id hash (issue
+    /// #56). `None` means no password is set and Approval governs new Devices.
+    /// This is the network face's live copy, seeded from the settings store at
+    /// construction and updated by `set_password`/`clear_password`.
+    password_hash: Option<String>,
     devices: std::collections::HashMap<String, Device>,
     sessions: std::collections::HashMap<String, Session>,
     /// Held Pairing requests in arrival order (issue #78).
@@ -109,6 +115,7 @@ impl Registry {
     pub(crate) fn new() -> Self {
         Self {
             approval_required: true,
+            password_hash: None,
             devices: std::collections::HashMap::new(),
             sessions: std::collections::HashMap::new(),
             pairing_requests: Vec::new(),
@@ -124,6 +131,18 @@ impl Registry {
     /// Sets the Approval toggle. In-memory only; persisting it is a follow-up.
     pub(crate) fn set_approval_required(&mut self, required: bool) {
         self.approval_required = required;
+    }
+
+    /// The stored password hash, if a password is set (issue #56). Cloned so a
+    /// caller can verify it after releasing the registry lock.
+    pub(crate) fn password_hash(&self) -> Option<String> {
+        self.password_hash.clone()
+    }
+
+    /// Sets the stored password hash (issue #56): `Some` gates new joins behind
+    /// it; `None` returns the Host to Approval-governed joins.
+    pub(crate) fn set_password_hash(&mut self, hash: Option<String>) {
+        self.password_hash = hash;
     }
 
     /// Sets the pending-Pairing expiry in milliseconds (issue #78). The Host
@@ -149,14 +168,14 @@ impl Registry {
     /// renamed `display_name` — and replaces its live Session, so the old
     /// cookie becomes unknown (end reason `replaced`; the feed is #54). A
     /// distinct family or address, or a Companion App client, mints a new
-    /// Device. Returns the Device and the new Session's cookie token.
+    /// Device. Returns the Device, the new Session, and its cookie token.
     pub(crate) fn admit_or_repair(
         &mut self,
         browser: String,
         remote_ip: String,
         display_name: String,
         kind: &'static str,
-    ) -> (Device, String) {
+    ) -> (Device, Session, String) {
         let existing = if kind == "web" {
             self.devices
                 .values()
@@ -197,8 +216,8 @@ impl Registry {
             kind,
         };
         let token = super::mint_id("", 32);
-        self.sessions.insert(token.clone(), session);
-        (device, token)
+        self.sessions.insert(token.clone(), session.clone());
+        (device, session, token)
     }
 
     /// The connected Devices (issue #79): those with a live Session, sorted by
@@ -349,7 +368,8 @@ impl Registry {
         let remote_ip = self.pairing_requests[index].remote_ip.clone();
         let display_name = self.pairing_requests[index].display_name.clone();
         let kind = self.pairing_requests[index].kind;
-        let (device, token) = self.admit_or_repair(browser, remote_ip, display_name, kind);
+        let (device, _session, token) =
+            self.admit_or_repair(browser, remote_ip, display_name, kind);
 
         let request = &mut self.pairing_requests[index];
         request.state = PairingState::Approved;

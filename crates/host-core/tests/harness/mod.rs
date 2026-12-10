@@ -17,7 +17,7 @@
 // exercises a different subset of its helpers; dead-code is expected per file.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use host_core::{
     AdapterEnumerator, BindSpec, BoundAddr, ConnectedDevice, DeviceActionError, Host,
@@ -43,10 +43,13 @@ pub struct TestHost {
     /// which is required because a test drops the harness inside an async
     /// context and `Runtime`'s own blocking `Drop` would panic there.
     runtime: Option<tokio::runtime::Runtime>,
-    /// The temporary app-data folder the Host keeps its settings in, so a test
-    /// never touches the real user profile. Underscore-prefixed: it is kept
-    /// alive for the `TestHost`'s lifetime and never read after construction.
-    _app_data: TempDir,
+    /// The temporary app-data folder when the harness owns it, so a test that
+    /// uses [`TestHost::new`] never touches the real user profile. `None` when
+    /// the test supplied the folder and keeps it alive itself. Underscored:
+    /// it is never read after construction.
+    _app_data: Option<TempDir>,
+    /// The app-data folder the Host keeps its settings in, owned or supplied.
+    app_data_dir: PathBuf,
     /// The temporary Shared Folder.
     shared_folder: TempDir,
     /// The temporary Receive Folder.
@@ -73,7 +76,23 @@ impl TestHost {
             app_data.path(),
             SystemAdapters::new(),
         );
-        Self::assemble(runtime, host, app_data)
+        let app_data_dir = app_data.path().to_path_buf();
+        Self::assemble(runtime, host, Some(app_data), app_data_dir)
+    }
+
+    /// Creates a stopped Host that keeps its settings in the caller's
+    /// `app_data` folder (issue #56's hash round-trip: the same folder is
+    /// reused by a later Host while the first one is dropped). The caller owns
+    /// the folder and keeps it alive.
+    pub fn over_app_data(app_data: impl AsRef<Path>) -> Self {
+        let runtime = build_runtime();
+        let app_data_dir = app_data.as_ref().to_path_buf();
+        let host = Host::with_app_data(
+            runtime.handle().clone(),
+            &app_data_dir,
+            SystemAdapters::new(),
+        );
+        Self::assemble(runtime, host, None, app_data_dir)
     }
 
     /// Creates a stopped Host that enumerates adapters through `enumerator`
@@ -86,11 +105,17 @@ impl TestHost {
         let runtime = build_runtime();
         let app_data = TempDir::new().expect("the temporary app-data folder should exist");
         let host = Host::with_app_data(runtime.handle().clone(), app_data.path(), enumerator);
-        Self::assemble(runtime, host, app_data)
+        let app_data_dir = app_data.path().to_path_buf();
+        Self::assemble(runtime, host, Some(app_data), app_data_dir)
     }
 
     /// The runtime the Host runs on, plus its temporary folders and client.
-    fn assemble(runtime: tokio::runtime::Runtime, host: Host, app_data: TempDir) -> Self {
+    fn assemble(
+        runtime: tokio::runtime::Runtime,
+        host: Host,
+        app_data: Option<TempDir>,
+        app_data_dir: PathBuf,
+    ) -> Self {
         let shared_folder = TempDir::new().expect("the temporary Shared Folder should exist");
         let receive_folder = TempDir::new().expect("the temporary Receive Folder should exist");
 
@@ -108,6 +133,7 @@ impl TestHost {
         Self {
             runtime: Some(runtime),
             _app_data: app_data,
+            app_data_dir,
             shared_folder,
             receive_folder,
             host,
@@ -167,6 +193,25 @@ impl TestHost {
     /// set (issue #77): the control face's Approval toggle.
     pub fn approval_required(&self) -> bool {
         self.host.approval_required()
+    }
+
+    /// Sets the Host's password through the control face (issue #56), stored
+    /// only as a hash. Setting it gates new joins; it does not end existing
+    /// Sessions.
+    pub fn set_password(&mut self, password: &str) -> std::io::Result<()> {
+        self.host.set_password(password)
+    }
+
+    /// Removes the Host's password through the control face (issue #56): the
+    /// Approval toggle governs new Devices again.
+    pub fn clear_password(&mut self) -> std::io::Result<()> {
+        self.host.clear_password()
+    }
+
+    /// The app-data folder the Host keeps its settings in (issue #56's
+    /// round-trip test reuses one folder across two Hosts).
+    pub fn app_data(&self) -> &Path {
+        &self.app_data_dir
     }
 
     /// Sets the Approval toggle through the control face.

@@ -43,6 +43,12 @@ pub(crate) struct Settings {
     /// chosen one and `<first Shared Folder>\Received` applies.
     #[serde(default)]
     pub(crate) receive_folder: Option<PathBuf>,
+    /// The Host's optional password, stored only as an argon2id PHC hash
+    /// (issue #56); `None` means no password is set. Never a plaintext
+    /// password: "password hash or none" (docs/spec.md, "Lifecycle and
+    /// settings").
+    #[serde(default)]
+    pub(crate) password_hash: Option<String>,
     /// How many Transfers run at once.
     #[serde(default = "default_concurrency")]
     pub(crate) concurrency: u32,
@@ -74,6 +80,7 @@ impl Default for Settings {
         Self {
             shared_folders: Vec::new(),
             receive_folder: None,
+            password_hash: None,
             concurrency: DEFAULT_CONCURRENCY,
             start_on_launch: false,
             firewall_explanation_seen: false,

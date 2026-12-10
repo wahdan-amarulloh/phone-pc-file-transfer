@@ -12,6 +12,7 @@
 
 mod api;
 mod mdns;
+mod password;
 mod settings;
 
 pub use mdns::{machine_name, Advertisement, AdvertisementStatus};
@@ -373,13 +374,19 @@ impl Host {
     {
         let app_data_dir = app_data_dir.into();
         let settings = Settings::load(&app_data_dir);
+        let state = api::new_registry();
+        // Seed the network face with the persisted password hash, so a Host
+        // over existing app-data verifies the same password (issue #56).
+        if let Some(hash) = settings.password_hash.clone() {
+            api::set_password_hash(&state, Some(hash));
+        }
         Self {
             runtime,
             server: None,
             adapters: Box::new(enumerator),
             app_data_dir,
             settings,
-            state: api::new_registry(),
+            state,
         }
     }
 
@@ -567,6 +574,36 @@ impl Host {
     /// `GET /api/host`'s `approval_required`.
     pub fn approval_required(&self) -> bool {
         api::approval_required(&self.state)
+    }
+
+    /// Sets the Host's optional password (issue #56).
+    ///
+    /// The password is stored only as an argon2id hash in the settings file
+    /// ("password hash or none", docs/spec.md); nothing observable returns the
+    /// hash or the plaintext. Setting a password gates *new* joins — the
+    /// Pairing and sign-in routes then need it, with no Approval step — but it
+    /// does not end existing Sessions. The memory-hard hash is computed on this
+    /// synchronous control-face call, not on the async worker. Fails when the
+    /// settings cannot be persisted; on failure nothing changes.
+    pub fn set_password(&mut self, password: &str) -> std::io::Result<()> {
+        let hash = password::hash(password);
+        let mut next = self.settings.clone();
+        next.password_hash = Some(hash);
+        self.commit(next)?;
+        api::set_password_hash(&self.state, self.settings.password_hash.clone());
+        Ok(())
+    }
+
+    /// Removes the Host's password (issue #56), returning it to the no-password
+    /// behaviour of #46: the Approval toggle governs new Devices again and the
+    /// password path admits no one. Existing Sessions are not ended. Fails when
+    /// the settings cannot be persisted; on failure nothing changes.
+    pub fn clear_password(&mut self) -> std::io::Result<()> {
+        let mut next = self.settings.clone();
+        next.password_hash = None;
+        self.commit(next)?;
+        api::set_password_hash(&self.state, None);
+        Ok(())
     }
 
     /// Sets the Approval toggle. The change applies immediately to the network

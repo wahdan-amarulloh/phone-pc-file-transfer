@@ -26,6 +26,10 @@ gethostname = "=1.1.0"
 # A CSPRNG for the 256-bit Session token and the opaque ids (issue #77). Pinned
 # exactly per repo convention; `getrandom` is the OS-backed primitive.
 getrandom = "=0.3.4"
+# The optional Host password is stored only as an argon2id hash (issue #56,
+# docs/spec.md "Lifecycle and settings"): the standard memory-hard hash from
+# RustCrypto. Pinned exactly per repo convention, and `Cargo.lock` is committed.
+argon2 = "=0.5.3"
 
 # Dev-only: the seam-1 harness drives the network face like a Web Client
 # (an HTTP client with a cookie jar) and needs temporary folders. These are
