@@ -40,6 +40,44 @@ pub const DEFAULT_PORT: u16 = 45152;
 /// to an OS-chosen ephemeral port.
 pub const PORT_FALLBACK_ATTEMPTS: u16 = 10;
 
+/// A pending Pairing request as the control face lists it (issue #78): what
+/// the Host user needs to judge the request — its id, browser family, remote
+/// address, derived display name and the time it was asked — in arrival order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPairingRequest {
+    /// The opaque, URL-safe id that is also the poll secret.
+    pub pairing_request_id: String,
+    /// The browser family (e.g. `"Chrome"`, `"Firefox"`).
+    pub browser: String,
+    /// The remote socket address the request came from.
+    pub remote_addr: String,
+    /// The display name derived for the Device-to-be.
+    pub display_name: String,
+    /// When the request was held, in milliseconds since the Unix epoch.
+    pub asked_ms: u64,
+}
+
+/// An error from approving or denying a Pairing request by id (issue #78):
+/// the id is unknown, or the request is already approved, denied or expired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingActionError {
+    /// The `pairing_request_id` does not match any held request.
+    NotFound,
+    /// The request is already approved, denied or expired.
+    AlreadyResolved,
+}
+
+impl std::fmt::Display for PairingActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("the pairing request id is unknown"),
+            Self::AlreadyResolved => f.write_str("the pairing request is already resolved"),
+        }
+    }
+}
+
+impl std::error::Error for PairingActionError {}
+
 /// Where the Host's network face binds and how it chooses its port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindSpec {
@@ -503,6 +541,42 @@ impl Host {
     /// Persisting the toggle is a follow-up on the settings store.
     pub fn set_approval_required(&self, required: bool) {
         api::set_approval_required(&self.state, required);
+    }
+
+    /// Sets how long a pending Pairing request stays valid, in milliseconds
+    /// (issue #78). The default is 5 minutes (docs/host-api.md §3); the Host
+    /// window and seam-1 tests alike use this normal config hook, so a test
+    /// can shorten the expiry and observe `expired`. In-memory only.
+    pub fn set_pairing_expiry_ms(&self, ms: u64) {
+        api::set_pairing_expiry_ms(&self.state, ms);
+    }
+
+    /// The pending Pairing requests (issue #78) in arrival order: the id,
+    /// browser, remote address, derived display name and `asked_ms` the Host
+    /// user needs to judge each request. A request whose expiry has passed is
+    /// left out, so it is not offered for approval.
+    pub fn pending_pairing_requests(&self) -> Vec<PendingPairingRequest> {
+        api::pending_pairing_requests(&self.state)
+    }
+
+    /// Approves a pending Pairing request by `pairing_request_id` (issue #78):
+    /// creates the Device and its Session, and moves the request to approved,
+    /// so the next poll sets the cookie. No `device_token` is ever minted
+    /// (#64 owns that). An unknown or already-resolved id is an error, never
+    /// a panic.
+    pub fn approve_pairing_request(
+        &self,
+        pairing_request_id: &str,
+    ) -> Result<(), PairingActionError> {
+        api::approve_pairing_request(&self.state, pairing_request_id)
+    }
+
+    /// Denies a pending Pairing request by `pairing_request_id` (issue #78):
+    /// the client's poll returns denied and no cookie is ever set, so that
+    /// client's `GET /api/session` stays 401. An unknown or already-resolved
+    /// id is an error, never a panic.
+    pub fn deny_pairing_request(&self, pairing_request_id: &str) -> Result<(), PairingActionError> {
+        api::deny_pairing_request(&self.state, pairing_request_id)
     }
 
     /// Persists `next` and only then adopts it, so a failed save leaves both the

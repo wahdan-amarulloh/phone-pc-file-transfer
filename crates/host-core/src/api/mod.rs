@@ -3,8 +3,8 @@
 //!
 //! The router is stateless per request; everything mutable lives in the shared
 //! registry ([`SharedRegistry`]) the control face also holds, so the network
-//! face and the window agree on the Approval toggle, the Devices and the
-//! Sessions.
+//! face and the window agree on the Approval toggle, the Devices, the Sessions
+//! and the held Pairing requests.
 
 pub(crate) mod registry;
 
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::header;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -24,7 +24,9 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::{machine_name, HttpRouter, PROTOCOL_VERSION};
+use crate::{
+    machine_name, HttpRouter, PairingActionError, PendingPairingRequest, PROTOCOL_VERSION,
+};
 
 /// The registry shared by the network and control faces under a lock.
 pub(crate) type SharedRegistry = Arc<Mutex<registry::Registry>>;
@@ -42,6 +44,36 @@ pub(crate) fn approval_required(state: &SharedRegistry) -> bool {
 /// Sets the Approval toggle on the shared registry. In-memory only.
 pub(crate) fn set_approval_required(state: &SharedRegistry, required: bool) {
     registry::lock(state).set_approval_required(required);
+}
+
+/// Sets the pending-Pairing expiry in milliseconds (issue #78). The default is
+/// 5 minutes; a seam-1 test shortens it to observe `expired`.
+pub(crate) fn set_pairing_expiry_ms(state: &SharedRegistry, ms: u64) {
+    registry::lock(state).set_pairing_expiry_ms(ms);
+}
+
+/// The pending Pairing requests in arrival order (issue #78), excluding any
+/// whose expiry has passed.
+pub(crate) fn pending_pairing_requests(state: &SharedRegistry) -> Vec<PendingPairingRequest> {
+    registry::lock(state).pending_pairing_requests(now_ms())
+}
+
+/// Approves a pending Pairing request (issue #78): creates the Device and its
+/// Session, so the next poll sets the cookie.
+pub(crate) fn approve_pairing_request(
+    state: &SharedRegistry,
+    pairing_request_id: &str,
+) -> Result<(), PairingActionError> {
+    registry::lock(state).approve_pairing_request(pairing_request_id, now_ms())
+}
+
+/// Denies a pending Pairing request (issue #78): the client's poll returns
+/// denied and no cookie is ever set.
+pub(crate) fn deny_pairing_request(
+    state: &SharedRegistry,
+    pairing_request_id: &str,
+) -> Result<(), PairingActionError> {
+    registry::lock(state).deny_pairing_request(pairing_request_id, now_ms())
 }
 
 /// Ends every Session and drops every Device record (issue #77's Stop rule).
@@ -72,6 +104,7 @@ pub(crate) fn router(state: SharedRegistry) -> HttpRouter {
         .route("/", get(placeholder_page))
         .route("/api/host", get(host_info))
         .route("/api/pair", post(pair))
+        .route("/api/pair/{pairing_request_id}", get(poll_pair))
         .route("/api/session", get(session).delete(delete_session))
         .with_state(state)
 }
@@ -128,8 +161,8 @@ struct PairApproved {
     device: registry::Device,
 }
 
-/// The held pair result of §4.2. The request is not stored in this slice (#78);
-/// the id is minted for the response shape only.
+/// The held pair result of §4.2. The pairing request is stored in the registry
+/// (issue #78), so the id is pollable until resolved or expired.
 #[derive(Serialize)]
 struct PairPending {
     status: &'static str,
@@ -137,11 +170,18 @@ struct PairPending {
     poll_after_ms: u32,
 }
 
+/// The status-only pair poll result of §4.3: `pending`, `denied` or `expired`.
+#[derive(Serialize)]
+struct PairPollStatus {
+    status: &'static str,
+}
+
 /// Serves `POST /api/pair`.
 ///
 /// A malformed body or an unknown `client` is 400 `invalid_request`. A valid
-/// pair is held (202 pending shape) while Approval is on, and admitted at once
-/// (200 plus a Session cookie) while Approval is off.
+/// pair is held (202 pending shape, the request stored and pollable, issue
+/// #78) while Approval is on, and admitted at once (200 plus a Session cookie)
+/// while Approval is off.
 async fn pair(
     State(state): State<SharedRegistry>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
@@ -166,29 +206,36 @@ async fn pair(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     let remote_ip = remote.ip().to_string();
+    let display_name = derive_display_name(kind, &request, user_agent, &remote_ip);
 
     let mut registry = registry::lock(&state);
     if registry.approval_required() {
+        // The request is now stored and pollable (issue #78); no Device or
+        // Session exists until the Host user approves.
+        let pairing_request_id = mint_id("pair_", 8);
+        registry.add_pairing_request(registry::PairingRequest {
+            browser: user_agent::browser_family(user_agent).to_string(),
+            remote_addr: remote.to_string(),
+            display_name,
+            kind,
+            asked_ms: now_ms(),
+            pairing_request_id: pairing_request_id.clone(),
+            state: registry::PairingState::Pending,
+            device: None,
+            session_token: None,
+            cookie_delivered: false,
+        });
         drop(registry);
-        let pending = PairPending {
-            status: "pending_approval",
-            pairing_request_id: mint_id("pair_", 8),
-            poll_after_ms: 2000,
-        };
-        return json(StatusCode::ACCEPTED, &pending);
+        return json(
+            StatusCode::ACCEPTED,
+            &PairPending {
+                status: "pending_approval",
+                pairing_request_id,
+                poll_after_ms: 2000,
+            },
+        );
     }
 
-    let display_name = match kind {
-        "companion" => request
-            .device_name
-            .as_deref()
-            .or(request.model.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| user_agent::display_name(user_agent, &remote_ip)),
-        _ => user_agent::display_name(user_agent, &remote_ip),
-    };
     let device = registry::Device {
         device_id: mint_id("dev_", 6),
         display_name,
@@ -213,6 +260,93 @@ async fn pair(
         },
         cookies::session_cookie(&token),
     )
+}
+
+/// Serves `GET /api/pair/{pairing_request_id}` (docs/host-api.md §4.3, issue
+/// #78): the poll for a held Pairing request. No Session is needed; the
+/// request id is a secret.
+///
+/// Returns `pending`, `approved` (with the Device object, and `Set-Cookie`
+/// minting the Session on the first approved poll only — a second poll
+/// re-mints no cookie), `denied`, or `expired` (no cookie ever). An unknown id
+/// is 404 `not_found` in the error envelope.
+async fn poll_pair(
+    State(state): State<SharedRegistry>,
+    Path(pairing_request_id): Path<String>,
+) -> Response {
+    let now = now_ms();
+    let mut registry = registry::lock(&state);
+
+    let Some(request) = registry.pairing_request(&pairing_request_id, now) else {
+        return not_found("The pairing request id is unknown.");
+    };
+    match request.state {
+        registry::PairingState::Pending => {
+            drop(registry);
+            json(StatusCode::OK, &PairPollStatus { status: "pending" })
+        }
+        registry::PairingState::Approved => {
+            let device = request
+                .device
+                .clone()
+                .expect("an approved request carries its Device");
+            if request.cookie_delivered {
+                drop(registry);
+                json(
+                    StatusCode::OK,
+                    &PairApproved {
+                        status: "approved",
+                        device,
+                    },
+                )
+            } else {
+                let token = request
+                    .session_token
+                    .clone()
+                    .expect("an approved request carries its Session token");
+                registry.mark_cookie_delivered(&pairing_request_id);
+                drop(registry);
+                json_with_cookie(
+                    StatusCode::OK,
+                    &PairApproved {
+                        status: "approved",
+                        device,
+                    },
+                    cookies::session_cookie(&token),
+                )
+            }
+        }
+        registry::PairingState::Denied => {
+            drop(registry);
+            json(StatusCode::OK, &PairPollStatus { status: "denied" })
+        }
+        registry::PairingState::Expired => {
+            drop(registry);
+            json(StatusCode::OK, &PairPollStatus { status: "expired" })
+        }
+    }
+}
+
+/// The display name for the Device-to-be: the Companion App's reported name,
+/// or the browser family and remote address for a Web Client
+/// (docs/host-api.md §3, "Pairing").
+fn derive_display_name(
+    kind: &str,
+    request: &PairRequest,
+    user_agent: &str,
+    remote_ip: &str,
+) -> String {
+    match kind {
+        "companion" => request
+            .device_name
+            .as_deref()
+            .or(request.model.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| user_agent::display_name(user_agent, remote_ip)),
+        _ => user_agent::display_name(user_agent, remote_ip),
+    }
 }
 
 /// The Session object of `GET /api/session` (docs/host-api.md §4.5).
@@ -265,6 +399,7 @@ async fn delete_session(State(state): State<SharedRegistry>, headers: HeaderMap)
 /// The stable error codes this slice's routes use (docs/host-api.md §1).
 const INVALID_REQUEST: &str = "invalid_request";
 const SESSION_REQUIRED: &str = "session_required";
+const NOT_FOUND: &str = "not_found";
 
 /// A 400 `invalid_request` error in the contract's error envelope.
 fn invalid_request(message: &str) -> Response {
@@ -278,6 +413,11 @@ fn session_required() -> Response {
         SESSION_REQUIRED,
         "A live Session is required.",
     )
+}
+
+/// A 404 `not_found` error in the contract's error envelope.
+fn not_found(message: &str) -> Response {
+    error(StatusCode::NOT_FOUND, NOT_FOUND, message)
 }
 
 /// The contract's error envelope (docs/host-api.md §1).
@@ -320,6 +460,15 @@ fn mint_id(prefix: &str, bytes: usize) -> String {
         id.push(HEX[(byte & 0x0f) as usize] as char);
     }
     id
+}
+
+/// The current time in milliseconds since the Unix epoch, for `asked_ms` and
+/// the lazy expiry checks (issue #78).
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the system clock is after the Unix epoch")
+        .as_millis() as u64
 }
 
 /// A JSON response with the contract's content type and `no-store`.

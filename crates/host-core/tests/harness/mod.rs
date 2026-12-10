@@ -19,7 +19,10 @@
 
 use std::path::Path;
 
-use host_core::{AdapterEnumerator, BindSpec, BoundAddr, Host, NetworkAdapter, SystemAdapters};
+use host_core::{
+    AdapterEnumerator, BindSpec, BoundAddr, Host, NetworkAdapter, PairingActionError,
+    PendingPairingRequest, SystemAdapters,
+};
 use tempfile::TempDir;
 
 /// The default client's browser User-Agent, so the Host names its Device from
@@ -169,6 +172,31 @@ impl TestHost {
     /// Sets the Approval toggle through the control face.
     pub fn set_approval_required(&self, required: bool) {
         self.host.set_approval_required(required)
+    }
+
+    /// Sets the pending-Pairing expiry in milliseconds (issue #78): a normal
+    /// config hook on the control face, used by the Host window and by tests
+    /// alike to observe the `expired` state.
+    pub fn set_pairing_expiry_ms(&self, ms: u64) {
+        self.host.set_pairing_expiry_ms(ms)
+    }
+
+    /// The pending Pairing requests in arrival order (issue #78), excluding
+    /// expired ones.
+    pub fn pending_pairing_requests(&self) -> Vec<PendingPairingRequest> {
+        self.host.pending_pairing_requests()
+    }
+
+    /// Approves a pending Pairing request (issue #78): creates the Device and
+    /// its Session, so the next poll sets the cookie.
+    pub fn approve_pairing_request(&self, id: &str) -> Result<(), PairingActionError> {
+        self.host.approve_pairing_request(id)
+    }
+
+    /// Denies a pending Pairing request (issue #78): the client's poll returns
+    /// denied and no cookie is ever set.
+    pub fn deny_pairing_request(&self, id: &str) -> Result<(), PairingActionError> {
+        self.host.deny_pairing_request(id)
     }
 
     /// The temporary Shared Folder this Host serves from.
