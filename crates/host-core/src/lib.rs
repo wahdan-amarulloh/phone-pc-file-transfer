@@ -668,6 +668,16 @@ impl Host {
         api::approval_required(&self.state)
     }
 
+    /// Whether a password is currently set (issue #56): new Devices then need
+    /// it to join rather than the Approval step. Reads the same shared state the
+    /// network face reports as `GET /api/host`'s `password_required`, so a Host
+    /// window's password card (issue #60) agrees with what a Device sees. A Host
+    /// over existing app-data seeds this from the persisted hash, so the state
+    /// survives a relaunch.
+    pub fn password_required(&self) -> bool {
+        api::password_set(&self.state)
+    }
+
     /// Sets the Host's optional password (issue #56).
     ///
     /// The password is stored only as an argon2id hash in the settings file
