@@ -261,6 +261,43 @@ where
     }
 }
 
+/// Supplies the source address the failed-credential rate limiter is keyed by
+/// (issue #57).
+///
+/// Production uses the socket's peer address ([`SocketPeerAddress`]), so one
+/// Device's failures never block another on the LAN. A seam-1 test injects its
+/// own source: loopback clients all share `127.0.0.1`, and `127.0.0.2` aliasing
+/// is unreliable on Windows, so the seam gives two cookie-jar clients distinct
+/// addresses without a test-only back door into the Host. The resolver sees the
+/// request's `User-Agent` as well as the peer address, so a test can tell its
+/// two harness clients apart by the distinct agents the harness already sets.
+/// A plain `Fn(SocketAddr, &str) -> String` is a `PeerAddressSource` too.
+pub trait PeerAddressSource: Send + Sync {
+    /// Returns the source address a credential attempt is counted against.
+    fn peer_address(&self, remote: std::net::SocketAddr, user_agent: &str) -> String;
+}
+
+impl<F> PeerAddressSource for F
+where
+    F: Fn(std::net::SocketAddr, &str) -> String + Send + Sync,
+{
+    fn peer_address(&self, remote: std::net::SocketAddr, user_agent: &str) -> String {
+        self(remote, user_agent)
+    }
+}
+
+/// The production peer-address source: the socket's peer IP, ignoring the
+/// User-Agent (issue #57). This is the plain-HTTP source address the contract
+/// counts failures against.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SocketPeerAddress;
+
+impl PeerAddressSource for SocketPeerAddress {
+    fn peer_address(&self, remote: std::net::SocketAddr, _user_agent: &str) -> String {
+        remote.ip().to_string()
+    }
+}
+
 /// The production enumerator: the OS's network interfaces, via `if-addrs`.
 ///
 /// It keeps operationally up IPv4 interfaces and orders them by adapter index.
@@ -322,6 +359,9 @@ pub struct Host {
     runtime: tokio::runtime::Handle,
     server: Option<RunningServer>,
     adapters: Box<dyn AdapterEnumerator + Send + Sync>,
+    /// The source address the failed-credential rate limiter keys on
+    /// (issue #57): the socket peer in production, injectable in a seam-1 test.
+    peer_address: std::sync::Arc<dyn PeerAddressSource + Send + Sync>,
     app_data_dir: PathBuf,
     settings: Settings,
     /// The registry shared with the network face: the Approval toggle, the
@@ -363,7 +403,8 @@ impl Host {
     /// at a temporary directory and passes a fixed adapter list, so it never
     /// touches the real user profile or the real interfaces. Production uses
     /// [`Host::new`]. A missing or corrupt settings file falls back to the
-    /// defaults.
+    /// defaults. Rate limiting keys on the socket's peer address
+    /// ([`SocketPeerAddress`]).
     pub fn with_app_data<E>(
         runtime: tokio::runtime::Handle,
         app_data_dir: impl Into<PathBuf>,
@@ -371,6 +412,41 @@ impl Host {
     ) -> Self
     where
         E: AdapterEnumerator + 'static,
+    {
+        Self::assemble(runtime, app_data_dir, enumerator, SocketPeerAddress)
+    }
+
+    /// Creates a stopped Host with a custom peer-address source (issue #57).
+    ///
+    /// Production uses [`SocketPeerAddress`] (the socket's peer IP). A seam-1
+    /// test injects its own source so two loopback clients — which share
+    /// `127.0.0.1`, and cannot rely on `127.0.0.2` aliasing on Windows — get
+    /// distinct rate-limit buckets without a test-only back door. Everything
+    /// else matches [`Host::with_app_data`].
+    pub fn with_peer_address_source<E, P>(
+        runtime: tokio::runtime::Handle,
+        app_data_dir: impl Into<PathBuf>,
+        enumerator: E,
+        peer_address: P,
+    ) -> Self
+    where
+        E: AdapterEnumerator + 'static,
+        P: PeerAddressSource + 'static,
+    {
+        Self::assemble(runtime, app_data_dir, enumerator, peer_address)
+    }
+
+    /// The shared constructor: settings, the seeded password hash, the adapter
+    /// enumerator and the peer-address source.
+    fn assemble<E, P>(
+        runtime: tokio::runtime::Handle,
+        app_data_dir: impl Into<PathBuf>,
+        enumerator: E,
+        peer_address: P,
+    ) -> Self
+    where
+        E: AdapterEnumerator + 'static,
+        P: PeerAddressSource + 'static,
     {
         let app_data_dir = app_data_dir.into();
         let settings = Settings::load(&app_data_dir);
@@ -384,6 +460,7 @@ impl Host {
             runtime,
             server: None,
             adapters: Box::new(enumerator),
+            peer_address: std::sync::Arc::new(peer_address),
             app_data_dir,
             settings,
             state,
@@ -621,6 +698,16 @@ impl Host {
         api::set_pairing_expiry_ms(&self.state, ms);
     }
 
+    /// Sets the failed-credential rate limit (issue #57): `max_failures` within
+    /// `window_ms` trigger a block of `block_ms`. The defaults are 5 failures
+    /// within 60 s triggering a 60 s block (docs/host-api.md §3); the Host
+    /// window and seam-1 tests alike use this normal config hook, so a test can
+    /// shorten the durations. Applies to new attempts immediately. In-memory
+    /// only.
+    pub fn set_rate_limit(&self, max_failures: u32, window_ms: u64, block_ms: u64) {
+        api::set_rate_limit(&self.state, max_failures, window_ms, block_ms);
+    }
+
     /// The pending Pairing requests (issue #78) in arrival order: the id,
     /// browser, remote address, derived display name and `asked_ms` the Host
     /// user needs to judge each request. A request whose expiry has passed is
@@ -693,7 +780,7 @@ impl Host {
             return Ok(server.bound);
         }
 
-        let app = api::router(self.state.clone());
+        let app = api::router(self.state.clone(), self.peer_address.clone());
         let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
         let task = self.runtime.spawn(async move {
             let listener = match bind_listener(bind).await {

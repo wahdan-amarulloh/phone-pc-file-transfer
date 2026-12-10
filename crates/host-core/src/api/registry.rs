@@ -107,6 +107,27 @@ pub(crate) struct Registry {
     /// Default 5 minutes (docs/host-api.md §3); configurable so a seam-1 test
     /// uses a short expiry and observes `expired`.
     pairing_expiry_ms: u64,
+    /// The failed-credential rate limit (issue #57): `max_failures` within
+    /// `window_ms` trigger a `block_ms` block. Defaults from
+    /// docs/host-api.md §3 (5 within 60 s → 60 s); the control face shortens
+    /// them so a seam-1 test observes the block and its expiry quickly.
+    rate_limit_max_failures: u32,
+    rate_limit_window_ms: u64,
+    rate_limit_block_ms: u64,
+    /// Per-source-address failed-credential buckets, in memory for the Host run
+    /// (issue #57). A restart — `clear_run` on Stop — clears them.
+    rate_limit_buckets: std::collections::HashMap<String, RateLimitBucket>,
+}
+
+/// A failed-credential bucket for one source address (issue #57).
+///
+/// `failures` holds the recent failure timestamps (within `window_ms` of now);
+/// `blocked_until` is `0` while no block is active and `now + block_ms` while
+/// one is. A success clears the bucket; `clear_run` drops every bucket.
+#[derive(Default)]
+struct RateLimitBucket {
+    failures: Vec<u64>,
+    blocked_until: u64,
 }
 
 impl Registry {
@@ -120,7 +141,65 @@ impl Registry {
             sessions: std::collections::HashMap::new(),
             pairing_requests: Vec::new(),
             pairing_expiry_ms: PAIRING_EXPIRY_MS,
+            rate_limit_max_failures: RATE_LIMIT_MAX_FAILURES,
+            rate_limit_window_ms: RATE_LIMIT_WINDOW_MS,
+            rate_limit_block_ms: RATE_LIMIT_BLOCK_MS,
+            rate_limit_buckets: std::collections::HashMap::new(),
         }
+    }
+
+    /// Sets the failed-credential rate limit (issue #57): `max_failures` within
+    /// `window_ms` trigger a `block_ms` block. The defaults are 5 within 60 s
+    /// triggering a 60 s block (docs/host-api.md §3); the control face and
+    /// seam-1 tests alike use this normal config hook. In-memory only.
+    pub(crate) fn set_rate_limit(&mut self, max_failures: u32, window_ms: u64, block_ms: u64) {
+        self.rate_limit_max_failures = max_failures;
+        self.rate_limit_window_ms = window_ms;
+        self.rate_limit_block_ms = block_ms;
+    }
+
+    /// Whether `source_addr` is currently blocked (issue #57), returning the
+    /// whole seconds to wait if so. Called *before* the credential is verified,
+    /// so a blocked Device learns nothing about whether its guess was right.
+    ///
+    /// An expired block reads as not blocked; the bucket stays until a success
+    /// clears it or `clear_run` drops it, and any new failure prunes stale
+    /// timestamps out of the window.
+    pub(crate) fn check_rate_limited(&self, source_addr: &str, now_ms: u64) -> Option<u64> {
+        let bucket = self.rate_limit_buckets.get(source_addr)?;
+        if now_ms >= bucket.blocked_until {
+            return None;
+        }
+        let remaining_ms = bucket.blocked_until - now_ms;
+        Some(remaining_ms.div_ceil(1000).max(1))
+    }
+
+    /// Records a failed credential check for `source_addr` (issue #57): prunes
+    /// failures older than the window, adds this one, and starts a block once
+    /// the threshold is reached. A pending/approved/denied/expired Pairing
+    /// request never reaches here — only a failed credential check does.
+    pub(crate) fn record_failed_credential(&mut self, source_addr: &str, now_ms: u64) {
+        let window_start = now_ms.saturating_sub(self.rate_limit_window_ms);
+        let threshold = self.rate_limit_max_failures as usize;
+        let block_ms = self.rate_limit_block_ms;
+
+        let bucket = self
+            .rate_limit_buckets
+            .entry(source_addr.to_string())
+            .or_default();
+        bucket
+            .failures
+            .retain(|&timestamp| timestamp > window_start);
+        bucket.failures.push(now_ms);
+        if bucket.failures.len() >= threshold {
+            bucket.blocked_until = now_ms.saturating_add(block_ms);
+        }
+    }
+
+    /// Clears the failed-credential bucket for `source_addr` on a success
+    /// (issue #57), so a correct credential resets the count.
+    pub(crate) fn reset_rate_limit(&mut self, source_addr: &str) {
+        self.rate_limit_buckets.remove(source_addr);
     }
 
     /// Whether a new Device needs Approval when no password is set.
@@ -285,13 +364,15 @@ impl Registry {
         }
     }
 
-    /// Ends every Session and drops every Device record and every Pairing
-    /// request. Called on `stop`, so a cookie from before a Stop is unknown
-    /// after the next Start.
+    /// Ends every Session, drops every Device record and every Pairing request,
+    /// and clears the failed-credential buckets. Called on `stop`, so a cookie
+    /// from before a Stop is unknown after the next Start, and a restart clears
+    /// the rate limit (issue #57).
     pub(crate) fn clear_run(&mut self) {
         self.devices.clear();
         self.sessions.clear();
         self.pairing_requests.clear();
+        self.rate_limit_buckets.clear();
     }
 
     /// Stores a held Pairing request (issue #78). It becomes pending and is
@@ -420,6 +501,16 @@ impl Registry {
 
 /// The default pending-Pairing expiry: 5 minutes (docs/host-api.md §3).
 const PAIRING_EXPIRY_MS: u64 = 5 * 60 * 1000;
+
+/// The default failed-credential threshold: 5 failures within the window
+/// (docs/host-api.md §3).
+const RATE_LIMIT_MAX_FAILURES: u32 = 5;
+
+/// The default failure-counting window: 60 seconds (docs/host-api.md §3).
+const RATE_LIMIT_WINDOW_MS: u64 = 60 * 1000;
+
+/// The default block duration: 60 seconds (docs/host-api.md §3).
+const RATE_LIMIT_BLOCK_MS: u64 = 60 * 1000;
 
 /// Locks the shared registry, treating a poisoned lock as the last value so a
 /// panicking handler never wedges the Host.

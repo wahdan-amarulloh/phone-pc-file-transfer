@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use host_core::{
     AdapterEnumerator, BindSpec, BoundAddr, ConnectedDevice, DeviceActionError, Host,
-    NetworkAdapter, PairingActionError, PendingPairingRequest, SystemAdapters,
+    NetworkAdapter, PairingActionError, PeerAddressSource, PendingPairingRequest, SystemAdapters,
 };
 use tempfile::TempDir;
 
@@ -105,6 +105,26 @@ impl TestHost {
         let runtime = build_runtime();
         let app_data = TempDir::new().expect("the temporary app-data folder should exist");
         let host = Host::with_app_data(runtime.handle().clone(), app_data.path(), enumerator);
+        let app_data_dir = app_data.path().to_path_buf();
+        Self::assemble(runtime, host, Some(app_data), app_data_dir)
+    }
+
+    /// Creates a stopped Host whose failed-credential rate limiter keys on the
+    /// injected peer-address source instead of the socket's peer IP (issue #57).
+    /// A seam-1 test uses this to give its two loopback clients distinct source
+    /// addresses, since `127.0.0.2` aliasing is unreliable on Windows.
+    pub fn with_peer_address_source<P>(peer_address: P) -> Self
+    where
+        P: PeerAddressSource + 'static,
+    {
+        let runtime = build_runtime();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let host = Host::with_peer_address_source(
+            runtime.handle().clone(),
+            app_data.path(),
+            SystemAdapters::new(),
+            peer_address,
+        );
         let app_data_dir = app_data.path().to_path_buf();
         Self::assemble(runtime, host, Some(app_data), app_data_dir)
     }
@@ -224,6 +244,14 @@ impl TestHost {
     /// alike to observe the `expired` state.
     pub fn set_pairing_expiry_ms(&self, ms: u64) {
         self.host.set_pairing_expiry_ms(ms)
+    }
+
+    /// Sets the failed-credential rate limit (issue #57): `max_failures` within
+    /// `window_ms` trigger a `block_ms` block. A normal config hook on the
+    /// control face, used by the Host window and by seam-1 tests alike to
+    /// observe the 429 and its expiry quickly.
+    pub fn set_rate_limit(&self, max_failures: u32, window_ms: u64, block_ms: u64) {
+        self.host.set_rate_limit(max_failures, window_ms, block_ms)
     }
 
     /// The pending Pairing requests in arrival order (issue #78), excluding

@@ -26,11 +26,20 @@ use serde::Serialize;
 
 use crate::{
     machine_name, ConnectedDevice, DeviceActionError, HttpRouter, PairingActionError,
-    PendingPairingRequest, PROTOCOL_VERSION,
+    PeerAddressSource, PendingPairingRequest, PROTOCOL_VERSION,
 };
 
 /// The registry shared by the network and control faces under a lock.
 pub(crate) type SharedRegistry = Arc<Mutex<registry::Registry>>;
+
+/// The network face's per-request state: the shared registry plus the
+/// peer-address source that keys the failed-credential rate limiter (issue
+/// #57). Both are cheap `Arc` clones, so axum can clone the state per request.
+#[derive(Clone)]
+pub(crate) struct NetworkState {
+    registry: SharedRegistry,
+    peer_address: Arc<dyn PeerAddressSource + Send + Sync>,
+}
 
 /// Creates the empty registry a Host holds from construction to drop.
 pub(crate) fn new_registry() -> SharedRegistry {
@@ -58,6 +67,18 @@ pub(crate) fn set_password_hash(state: &SharedRegistry, hash: Option<String>) {
 /// 5 minutes; a seam-1 test shortens it to observe `expired`.
 pub(crate) fn set_pairing_expiry_ms(state: &SharedRegistry, ms: u64) {
     registry::lock(state).set_pairing_expiry_ms(ms);
+}
+
+/// Sets the failed-credential rate limit (issue #57): `max_failures` within
+/// `window_ms` trigger a `block_ms` block. Defaults from docs/host-api.md §3;
+/// the control face shortens them so a seam-1 test observes the block quickly.
+pub(crate) fn set_rate_limit(
+    state: &SharedRegistry,
+    max_failures: u32,
+    window_ms: u64,
+    block_ms: u64,
+) {
+    registry::lock(state).set_rate_limit(max_failures, window_ms, block_ms);
 }
 
 /// The pending Pairing requests in arrival order (issue #78), excluding any
@@ -119,9 +140,17 @@ pub(crate) fn revoke_device(
 /// embedded in the binary so the Host never reads its own page from disk.
 const WEB_CLIENT_PAGE: &str = include_str!("../../../../web-client/index.html");
 
-/// Builds the network face's router over `state`.
-pub(crate) fn router(state: SharedRegistry) -> HttpRouter {
-    axum::Router::<SharedRegistry>::new()
+/// Builds the network face's router over `state` and the peer-address source
+/// that keys the rate limiter (issue #57).
+pub(crate) fn router(
+    registry: SharedRegistry,
+    peer_address: Arc<dyn PeerAddressSource + Send + Sync>,
+) -> HttpRouter {
+    let state = NetworkState {
+        registry,
+        peer_address,
+    };
+    axum::Router::<NetworkState>::new()
         .route("/", get(web_client_page))
         .route("/api/host", get(host_info))
         .route("/api/pair", post(pair))
@@ -153,9 +182,9 @@ struct HostInfo {
 }
 
 /// Serves `GET /api/host`: public, `Cache-Control: no-store`.
-async fn host_info(State(state): State<SharedRegistry>) -> Response {
+async fn host_info(State(state): State<NetworkState>) -> Response {
     let (password_required, approval_required) = {
-        let registry = registry::lock(&state);
+        let registry = registry::lock(&state.registry);
         (
             registry.password_hash().is_some(),
             registry.approval_required(),
@@ -220,7 +249,7 @@ struct PairPollStatus {
 /// Approval is on, and admitted at once (200 plus a Session cookie) while
 /// Approval is off.
 async fn pair(
-    State(state): State<SharedRegistry>,
+    State(state): State<NetworkState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Body,
@@ -243,19 +272,35 @@ async fn pair(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     let remote_ip = remote.ip().to_string();
+    let source_addr = state.peer_address.peer_address(remote, user_agent);
     let display_name = derive_display_name(kind, &request, user_agent, &remote_ip);
 
     // The password gate: while a password is set it decides admission, with no
     // Approval step. The hash is copied out and the lock released before the
     // memory-hard check runs off the async worker, so a slow hash never stalls
     // the runtime.
-    let stored_hash = registry::lock(&state).password_hash();
+    let stored_hash = registry::lock(&state.registry).password_hash();
     if let Some(hash) = stored_hash {
+        // The rate limit is checked *before* the credential is verified, so a
+        // blocked Device learns nothing about whether its guess was right
+        // (issue #57, docs/host-api.md §3).
+        let blocked = {
+            let registry = registry::lock(&state.registry);
+            registry.check_rate_limited(&source_addr, now_ms())
+        };
+        if let Some(retry_after_seconds) = blocked {
+            return rate_limited(retry_after_seconds);
+        }
+
         if !verify_off_worker(hash, request.password).await {
+            registry::lock(&state.registry).record_failed_credential(&source_addr, now_ms());
             return invalid_credential("The password is wrong or missing.");
         }
+        // A success resets the counter (issue #57).
+        registry::lock(&state.registry).reset_rate_limit(&source_addr);
+
         let browser = user_agent::browser_family(user_agent).to_string();
-        let mut registry = registry::lock(&state);
+        let mut registry = registry::lock(&state.registry);
         let (admitted, _session, token) =
             registry.admit_or_repair(browser, remote_ip, display_name, kind);
         drop(registry);
@@ -269,7 +314,10 @@ async fn pair(
         );
     }
 
-    let mut registry = registry::lock(&state);
+    // No password: the Approval path involves no credential check, so a
+    // pending/approved/denied/expired Pairing request never counts against the
+    // rate limit (issue #57).
+    let mut registry = registry::lock(&state.registry);
     if registry.approval_required() {
         // The request is now stored and pollable (issue #78); no Device or
         // Session exists until the Host user approves.
@@ -322,11 +370,11 @@ async fn pair(
 /// re-mints no cookie), `denied`, or `expired` (no cookie ever). An unknown id
 /// is 404 `not_found` in the error envelope.
 async fn poll_pair(
-    State(state): State<SharedRegistry>,
+    State(state): State<NetworkState>,
     Path(pairing_request_id): Path<String>,
 ) -> Response {
     let now = now_ms();
-    let mut registry = registry::lock(&state);
+    let mut registry = registry::lock(&state.registry);
 
     let Some(request) = registry.pairing_request(&pairing_request_id, now) else {
         return not_found("The pairing request id is unknown.");
@@ -410,11 +458,11 @@ struct SessionView {
 }
 
 /// Serves `GET /api/session`: the Session named by the live cookie, or 401.
-async fn session(State(state): State<SharedRegistry>, headers: HeaderMap) -> Response {
+async fn session(State(state): State<NetworkState>, headers: HeaderMap) -> Response {
     let Some(token) = cookies::session_token(&headers) else {
         return session_required();
     };
-    let registry = registry::lock(&state);
+    let registry = registry::lock(&state.registry);
     let Some(session) = registry.session(&token) else {
         return session_required();
     };
@@ -431,11 +479,11 @@ async fn session(State(state): State<SharedRegistry>, headers: HeaderMap) -> Res
 }
 
 /// Serves `DELETE /api/session`: ends the Session and clears the cookie, or 401.
-async fn delete_session(State(state): State<SharedRegistry>, headers: HeaderMap) -> Response {
+async fn delete_session(State(state): State<NetworkState>, headers: HeaderMap) -> Response {
     let Some(token) = cookies::session_token(&headers) else {
         return session_required();
     };
-    let ended = registry::lock(&state).end_session(&token);
+    let ended = registry::lock(&state.registry).end_session(&token);
     if !ended {
         return session_required();
     }
@@ -469,7 +517,7 @@ struct SessionRequest {
 /// to sign in with, so every attempt is 401 `invalid_credential` too. A
 /// malformed body or an unknown `client` is 400 `invalid_request`.
 async fn post_session(
-    State(state): State<SharedRegistry>,
+    State(state): State<NetworkState>,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     body: Body,
@@ -487,23 +535,41 @@ async fn post_session(
         _ => return invalid_request("The client must be \"web\" or \"companion\"."),
     };
 
-    let stored_hash = registry::lock(&state).password_hash();
-    let Some(hash) = stored_hash else {
-        return invalid_credential("No password is set; pair to join instead.");
-    };
-    if !verify_off_worker(hash, request.password).await {
-        return invalid_credential("The password is wrong or missing.");
-    }
-
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
+    let source_addr = state.peer_address.peer_address(remote, user_agent);
+
+    // The rate limit is checked before the credential is verified, so a blocked
+    // Device learns nothing: the correct password during the block is still
+    // 429 (issue #57, docs/host-api.md §3).
+    let blocked = {
+        let registry = registry::lock(&state.registry);
+        registry.check_rate_limited(&source_addr, now_ms())
+    };
+    if let Some(retry_after_seconds) = blocked {
+        return rate_limited(retry_after_seconds);
+    }
+
+    let stored_hash = registry::lock(&state.registry).password_hash();
+    let Some(hash) = stored_hash else {
+        // No password is set: there is no credential to check, so this is not
+        // a failed credential attempt and does not count against the limit.
+        return invalid_credential("No password is set; pair to join instead.");
+    };
+    if !verify_off_worker(hash, request.password).await {
+        registry::lock(&state.registry).record_failed_credential(&source_addr, now_ms());
+        return invalid_credential("The password is wrong or missing.");
+    }
+    // A success resets the counter (issue #57).
+    registry::lock(&state.registry).reset_rate_limit(&source_addr);
+
     let remote_ip = remote.ip().to_string();
     let display_name = user_agent::display_name(user_agent, &remote_ip);
     let browser = user_agent::browser_family(user_agent).to_string();
 
-    let mut registry = registry::lock(&state);
+    let mut registry = registry::lock(&state.registry);
     let (device, session, token) = registry.admit_or_repair(browser, remote_ip, display_name, kind);
     drop(registry);
 
@@ -521,6 +587,7 @@ const INVALID_REQUEST: &str = "invalid_request";
 const INVALID_CREDENTIAL: &str = "invalid_credential";
 const SESSION_REQUIRED: &str = "session_required";
 const NOT_FOUND: &str = "not_found";
+const RATE_LIMITED: &str = "rate_limited";
 
 /// A 400 `invalid_request` error in the contract's error envelope.
 fn invalid_request(message: &str) -> Response {
@@ -540,6 +607,27 @@ fn session_required() -> Response {
 /// #56): a wrong or missing password.
 fn invalid_credential(message: &str) -> Response {
     error(StatusCode::UNAUTHORIZED, INVALID_CREDENTIAL, message)
+}
+
+/// A 429 `rate_limited` error in the contract's error envelope (issue #57),
+/// carrying `retry_after_seconds` in the body and the matching `Retry-After`
+/// header (docs/host-api.md §3).
+fn rate_limited(retry_after_seconds: u64) -> Response {
+    let body = serde_json::to_vec(&ErrorEnvelope {
+        error: ApiError {
+            code: RATE_LIMITED,
+            message: format!("Too many failed attempts. Wait {retry_after_seconds} seconds."),
+            retry_after_seconds: Some(retry_after_seconds),
+        },
+    })
+    .expect("an API response serializes");
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::RETRY_AFTER, retry_after_seconds.to_string())
+        .body(Body::from(body))
+        .expect("a static header set builds")
 }
 
 /// Whether `presented` matches the stored argon2id `hash` (issue #56).
@@ -571,6 +659,10 @@ struct ErrorEnvelope {
 struct ApiError {
     code: &'static str,
     message: String,
+    /// Present only on `rate_limited` (issue #57): the seconds to wait, matching
+    /// the `Retry-After` header.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
 }
 
 /// Builds an error response in the envelope, with `Cache-Control: no-store`.
@@ -581,6 +673,7 @@ fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
             error: ApiError {
                 code,
                 message: message.to_string(),
+                retry_after_seconds: None,
             },
         },
     )
