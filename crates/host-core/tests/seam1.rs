@@ -59,10 +59,22 @@ async fn start_serves_the_web_client_page_over_http() {
         page.contains("<!doctype html>"),
         "GET / serves the embedded Web Client page, got: {page}"
     );
-    // The real page is the no-password join flow (issue #47): its join, pending
-    // and connected elements are in the markup the Host serves, even before the
-    // page's JavaScript runs. The page's own behavior is a manual checklist.
-    for element in ["id=\"join\"", "id=\"pending\"", "id=\"connected\""] {
+    // The real page carries the join, pending and connected elements of the
+    // no-password flow (issue #47) plus the password and QR-token elements of
+    // #59, all in the markup the Host serves even before the page's JavaScript
+    // runs. Their visibility is page state, not server state, and the page's
+    // own behavior is a manual checklist.
+    for element in [
+        "id=\"join\"",
+        "id=\"pending\"",
+        "id=\"connected\"",
+        "id=\"password-form\"",
+        "type=\"password\"",
+        "id=\"password-submit\"",
+        "id=\"password-error\"",
+        "id=\"rate-limited\"",
+        "id=\"token-fallback\"",
+    ] {
         assert!(
             page.contains(element),
             "the Web Client page has the {element} element, got: {page}"
