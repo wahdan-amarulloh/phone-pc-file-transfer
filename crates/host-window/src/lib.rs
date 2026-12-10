@@ -26,7 +26,9 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TaskExt as _, TestSupportExt as _, Window,
     WindowBounds, WindowOptions,
 };
-use host_core::{default_adapter, BindSpec, BoundAddr, Host, NetworkAdapter, DEFAULT_PORT};
+use host_core::{
+    default_adapter, BindSpec, BoundAddr, Host, NetworkAdapter, PairingToken, DEFAULT_PORT,
+};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use widgets::Tone;
@@ -76,9 +78,18 @@ const PORT_NOTE: &str = "Applies on the next Start.";
 /// The Connection screen's QR card title (docs/design/README.md, "Connection").
 const QR_TITLE: &str = "QR code";
 
-/// The caption under the QR: it encodes the bare address, no pairing token
-/// (that is #13/#61).
+/// The caption under the QR: it encodes the bare address when no password is
+/// set, or the address plus a Pairing Token when one is (issue #61).
 const QR_NOTE: &str = "Scan with a phone camera to open the address.";
+
+/// The single-use expiry note shown beside the QR while a password is set
+/// (docs/design/README.md, "Connection": "a QR card with Regenerate and a
+/// single-use expiry note"). It states the Pairing Token's rules from
+/// docs/host-api.md §3 and what Regenerate does (issue #61).
+const QR_EXPIRY_NOTE: &str = "Single-use code. It expires after 2 minutes; Regenerate replaces it.";
+
+/// The Regenerate control's label (docs/design/README.md, "Connection").
+const QR_REGENERATE: &str = "Regenerate";
 
 /// The note shown in place of the QR while the Host is stopped.
 const QR_UNAVAILABLE: &str = "Start the server to show the QR code.";
@@ -226,8 +237,9 @@ pub struct Shell {
     /// while stopped (the field then reads "Not running").
     connection_url: Option<String>,
     /// The QR the Connection screen last rendered: the payload and matrix the
-    /// card drew, re-encoded from `connection_url` on every render so it always
-    /// matches the shown URL. `None` while stopped. Read by the headless test.
+    /// card drew, re-encoded from the QR payload (the composed URL plus any
+    /// Pairing Token) on every render so it always matches what the card shows.
+    /// `None` while stopped. Read by the headless test.
     rendered_qr: Option<qr::QrEncoding>,
     adapter_menu_open: bool,
     /// Whether to show the first-Start Windows Firewall explanation, set on the
@@ -241,6 +253,10 @@ pub struct Shell {
     /// Whether a password is currently set, read from the control face's
     /// `password_required` (issue #60).
     password_set: bool,
+    /// The current Pairing Token read from the control face (issue #61): the
+    /// value the QR carries and when it expires. `None` while no password is
+    /// set, after a Stop, or once the token has expired or been spent.
+    pairing_token: Option<PairingToken>,
     /// The password card's inline flow (set form / remove confirmation).
     password_flow: PasswordFlow,
     /// The set form's two drafts. Cleared on submit or cancel so no plaintext
@@ -279,9 +295,24 @@ impl Shell {
                     .or_else(|| default_adapter(&adapters).map(|selection| selection.adapter));
                 let url = selected.as_ref().and_then(|adapter| host.url_for(adapter));
                 let password_set = host.password_required();
-                (adapters, selected, preferred_port, url, password_set)
+                // The Pairing Token only exists while a password is set
+                // (issue #58); a fresh run starts without one until it is set
+                // or regenerated (issue #61).
+                let pairing_token = if password_set {
+                    host.pairing_token()
+                } else {
+                    None
+                };
+                (
+                    adapters,
+                    selected,
+                    preferred_port,
+                    url,
+                    password_set,
+                    pairing_token,
+                )
             };
-            let (adapters, selected, preferred_port, url, password_set) = loaded;
+            let (adapters, selected, preferred_port, url, password_set, pairing_token) = loaded;
             let _ = this.update(cx, |this, cx| {
                 this.adapters = adapters;
                 this.selected_adapter = selected;
@@ -291,6 +322,7 @@ impl Shell {
                 this.preferred_port = preferred_port;
                 this.port_input = preferred_port.to_string();
                 this.password_set = password_set;
+                this.pairing_token = pairing_token;
                 cx.notify();
             });
         })
@@ -311,6 +343,7 @@ impl Shell {
             port_error: None,
             port_focus: cx.focus_handle(),
             password_set: false,
+            pairing_token: None,
             password_flow: PasswordFlow::Idle,
             password_enter: String::new(),
             password_confirm: String::new(),
@@ -374,7 +407,7 @@ impl Shell {
         let selected = self.selected_adapter.clone();
         let preferred_port = self.preferred_port;
         cx.spawn(async move |this, cx| {
-            let (started, show_firewall_tip) = {
+            let (started, show_firewall_tip, pairing_token) = {
                 let mut host = host.lock().await;
                 // Persist the preferred port and the shown adapter (issue #45),
                 // best-effort: a failed write must not block Start. The bind
@@ -399,10 +432,20 @@ impl Shell {
                     // Best-effort: a failed write must not undo the Start.
                     let _ = host.set_firewall_explanation_seen(true);
                 }
-                (started, show_firewall_tip)
+                // While running with a password set, the QR carries a Pairing
+                // Token (issue #61). A Start after a fresh launch has none
+                // (Stop clears it, #58), so mint one here; a token set while
+                // stopped is kept rather than needlessly invalidated.
+                let pairing_token = if started.is_ok() && host.password_required() {
+                    host.pairing_token()
+                        .or_else(|| host.regenerate_pairing_token())
+                } else {
+                    None
+                };
+                (started, show_firewall_tip, pairing_token)
             };
             let _ = this.update(cx, |this, cx| {
-                this.finish_start(started, show_firewall_tip, cx)
+                this.finish_start(started, show_firewall_tip, pairing_token, cx)
             });
         })
         .detach();
@@ -410,14 +453,18 @@ impl Shell {
 
     /// Records the outcome of `Host::start`: the bound address becomes the
     /// sidebar's display URL, or the block returns to Stopped. `show_firewall_tip`
-    /// raises the first-Start explanation exactly once (issue #40).
+    /// raises the first-Start explanation exactly once (issue #40), and
+    /// `pairing_token` is the token the QR carries while running with a password
+    /// (issue #61).
     fn finish_start(
         &mut self,
         started: std::io::Result<(BoundAddr, Option<String>)>,
         show_firewall_tip: bool,
+        pairing_token: Option<PairingToken>,
         cx: &mut Context<Self>,
     ) {
         self.firewall_tip_visible = show_firewall_tip;
+        self.pairing_token = pairing_token;
         self.server = match started {
             Ok((bound, url)) => {
                 self.connection_url = url;
@@ -433,6 +480,9 @@ impl Shell {
         self.server = ServerState::Stopping;
         self.connection_url = None;
         self.firewall_tip_visible = false;
+        // Stop clears the run's Pairing Token host-side (issue #58), so the QR
+        // must not keep showing a stale one (issue #61).
+        self.pairing_token = None;
         cx.notify();
 
         let host = Arc::clone(&self.host);
@@ -441,6 +491,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 this.server = ServerState::Stopped;
                 this.connection_url = None;
+                this.pairing_token = None;
                 cx.notify();
             });
         })
@@ -511,6 +562,37 @@ impl Shell {
         }
     }
 
+    /// The text the QR encodes (issue #61): the composed URL plus the Pairing
+    /// Token (`?pair_token=…`) while a password is set and the control face
+    /// offers a live token, and the bare URL otherwise (docs/host-api.md §3).
+    /// `None` while stopped, when there is no URL to encode.
+    fn qr_payload(&self) -> Option<String> {
+        let url = self.connection_url.as_deref()?;
+        match &self.pairing_token {
+            Some(token) if self.password_set => Some(format!("{url}?pair_token={}", token.token)),
+            _ => Some(url.to_string()),
+        }
+    }
+
+    /// Replaces the QR's Pairing Token through the control face's
+    /// `regenerate_pairing_token` (issue #58), which invalidates the previous
+    /// value host-side immediately, and re-renders the QR with the new one
+    /// (issue #61). The old scan stops working; the fresh scan joins.
+    fn regenerate_qr_token(&mut self, cx: &mut Context<Self>) {
+        let host = Arc::clone(&self.host);
+        cx.spawn(async move |this, cx| {
+            let token = {
+                let host = host.lock().await;
+                host.regenerate_pairing_token()
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.pairing_token = token;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Opens the inline set-password form, clearing any prior drafts so a
     /// reopened form never echoes a prior plaintext (issue #60).
     fn open_password_form(&mut self, cx: &mut Context<Self>) {
@@ -577,14 +659,20 @@ impl Shell {
         self.password_confirm.clear();
         self.password_error = None;
         cx.spawn(async move |this, cx| {
-            let result = {
+            let (result, pairing_token) = {
                 let mut host = host.lock().await;
-                host.set_password(&password)
+                let result = host.set_password(&password);
+                // Setting a password mints a fresh Pairing Token on the control
+                // face (issue #58); read it back so the QR shows it at once
+                // (issue #61).
+                let pairing_token = result.as_ref().ok().and_then(|_| host.pairing_token());
+                (result, pairing_token)
             };
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
                         this.password_set = true;
+                        this.pairing_token = pairing_token;
                         this.password_flow = PasswordFlow::Idle;
                         this.password_enter.clear();
                         this.password_confirm.clear();
@@ -613,6 +701,10 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 if result.is_ok() {
                     this.password_set = false;
+                    // Removing the password discards the Pairing Token host-side
+                    // (issue #58), so the QR must not keep carrying one (issue
+                    // #61).
+                    this.pairing_token = None;
                     this.password_flow = PasswordFlow::Idle;
                 }
                 cx.notify();
@@ -735,15 +827,18 @@ impl Shell {
             )
     }
 
-    /// The Connection screen: the adapter / port / address settings card beside
-    /// the QR card (docs/design/README.md, "Connection"). The password and
-    /// Approval cards are later tickets; the pairing-token QR is #13/#61.
+    /// The Connection screen: the adapter / port / address settings card and the
+    /// password card beside the QR card (docs/design/README.md, "Connection").
+    /// The Approval card is a later ticket; the password card is #60 and the
+    /// pairing-token QR is #61.
     fn render_connection(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Re-encode the composed URL on every render, so the QR tracks the
-        // adapter and port; `None` while stopped hides the code. Stored for the
-        // headless test to compare against a freshly encoded URL.
+        // Re-encode the QR payload on every render, so the QR tracks the adapter
+        // and port (#44) and the Pairing Token (#61): the address plus
+        // `?pair_token=…` while a password is set and a live token exists, the
+        // bare URL otherwise. `None` while stopped hides the code. Stored for
+        // the headless test to compare against a freshly encoded payload.
         let qr = self
-            .connection_url
+            .qr_payload()
             .as_deref()
             .and_then(qr::QrEncoding::encode);
         self.rendered_qr = qr.clone();
@@ -950,7 +1045,7 @@ impl Shell {
                             )
                             .child(self.render_password_card(cx)),
                     )
-                    .child(self.render_qr_card(qr)),
+                    .child(self.render_qr_card(qr, cx)),
             )
     }
 
@@ -1175,8 +1270,14 @@ impl Shell {
 
     /// The QR card beside the settings card (docs/design/README.md,
     /// "Connection"): the composed URL's QR, or an unavailable note while
-    /// stopped. The Regenerate control and expiry note are #13 and stay out.
-    fn render_qr_card(&self, qr: Option<qr::QrEncoding>) -> impl IntoElement {
+    /// stopped. While a password is set the card also carries the Regenerate
+    /// control and the single-use expiry note (issue #61); with no password
+    /// there is no Pairing Token to regenerate, so both are absent.
+    fn render_qr_card(
+        &self,
+        qr: Option<qr::QrEncoding>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let body: AnyElement = match qr {
             Some(encoding) => div()
                 .id("connection-qr-code")
@@ -1202,7 +1303,39 @@ impl Shell {
                 .into_any_element(),
         };
 
-        div()
+        // The token-only controls appear exactly while a password is set: the
+        // expiry note states the Pairing Token's rules and Regenerate swaps the
+        // token the QR carries (issue #61).
+        let token_controls = self.password_set.then(|| {
+            div()
+                .id("qr-token-controls")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .id("qr-expiry-note")
+                        .test_support()
+                        .aria_label(QR_EXPIRY_NOTE)
+                        .flex()
+                        .items_start()
+                        .gap(px(6.))
+                        .text_size(px(12.))
+                        .text_color(rgba(colors::TEXT_MUTED))
+                        .child(IconName::Info)
+                        .child(QR_EXPIRY_NOTE),
+                )
+                .child(
+                    Button::new("qr-regenerate")
+                        .secondary()
+                        .label(QR_REGENERATE)
+                        .icon(IconName::RefreshCw)
+                        .on_click(cx.listener(|this, _, _window, cx| this.regenerate_qr_token(cx))),
+                )
+        });
+
+        let mut card = div()
             .id("connection-qr-card")
             .test_support()
             .flex()
@@ -1225,7 +1358,11 @@ impl Shell {
                     .text_size(px(12.))
                     .text_color(rgba(colors::TEXT_MUTED))
                     .child(QR_NOTE),
-            )
+            );
+        if let Some(controls) = token_controls {
+            card = card.child(controls);
+        }
+        card
     }
 }
 
@@ -3451,6 +3588,277 @@ mod tests {
             assert!(
                 window.find("password-set-action").visible(),
                 "the relaunched card offers Set password"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Reads the Host's current Pairing Token (issue #58) off its own runtime,
+    /// for a non-async test thread (issue #61).
+    fn runtime_pairing_token(
+        runtime: &tokio::runtime::Runtime,
+        host: &SharedHost,
+    ) -> host_core::PairingToken {
+        let host = Arc::clone(host);
+        runtime
+            .block_on(async move { host.lock().await.pairing_token() })
+            .expect("a set password exposes a Pairing Token")
+    }
+
+    /// Sets a password through the Connection screen's inline form, which mints
+    /// a Pairing Token on the control face (issues #60, #58, #61).
+    fn set_password_through_the_card(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("password-set-action", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("password-enter-field", cx);
+            window.input("correct horse", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("password-confirm-field", cx);
+            window.input("correct horse", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("password-submit", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("password-status-pill")
+                .and_then(|pill| pill.label().map(str::to_string))
+                == Some(PASSWORD_SET_PILL.to_string())
+        });
+    }
+
+    /// The Connection screen's QR payload: the address plus the control face's
+    /// current Pairing Token when a password is set, and the address alone when
+    /// no password is set (issue #61). Regenerate swaps the token, so the drawn
+    /// QR re-renders with the new value and the old one dies host-side.
+    #[gpui_kit::test]
+    fn a_password_set_qr_carries_the_pairing_token_and_regenerate_swaps_it(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let (shell_under_test, host) = open_shell_window_with_password_store(cx, app_data.path());
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+            ..
+        } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_connection_loaded(cx, window);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+
+        // No password yet: the QR is the bare URL, and the token controls are
+        // absent (acceptance: "With no password set ... no Regenerate control
+        // or expiry note shown").
+        let bare_url = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+        let bare = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("the running Connection screen rendered a QR");
+        assert_eq!(
+            bare.payload(),
+            bare_url,
+            "without a password the QR stays the bare URL"
+        );
+        assert!(
+            !bare.payload().contains("pair_token="),
+            "no token is appended without a password"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("qr-regenerate").is_none(),
+                "no Regenerate control without a password"
+            );
+            assert!(
+                window.try_find("qr-expiry-note").is_none(),
+                "no single-use expiry note without a password"
+            );
+        })
+        .unwrap();
+
+        // Setting a password mints the Pairing Token the QR must carry.
+        set_password_through_the_card(cx, window);
+        let first = runtime_pairing_token(&_runtime, &host);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let shown_url = cx
+            .update_window(window, |_, window, _| {
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+        let password_payload = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("the QR is drawn");
+        assert_eq!(
+            password_payload.payload(),
+            format!("{shown_url}?pair_token={}", first.token),
+            "the QR encodes the address plus the control face's current token"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("qr-regenerate").visible(),
+                "a password shows the Regenerate control"
+            );
+            assert_eq!(
+                window.find("qr-expiry-note").label(),
+                Some(QR_EXPIRY_NOTE),
+                "a password shows the single-use expiry note"
+            );
+        })
+        .unwrap();
+
+        let old_payload = password_payload.payload().to_string();
+
+        // Regenerate: the control face mints a new token, invalidating the old
+        // one, and the QR re-renders with it.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("qr-regenerate", cx);
+        })
+        .unwrap();
+        let probe = shell.clone();
+        let waiting_for = old_payload.clone();
+        wait_for_window(cx, window, move |window, cx| {
+            window.render_frame(cx);
+            probe
+                .read(cx)
+                .rendered_qr()
+                .map(|qr| qr.payload().to_string())
+                != Some(waiting_for.clone())
+        });
+
+        let second = runtime_pairing_token(&_runtime, &host);
+        assert_ne!(
+            first.token, second.token,
+            "Regenerate replaces the Pairing Token"
+        );
+        let regenerated = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("Regenerate re-rendered the QR");
+        assert_eq!(
+            regenerated.payload(),
+            format!("{shown_url}?pair_token={}", second.token),
+            "the QR carries the newly regenerated token"
+        );
+        assert_ne!(
+            regenerated.payload(),
+            old_payload,
+            "the old token is no longer in the QR"
+        );
+    }
+
+    /// Without a password the QR stays the bare URL and the token-only controls
+    /// (Regenerate and the single-use expiry note) are not shown (issue #61).
+    #[gpui_kit::test]
+    fn without_a_password_the_qr_stays_bare_and_shows_no_token_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+            _app_data,
+        } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_connection_loaded(cx, window);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+
+        let shown_url = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+        let rendered = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("the running Connection screen rendered a QR");
+        assert_eq!(
+            rendered.payload(),
+            shown_url,
+            "without a password the QR is the bare URL"
+        );
+        assert!(
+            !rendered.payload().contains("pair_token="),
+            "without a password no token is appended"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("qr-regenerate").is_none(),
+                "no Regenerate control without a password"
+            );
+            assert!(
+                window.try_find("qr-expiry-note").is_none(),
+                "no single-use expiry note without a password"
             );
         })
         .unwrap();
