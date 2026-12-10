@@ -59,6 +59,10 @@ fn a_host_over_a_fresh_app_data_reports_the_defaults() {
         "the concurrency limit defaults to 3"
     );
     assert!(!host.start_on_launch(), "start-on-launch defaults to off");
+    assert!(
+        !host.firewall_explanation_seen(),
+        "the firewall explanation is unseen on a fresh store"
+    );
     assert_eq!(
         host.receive_folder(),
         None,
@@ -283,6 +287,29 @@ fn mutations_survive_a_relaunch_over_the_same_app_data() {
 }
 
 #[test]
+fn the_firewall_explanation_flag_round_trips_and_persists() {
+    let app_data = TempDir::new().expect("the app-data folder should exist");
+    let runtime = test_runtime();
+
+    {
+        let mut host = host_over(runtime.handle(), app_data.path());
+        assert!(!host.firewall_explanation_seen(), "the flag starts unseen");
+        host.set_firewall_explanation_seen(true)
+            .expect("recording the explanation should persist");
+        assert!(
+            host.firewall_explanation_seen(),
+            "the flag round-trips on the control face"
+        );
+    }
+
+    let relaunched = host_over(runtime.handle(), app_data.path());
+    assert!(
+        relaunched.firewall_explanation_seen(),
+        "a fresh launch over the same app-data sees the recorded flag"
+    );
+}
+
+#[test]
 fn deleting_the_settings_file_restores_the_defaults() {
     let app_data = TempDir::new().expect("the app-data folder should exist");
     let (_first_base, first) = shared_subfolder("first");
@@ -294,6 +321,8 @@ fn deleting_the_settings_file_restores_the_defaults() {
             .expect("adding the Shared Folder should persist");
         host.set_concurrency(9)
             .expect("setting the concurrency limit should persist");
+        host.set_firewall_explanation_seen(true)
+            .expect("recording the explanation should persist");
     }
 
     std::fs::remove_file(app_data.path().join("settings.json"))
@@ -304,6 +333,10 @@ fn deleting_the_settings_file_restores_the_defaults() {
     assert_eq!(relaunched.receive_folder(), None);
     assert_eq!(relaunched.concurrency(), DEFAULT_CONCURRENCY);
     assert!(!relaunched.start_on_launch());
+    assert!(
+        !relaunched.firewall_explanation_seen(),
+        "deleting the flag makes the explanation appear on the next first Start"
+    );
 }
 
 #[test]

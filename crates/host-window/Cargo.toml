@@ -19,3 +19,6 @@ qrcode = { version = "=0.15.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+# The first-Start firewall test points the Host's settings at a temporary
+# app-data folder so it never touches the real user profile (issue #40).
+tempfile = "=3.27.0"

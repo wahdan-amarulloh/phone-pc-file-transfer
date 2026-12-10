@@ -437,6 +437,21 @@ impl Host {
         self.commit(next)
     }
 
+    /// Whether the first-Start Windows Firewall explanation has been shown
+    /// (issue #40). Off until the first Start records it.
+    pub fn firewall_explanation_seen(&self) -> bool {
+        self.settings.firewall_explanation_seen
+    }
+
+    /// Records whether the first-Start Windows Firewall explanation has been
+    /// shown, so later Starts skip it. Fails when the settings cannot be
+    /// persisted; on failure nothing changes.
+    pub fn set_firewall_explanation_seen(&mut self, seen: bool) -> std::io::Result<()> {
+        let mut next = self.settings.clone();
+        next.firewall_explanation_seen = seen;
+        self.commit(next)
+    }
+
     /// Persists `next` and only then adopts it, so a failed save leaves both the
     /// in-memory settings and the file at their previous values.
     fn commit(&mut self, next: Settings) -> std::io::Result<()> {

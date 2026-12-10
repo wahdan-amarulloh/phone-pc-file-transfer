@@ -44,6 +44,11 @@ pub const MONO_FONT: &str = "JetBrains Mono";
 /// (docs/design/README.md, "Approval dialog").
 const SECURITY_SUMMARY: &str = "No password · Approval on";
 
+/// The first-Start explanation of the Windows Firewall prompt (issue #40): the
+/// user should allow access on Private networks, or a phone on the LAN cannot
+/// reach the Host (docs/roadmap.md, manual checklist).
+const FIREWALL_EXPLANATION: &str = "Windows may ask to allow the Host through the firewall. Allow access on Private networks so your phone can reach it.";
+
 /// The plain-HTTP notice pinned to the sidebar bottom (ADR 0001).
 const PLAIN_HTTP_NOTICE: &str = "Plain HTTP in v1. Traffic on this network is not encrypted.";
 
@@ -149,6 +154,9 @@ pub struct Shell {
     /// matches the shown URL. `None` while stopped. Read by the headless test.
     rendered_qr: Option<qr::QrEncoding>,
     adapter_menu_open: bool,
+    /// Whether to show the first-Start Windows Firewall explanation, set on the
+    /// first successful Start while the persisted flag was unseen (issue #40).
+    firewall_tip_visible: bool,
     /// The preferred port applied on the next Start, plus the field's text.
     preferred_port: u16,
     port_input: String,
@@ -192,6 +200,7 @@ impl Shell {
             connection_url: None,
             rendered_qr: None,
             adapter_menu_open: false,
+            firewall_tip_visible: false,
             preferred_port: DEFAULT_PORT,
             port_input: DEFAULT_PORT.to_string(),
             port_error: None,
@@ -253,26 +262,41 @@ impl Shell {
         let selected = self.selected_adapter.clone();
         let preferred_port = self.preferred_port;
         cx.spawn(async move |this, cx| {
-            let started = {
+            let (started, show_firewall_tip) = {
                 let mut host = host.lock().await;
+                // The explanation is informational, never a gate: Start runs
+                // first, and only a successful first Start records the flag and
+                // asks the window to show the explanation.
+                let unseen = !host.firewall_explanation_seen();
                 let started = host.start(BindSpec::AllInterfaces { preferred_port }).await;
-                started.map(|bound| {
+                let started = started.map(|bound| {
                     let url = selected.as_ref().and_then(|adapter| host.url_for(adapter));
                     (bound, url)
-                })
+                });
+                let show_firewall_tip = unseen && started.is_ok();
+                if show_firewall_tip {
+                    // Best-effort: a failed write must not undo the Start.
+                    let _ = host.set_firewall_explanation_seen(true);
+                }
+                (started, show_firewall_tip)
             };
-            let _ = this.update(cx, |this, cx| this.finish_start(started, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.finish_start(started, show_firewall_tip, cx)
+            });
         })
         .detach();
     }
 
     /// Records the outcome of `Host::start`: the bound address becomes the
-    /// sidebar's display URL, or the block returns to Stopped.
+    /// sidebar's display URL, or the block returns to Stopped. `show_firewall_tip`
+    /// raises the first-Start explanation exactly once (issue #40).
     fn finish_start(
         &mut self,
         started: std::io::Result<(BoundAddr, Option<String>)>,
+        show_firewall_tip: bool,
         cx: &mut Context<Self>,
     ) {
+        self.firewall_tip_visible = show_firewall_tip;
         self.server = match started {
             Ok((bound, url)) => {
                 self.connection_url = url;
@@ -287,6 +311,7 @@ impl Shell {
     fn stop_server(&mut self, cx: &mut Context<Self>) {
         self.server = ServerState::Stopping;
         self.connection_url = None;
+        self.firewall_tip_visible = false;
         cx.notify();
 
         let host = Arc::clone(&self.host);
@@ -795,7 +820,11 @@ impl Render for Shell {
                                 .into_any_element(),
                             Screen::Connection => self.render_connection(cx).into_any_element(),
                         };
-                        div()
+                        // The main area is a column, so the first-Start
+                        // firewall explanation can sit above the screen
+                        // content like a dialog's warning InlineBanner
+                        // (docs/design/README.md, "Approval dialog").
+                        let mut area = div()
                             .id("main-area")
                             .test_support()
                             .flex_1()
@@ -803,7 +832,21 @@ impl Render for Shell {
                             .min_w_0()
                             .bg(rgba(colors::WINDOW))
                             .flex()
-                            .child(content)
+                            .flex_col();
+                        if self.firewall_tip_visible {
+                            area = area.child(
+                                div()
+                                    .id("firewall-explanation-row")
+                                    .px(px(32.))
+                                    .pt(px(24.))
+                                    .child(widgets::inline_banner(
+                                        "firewall-explanation",
+                                        FIREWALL_EXPLANATION,
+                                        Tone::Warning,
+                                    )),
+                            );
+                        }
+                        area.child(div().flex_1().min_h_0().flex().child(content))
                     }),
             )
     }
@@ -889,7 +932,9 @@ mod tests {
     use gpui_kit::base::Root;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::TestAppContext;
+    use std::path::Path;
     use std::time::{Duration, Instant};
+    use tempfile::TempDir;
 
     /// The shell under test, plus the Host runtime it runs on. The runtime is
     /// kept alive for the whole test so the Host's tasks can complete.
@@ -917,6 +962,20 @@ mod tests {
         let runtime = Arc::new(test_runtime());
         let host: SharedHost = Arc::new(Mutex::new(Host::with_enumerator(
             runtime.handle().clone(),
+            move || Ok(adapters.clone()),
+        )));
+        open_shell_window_for(cx, host, runtime)
+    }
+
+    /// Opens the shell around a Host whose settings live in `app_data`, with a
+    /// fixed adapter list, so the first-Start firewall flag writes to a
+    /// temporary folder and never touches the real user profile (issue #40).
+    fn open_shell_window_with_app_data(cx: &mut TestAppContext, app_data: &Path) -> TestShell {
+        let runtime = Arc::new(test_runtime());
+        let adapters = adapters(&[(1, "Ethernet", "192.168.1.5")]);
+        let host: SharedHost = Arc::new(Mutex::new(Host::with_app_data(
+            runtime.handle().clone(),
+            app_data,
             move || Ok(adapters.clone()),
         )));
         open_shell_window_for(cx, host, runtime)
@@ -1337,6 +1396,158 @@ mod tests {
                 window.find("host-url").label().map(str::to_string),
                 Some(url.clone()),
                 "a double press still leads to exactly one running Host"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The first Start shows the Windows Firewall explanation, records the
+    /// flag in the app-data settings store, and still starts the Host. A later
+    /// Start in the same process skips the explanation (issue #40).
+    #[gpui_kit::test]
+    fn the_first_start_shows_the_firewall_explanation_once_and_keeps_start_working(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+        } = open_shell_window_with_app_data(cx, app_data.path());
+
+        // Nothing is explained before the first Start.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("firewall-explanation").is_none(),
+                "the explanation waits for the first Start"
+            );
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+
+        // The first Start shows the explanation and still reaches Running.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            let banner = window.find("firewall-explanation");
+            assert!(
+                banner.visible(),
+                "the first Start shows the firewall explanation"
+            );
+            let message = banner
+                .label()
+                .expect("the explanation carries its message")
+                .to_lowercase();
+            assert!(
+                message.contains("firewall"),
+                "the explanation names the firewall, got: {message}"
+            );
+            assert!(
+                message.contains("private networks"),
+                "the explanation says to allow access on Private networks, got: {message}"
+            );
+            assert!(
+                window
+                    .find("host-url")
+                    .label()
+                    .is_some_and(|url| url.starts_with("http://")),
+                "the Host still started"
+            );
+        })
+        .unwrap();
+
+        // The flag was written: a fresh Host over the same app-data sees it.
+        let relaunched = Host::with_app_data(_runtime.handle().clone(), app_data.path(), || {
+            Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+        });
+        assert!(
+            relaunched.firewall_explanation_seen(),
+            "the first Start records the flag in the settings store"
+        );
+
+        // Stop, then Start again in the same process: no explanation, and
+        // Start still succeeds.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Stopped));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert!(
+                window.try_find("firewall-explanation").is_none(),
+                "a later Start in the same process skips the explanation"
+            );
+            assert!(
+                window
+                    .find("host-url")
+                    .label()
+                    .is_some_and(|url| url.starts_with("http://")),
+                "the second Start still runs the Host"
+            );
+        })
+        .unwrap();
+    }
+
+    /// A fresh launch with the persisted flag already set shows no explanation
+    /// on Start (issue #40).
+    #[gpui_kit::test]
+    fn a_fresh_launch_with_the_flag_set_shows_no_firewall_explanation(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+
+        // A previous first Start recorded the flag.
+        {
+            let runtime = test_runtime();
+            let mut previous =
+                Host::with_app_data(runtime.handle().clone(), app_data.path(), || {
+                    Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+                });
+            previous
+                .set_firewall_explanation_seen(true)
+                .expect("recording the explanation should persist");
+        }
+
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+        } = open_shell_window_with_app_data(cx, app_data.path());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert!(
+                window.try_find("firewall-explanation").is_none(),
+                "a fresh launch with the flag set shows no explanation"
+            );
+            assert!(
+                window
+                    .find("host-url")
+                    .label()
+                    .is_some_and(|url| url.starts_with("http://")),
+                "Start still runs the Host"
             );
         })
         .unwrap();

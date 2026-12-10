@@ -49,6 +49,11 @@ pub(crate) struct Settings {
     /// Whether the server starts when the Host launches.
     #[serde(default)]
     pub(crate) start_on_launch: bool,
+    /// Whether the first-Start Windows Firewall explanation has been shown
+    /// (issue #40). `false` until the first Start records it; every later
+    /// Start — in the same run or a fresh launch — skips the explanation.
+    #[serde(default)]
+    pub(crate) firewall_explanation_seen: bool,
 }
 
 fn default_concurrency() -> u32 {
@@ -62,6 +67,7 @@ impl Default for Settings {
             receive_folder: None,
             concurrency: DEFAULT_CONCURRENCY,
             start_on_launch: false,
+            firewall_explanation_seen: false,
         }
     }
 }
