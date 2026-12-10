@@ -32,20 +32,68 @@ const PLACEHOLDER_PAGE: &str = concat!(
     "</html>\n",
 );
 
+/// The port the Host prefers when it binds all interfaces.
+///
+/// Per `docs/spec.md` the default port is fixed and in the high range, with
+/// automatic fallback if busy. It sits above the privileged range so the Host
+/// needs no elevation, and below the dynamic range so it is stable across runs.
+pub const DEFAULT_PORT: u16 = 45152;
+
+/// How many ports above [`DEFAULT_PORT`] the Host tries before it falls back to
+/// an OS-chosen ephemeral port.
+pub const PORT_FALLBACK_ATTEMPTS: u16 = 10;
+
+/// Where the Host's network face binds and how it chooses its port.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BindSpec {
+    /// Bind every interface (`0.0.0.0`) on [`DEFAULT_PORT`], trying the next
+    /// free port upward ([`PORT_FALLBACK_ATTEMPTS`] attempts) and then an
+    /// OS-chosen ephemeral port. This is the default: phones on the local
+    /// network reach the Host through whichever adapter the window shows.
+    #[default]
+    AllInterfaces,
+    /// Bind loopback (`127.0.0.1`) on an OS-chosen ephemeral port, so tests run
+    /// in-process without a fixed port or network exposure.
+    Loopback,
+}
+
+/// The address and port the Host's network face actually bound.
+///
+/// The port can differ from [`DEFAULT_PORT`] when that port was busy. A caller
+/// composes `http://<adapter-ip>:<bound-port>` for whichever adapter it shows;
+/// [`BoundAddr::url`] gives the URL for the bound IP itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundAddr {
+    /// The bound IP address (`0.0.0.0` for [`BindSpec::AllInterfaces`]).
+    pub ip: std::net::IpAddr,
+    /// The bound port.
+    pub port: u16,
+}
+
+impl BoundAddr {
+    /// The base URL for the bound IP and port.
+    pub fn url(&self) -> String {
+        match self.ip {
+            std::net::IpAddr::V4(ip) => format!("http://{ip}:{}", self.port),
+            std::net::IpAddr::V6(ip) => format!("http://[{ip}]:{}", self.port),
+        }
+    }
+}
+
 /// The Host core's control face: the window and tests drive the server through it.
 ///
 /// A `Host` accepts its runtime (ADR 0005) and runs every task on it, so tests
 /// run it headless and the Host window runs it on a background runtime while the
-/// GPUI executor stays separate. `start` binds an ephemeral port and reports the
-/// bound URL; `stop` ends the server and releases the port so the same value can
-/// be started again on a new ephemeral port.
+/// GPUI executor stays separate. `start` binds according to a [`BindSpec`] and
+/// reports the bound address; `stop` ends the server and releases the port so
+/// the same value can be started again.
 pub struct Host {
     runtime: tokio::runtime::Handle,
     server: Option<RunningServer>,
 }
 
 struct RunningServer {
-    url: String,
+    bound: BoundAddr,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -58,19 +106,19 @@ impl Host {
         }
     }
 
-    /// Starts the network face on an ephemeral port and reports the Host URL.
+    /// Starts the network face according to `bind` and reports the bound address.
     ///
-    /// Calling `start` while already running returns the current URL without
-    /// binding a second listener.
-    pub async fn start(&mut self) -> std::io::Result<String> {
+    /// Calling `start` while already running returns the current bound address
+    /// without binding a second listener, whatever `bind` asks for.
+    pub async fn start(&mut self, bind: BindSpec) -> std::io::Result<BoundAddr> {
         if let Some(server) = &self.server {
-            return Ok(server.url.clone());
+            return Ok(server.bound);
         }
 
         let app = router();
         let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
         let task = self.runtime.spawn(async move {
-            let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
+            let listener = match bind_listener(bind).await {
                 Ok(listener) => listener,
                 Err(error) => {
                     let _ = addr_tx.send(Err(error));
@@ -84,19 +132,18 @@ impl Host {
                     return;
                 }
             };
-            let _ = addr_tx.send(Ok(addr));
+            let _ = addr_tx.send(Ok(BoundAddr {
+                ip: addr.ip(),
+                port: addr.port(),
+            }));
             let _ = axum::serve(listener, app).await;
         });
 
-        let addr = addr_rx
+        let bound = addr_rx
             .await
             .map_err(|_| std::io::Error::other("the Host stopped before it could start"))??;
-        let url = format!("http://{addr}");
-        self.server = Some(RunningServer {
-            url: url.clone(),
-            task,
-        });
-        Ok(url)
+        self.server = Some(RunningServer { bound, task });
+        Ok(bound)
     }
 
     /// Stops the network face, releasing the port it was bound to.
@@ -106,6 +153,33 @@ impl Host {
             let _ = server.task.await;
         }
     }
+}
+
+/// Binds the listener for `bind`, trying the preferred ports in order.
+///
+/// `AllInterfaces` never fails merely because the preferred port is busy: it
+/// walks a bounded run of ports upward and finally lets the OS choose one.
+async fn bind_listener(bind: BindSpec) -> std::io::Result<tokio::net::TcpListener> {
+    match bind {
+        BindSpec::Loopback => {
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await
+        }
+        BindSpec::AllInterfaces => {
+            let interface = std::net::Ipv4Addr::UNSPECIFIED;
+            for port in preferred_ports() {
+                if let Ok(listener) = tokio::net::TcpListener::bind((interface, port)).await {
+                    return Ok(listener);
+                }
+            }
+            tokio::net::TcpListener::bind((interface, 0)).await
+        }
+    }
+}
+
+/// The ports `AllInterfaces` tries, in order: the preferred port and a bounded
+/// run above it.
+fn preferred_ports() -> impl Iterator<Item = u16> {
+    (0..=PORT_FALLBACK_ATTEMPTS).filter_map(|offset| DEFAULT_PORT.checked_add(offset))
 }
 
 fn router() -> HttpRouter {
@@ -159,10 +233,20 @@ mod tests {
     #[tokio::test]
     async fn start_serves_the_embedded_placeholder_page() {
         let mut host = Host::new(tokio::runtime::Handle::current());
-        let url = host.start().await.expect("the Host should start");
+        let bound = host
+            .start(BindSpec::Loopback)
+            .await
+            .expect("the Host should start");
+        let url = bound.url();
+        assert_eq!(
+            bound.ip,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "Loopback binds 127.0.0.1"
+        );
+        assert_ne!(bound.port, 0, "the OS chose a concrete ephemeral port");
         assert!(
-            url.starts_with("http://"),
-            "Start reports the Host URL, got: {url}"
+            url.starts_with("http://127.0.0.1:"),
+            "Start reports the bound URL, got: {url}"
         );
 
         let response = http_get(&url, "/")
@@ -188,7 +272,11 @@ mod tests {
     async fn stop_releases_the_port_and_start_binds_a_new_ephemeral_port() {
         let mut host = Host::new(tokio::runtime::Handle::current());
 
-        let first_url = host.start().await.expect("the Host should start");
+        let first = host
+            .start(BindSpec::Loopback)
+            .await
+            .expect("the Host should start");
+        let first_url = first.url();
         let first_addr = first_url.trim_start_matches("http://").to_string();
         let response = http_get(&first_url, "/")
             .await
@@ -204,14 +292,12 @@ mod tests {
         );
 
         // The same Host starts again, this time on a new ephemeral port.
-        let second_url = host
-            .start()
+        let second = host
+            .start(BindSpec::Loopback)
             .await
             .expect("the Host should start again after Stop");
-        assert_ne!(
-            first_url, second_url,
-            "Start after Stop binds a new ephemeral port"
-        );
+        assert_ne!(first, second, "Start after Stop binds a new ephemeral port");
+        let second_url = second.url();
         let response = http_get(&second_url, "/")
             .await
             .expect("GET / reaches the restarted Host");

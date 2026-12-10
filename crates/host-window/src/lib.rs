@@ -21,7 +21,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, TaskExt as _, TestSupportExt as _, Window, WindowBounds, WindowOptions,
 };
-use host_core::Host;
+use host_core::{BindSpec, BoundAddr, Host};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use widgets::Tone;
@@ -83,6 +83,20 @@ impl ServerState {
     }
 }
 
+/// The URL the sidebar shows for a bound Host.
+///
+/// The Host binds all interfaces, so its bound IP is `0.0.0.0`, which a phone
+/// cannot open. Until the adapter picker (#42) composes the URL from a real
+/// adapter address, the window shows loopback at the bound port.
+fn display_url(bound: &BoundAddr) -> String {
+    match bound.ip {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            format!("http://127.0.0.1:{}", bound.port)
+        }
+        _ => bound.url(),
+    }
+}
+
 /// The Host window's shell: a title bar across the top, the sidebar on the
 /// left, and the main area beside it.
 pub struct Shell {
@@ -117,23 +131,24 @@ impl Shell {
     }
 
     /// Starts the Host on its own runtime and moves to Running when it reports
-    /// its bound URL.
+    /// its bound address.
     fn start_server(&mut self, cx: &mut Context<Self>) {
         self.server = ServerState::Starting;
         cx.notify();
 
         let host = Arc::clone(&self.host);
         cx.spawn(async move |this, cx| {
-            let started = host.lock().await.start().await;
+            let started = host.lock().await.start(BindSpec::AllInterfaces).await;
             let _ = this.update(cx, |this, cx| this.finish_start(started, cx));
         })
         .detach();
     }
 
-    /// Records the outcome of `Host::start`: the bound URL, or back to Stopped.
-    fn finish_start(&mut self, started: std::io::Result<String>, cx: &mut Context<Self>) {
+    /// Records the outcome of `Host::start`: the bound address becomes the
+    /// sidebar's display URL, or the block returns to Stopped.
+    fn finish_start(&mut self, started: std::io::Result<BoundAddr>, cx: &mut Context<Self>) {
         self.server = match started {
-            Ok(url) => ServerState::Running(url),
+            Ok(bound) => ServerState::Running(display_url(&bound)),
             Err(_) => ServerState::Stopped,
         };
         cx.notify();
@@ -787,8 +802,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn stopping_a_running_host_on_quit_releases_its_port() {
         let mut host = Host::new(tokio::runtime::Handle::current());
-        let url = host.start().await.expect("the Host should start");
-        let addr = url.trim_start_matches("http://").to_string();
+        let bound = host
+            .start(BindSpec::Loopback)
+            .await
+            .expect("the Host should start");
+        let addr = format!("{}:{}", bound.ip, bound.port);
 
         stop_host(
             &tokio::runtime::Handle::current(),

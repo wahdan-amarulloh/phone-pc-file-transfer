@@ -1,20 +1,20 @@
 //! The seam-1 test harness: a Web-Client-shaped driver for the Host core.
 //!
-//! A `TestHost` starts the real Host core in-process on an ephemeral port with
-//! a temporary Shared Folder and a temporary Receive Folder (seam 1 in
-//! `docs/spec.md`). Its HTTP client keeps a cookie jar across requests, so the
-//! same client already behaves like a Web Client and will hold the Host's
-//! session cookie once Pairing and Sessions arrive. Later slices configure the
-//! folders on the control face and add the `/api` routes; the tests change,
-//! the harness stays.
+//! A `TestHost` starts the real Host core in-process on a loopback ephemeral
+//! port with a temporary Shared Folder and a temporary Receive Folder (seam 1
+//! in `docs/spec.md`); `start_on` may bind it elsewhere when a test needs that.
+//! Its HTTP client keeps a cookie jar across requests, so the same client
+//! already behaves like a Web Client and will hold the Host's session cookie
+//! once Pairing and Sessions arrive. Later slices configure the folders on the
+//! control face and add the `/api` routes; the tests change, the harness stays.
 //!
 //! Assertions in tests using this harness are on the network face (status
-//! codes, headers, bodies) and on the control face's reported URL — never on
-//! the Host's internals.
+//! codes, headers, bodies) and on the control face's reported bound address —
+//! never on the Host's internals.
 
 use std::path::Path;
 
-use host_core::Host;
+use host_core::{BindSpec, BoundAddr, Host};
 use tempfile::TempDir;
 
 /// A started-or-stopped Host plus the Web-Client-shaped HTTP client that
@@ -34,8 +34,8 @@ pub struct TestHost {
     /// The cookie-jar HTTP client, kept for the `TestHost`'s lifetime so the
     /// jar survives across requests and Host restarts.
     client: reqwest::Client,
-    /// The URL of the running network face, `None` while stopped.
-    url: Option<String>,
+    /// The bound address of the running network face, `None` while stopped.
+    bound: Option<BoundAddr>,
 }
 
 impl TestHost {
@@ -62,31 +62,43 @@ impl TestHost {
             receive_folder,
             host,
             client,
-            url: None,
+            bound: None,
         }
     }
 
-    /// Starts the Host on an ephemeral port and returns its base URL.
+    /// Starts the Host on a loopback ephemeral port and returns its base URL.
     ///
     /// The URL is owned so a test can hold it across later immutable calls
     /// (the cookie-jar client) without staying borrowed through `start`.
     pub async fn start(&mut self) -> String {
-        let url = self.host.start().await.expect("the Host should start");
-        self.url = Some(url.clone());
-        url
+        self.start_on(BindSpec::Loopback).await.url()
+    }
+
+    /// Starts the Host according to `bind` and returns the bound address.
+    pub async fn start_on(&mut self, bind: BindSpec) -> BoundAddr {
+        let bound = self.host.start(bind).await.expect("the Host should start");
+        self.bound = Some(bound);
+        bound
     }
 
     /// Stops the Host, releasing the port it was bound to.
     pub async fn stop(&mut self) {
         self.host.stop().await;
-        self.url = None;
+        self.bound = None;
+    }
+
+    /// The bound address of the running network face.
+    ///
+    /// Panics while the Host is stopped.
+    pub fn bound(&self) -> BoundAddr {
+        self.bound.expect("the Host is not started")
     }
 
     /// The base URL of the running network face.
     ///
     /// Panics while the Host is stopped.
-    pub fn url(&self) -> &str {
-        self.url.as_deref().expect("the Host is not started")
+    pub fn url(&self) -> String {
+        self.bound().url()
     }
 
     /// The cookie-jar HTTP client, acting as a Web Client.
