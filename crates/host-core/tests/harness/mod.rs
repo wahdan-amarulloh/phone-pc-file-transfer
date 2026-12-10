@@ -22,6 +22,15 @@ use std::path::Path;
 use host_core::{AdapterEnumerator, BindSpec, BoundAddr, Host, NetworkAdapter, SystemAdapters};
 use tempfile::TempDir;
 
+/// The default client's browser User-Agent, so the Host names its Device from
+/// the browser family (docs/spec.md, "Device names").
+pub const WEB_CLIENT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// The second client's distinct browser User-Agent, so two concurrent Web
+/// Client Devices are named differently.
+pub const SECOND_WEB_CLIENT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) \
+     Gecko/20100101 Firefox/133.0";
+
 /// A started-or-stopped Host plus the Web-Client-shaped HTTP client that
 /// speaks to it.
 pub struct TestHost {
@@ -43,6 +52,9 @@ pub struct TestHost {
     /// The cookie-jar HTTP client, kept for the `TestHost`'s lifetime so the
     /// jar survives across requests and Host restarts.
     client: reqwest::Client,
+    /// A second cookie-jar HTTP client with a distinct User-Agent, so a test
+    /// can assert two concurrent Devices at the same time (issue #77).
+    second_client: reqwest::Client,
     /// The bound address of the running network face, `None` while stopped.
     bound: Option<BoundAddr>,
 }
@@ -81,8 +93,14 @@ impl TestHost {
 
         let client = reqwest::Client::builder()
             .cookie_store(true)
+            .user_agent(WEB_CLIENT_USER_AGENT)
             .build()
             .expect("the cookie-jar HTTP client should build");
+        let second_client = reqwest::Client::builder()
+            .cookie_store(true)
+            .user_agent(SECOND_WEB_CLIENT_USER_AGENT)
+            .build()
+            .expect("the second cookie-jar HTTP client should build");
 
         Self {
             runtime: Some(runtime),
@@ -91,6 +109,7 @@ impl TestHost {
             receive_folder,
             host,
             client,
+            second_client,
             bound: None,
         }
     }
@@ -133,6 +152,23 @@ impl TestHost {
     /// The cookie-jar HTTP client, acting as a Web Client.
     pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    /// A second cookie-jar HTTP client with a distinct User-Agent, acting as a
+    /// second Web Client with its own cookie jar (issue #77).
+    pub fn second_client(&self) -> &reqwest::Client {
+        &self.second_client
+    }
+
+    /// Whether the Host requires Approval for a new Device when no password is
+    /// set (issue #77): the control face's Approval toggle.
+    pub fn approval_required(&self) -> bool {
+        self.host.approval_required()
+    }
+
+    /// Sets the Approval toggle through the control face.
+    pub fn set_approval_required(&self, required: bool) {
+        self.host.set_approval_required(required)
     }
 
     /// The temporary Shared Folder this Host serves from.

@@ -3486,6 +3486,7 @@ dependencies = [
  "axum",
  "dunce",
  "gethostname",
+ "getrandom 0.3.4",
  "if-addrs 0.16.0",
  "mdns-sd",
  "reqwest",

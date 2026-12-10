@@ -23,13 +23,16 @@ mdns-sd = "=0.22.1"
 # The Host's machine name, used as the mDNS instance name and `host` TXT value
 # (issue #75).
 gethostname = "=1.1.0"
+# A CSPRNG for the 256-bit Session token and the opaque ids (issue #77). Pinned
+# exactly per repo convention; `getrandom` is the OS-backed primitive.
+getrandom = "=0.3.4"
 
 # Dev-only: the seam-1 harness drives the network face like a Web Client
 # (an HTTP client with a cookie jar) and needs temporary folders. These are
 # not window-toolkit dependencies; the guardrail test (tests/guardrail.rs)
 # checks only the [dependencies] section above.
 [dev-dependencies]
-reqwest = { version = "=0.12.24", default-features = false, features = ["cookies"] }
+reqwest = { version = "=0.12.24", default-features = false, features = ["cookies", "json"] }
 tempfile = "=3.27.0"
 # The settings tests spell their expected canonical paths the same way the Host
 # stores them (tests/settings.rs, issue #50).

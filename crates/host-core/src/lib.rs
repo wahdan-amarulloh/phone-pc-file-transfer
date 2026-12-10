@@ -10,6 +10,7 @@
 //! Its public interface has two faces: a network face for clients and a control
 //! face for the window and for tests (see docs/spec.md, "Testing Decisions").
 
+mod api;
 mod mdns;
 mod settings;
 
@@ -27,23 +28,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The router type behind the network face; the stack choice is recorded in ADR 0005.
 pub type HttpRouter = axum::Router;
-
-/// The placeholder page served at `GET /` until the Web Client exists.
-///
-/// It is embedded in the binary so the Host never reads its own page from disk.
-const PLACEHOLDER_PAGE: &str = concat!(
-    "<!doctype html>\n",
-    "<html lang=\"en\">\n",
-    "  <head>\n",
-    "    <meta charset=\"utf-8\">\n",
-    "    <title>Phone-to-PC File Transfer</title>\n",
-    "  </head>\n",
-    "  <body>\n",
-    "    <h1>Phone-to-PC File Transfer</h1>\n",
-    "    <p>The Host is running. The Web Client arrives in a later milestone.</p>\n",
-    "  </body>\n",
-    "</html>\n",
-);
 
 /// The port the Host prefers when it binds all interfaces.
 ///
@@ -268,6 +252,9 @@ pub struct Host {
     adapters: Box<dyn AdapterEnumerator + Send + Sync>,
     app_data_dir: PathBuf,
     settings: Settings,
+    /// The registry shared with the network face: the Approval toggle, the
+    /// Device records and the Sessions (issue #77).
+    state: api::SharedRegistry,
 }
 
 struct RunningServer {
@@ -321,6 +308,7 @@ impl Host {
             adapters: Box::new(enumerator),
             app_data_dir,
             settings,
+            state: api::new_registry(),
         }
     }
 
@@ -503,6 +491,20 @@ impl Host {
         self.commit(next)
     }
 
+    /// Whether a new Device needs Approval on the PC when no password is set
+    /// (issue #77). On by default; visible on the network face through
+    /// `GET /api/host`'s `approval_required`.
+    pub fn approval_required(&self) -> bool {
+        api::approval_required(&self.state)
+    }
+
+    /// Sets the Approval toggle. The change applies immediately to the network
+    /// face; it is in-memory only, so a new Host run starts with Approval on.
+    /// Persisting the toggle is a follow-up on the settings store.
+    pub fn set_approval_required(&self, required: bool) {
+        api::set_approval_required(&self.state, required);
+    }
+
     /// Persists `next` and only then adopts it, so a failed save leaves both the
     /// in-memory settings and the file at their previous values.
     fn commit(&mut self, next: Settings) -> std::io::Result<()> {
@@ -520,7 +522,7 @@ impl Host {
             return Ok(server.bound);
         }
 
-        let app = router();
+        let app = api::router(self.state.clone());
         let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
         let task = self.runtime.spawn(async move {
             let listener = match bind_listener(bind).await {
@@ -541,7 +543,11 @@ impl Host {
                 ip: addr.ip(),
                 port: addr.port(),
             }));
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
         });
 
         let bound = addr_rx
@@ -619,7 +625,11 @@ impl Host {
     }
 
     /// Stops the network face, releasing the port it was bound to.
+    ///
+    /// Stop also ends every Session and drops every Device record, so a cookie
+    /// from before the Stop is unknown after the next Start (issue #77).
     pub async fn stop(&mut self) {
+        api::clear_run(&self.state);
         if let Some(server) = self.server.take() {
             // Withdraw the mDNS advertisement along with the listener (#75).
             if let Some(advertiser) = server.advertiser {
@@ -656,20 +666,6 @@ async fn bind_listener(bind: BindSpec) -> std::io::Result<tokio::net::TcpListene
 /// run above it.
 fn preferred_ports(preferred_port: u16) -> impl Iterator<Item = u16> {
     (0..=PORT_FALLBACK_ATTEMPTS).filter_map(move |offset| preferred_port.checked_add(offset))
-}
-
-fn router() -> HttpRouter {
-    use axum::http::header;
-    use axum::routing::get;
-
-    async fn placeholder_page() -> impl axum::response::IntoResponse {
-        (
-            [(header::CACHE_CONTROL, "no-store")],
-            axum::response::Html(PLACEHOLDER_PAGE),
-        )
-    }
-
-    HttpRouter::new().route("/", get(placeholder_page))
 }
 
 #[cfg(test)]
