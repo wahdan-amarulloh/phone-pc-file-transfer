@@ -20,6 +20,39 @@ pub const TEXT_PRIMARY: u32 = 0xE7EAF0FF;
 /// `text/muted` — the main-area placeholder (#7B8498).
 pub const TEXT_MUTED: u32 = 0x7B8498FF;
 
+/// `bg/surface` — card and pill surfaces (#1B1E24).
+pub const SURFACE: u32 = 0x1B1E24FF;
+
+/// `bg/raised` — the neutral StatusPill background (#232730).
+pub const RAISED: u32 = 0x232730FF;
+
+/// `bg/hover` — hover backgrounds (#2A2F3A).
+pub const HOVER: u32 = 0x2A2F3AFF;
+
+/// `bg/selected` — the selected NavItem background (#22344D).
+pub const SELECTED: u32 = 0x22344DFF;
+
+/// `text/secondary` — secondary text, URL fields and nav labels (#A3ABBB).
+pub const TEXT_SECONDARY: u32 = 0xA3ABBBFF;
+
+/// `accent/default` — the accent (#4DA3FF).
+pub const ACCENT: u32 = 0x4DA3FFFF;
+
+/// `text/on-accent` — text placed on an accent fill (#0B1220).
+pub const TEXT_ON_ACCENT: u32 = 0x0B1220FF;
+
+/// `success/default` — the Running pill text (#3DD68C).
+pub const SUCCESS: u32 = 0x3DD68CFF;
+
+/// `success/subtle` — the Running pill background (#14382A).
+pub const SUCCESS_SUBTLE: u32 = 0x14382AFF;
+
+/// `warning/default` — the plain-HTTP notice text (#F5B544).
+pub const WARNING: u32 = 0xF5B544FF;
+
+/// `warning/subtle` — the plain-HTTP notice background (#3B2F14).
+pub const WARNING_SUBTLE: u32 = 0x3B2F14FF;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +92,16 @@ mod tests {
         assert_eq!(BORDER, opaque(token("border/default")));
         assert_eq!(TEXT_PRIMARY, opaque(token("text/primary")));
         assert_eq!(TEXT_MUTED, opaque(token("text/muted")));
+        assert_eq!(SURFACE, opaque(token("bg/surface")));
+        assert_eq!(RAISED, opaque(token("bg/raised")));
+        assert_eq!(HOVER, opaque(token("bg/hover")));
+        assert_eq!(SELECTED, opaque(token("bg/selected")));
+        assert_eq!(TEXT_SECONDARY, opaque(token("text/secondary")));
+        assert_eq!(ACCENT, opaque(token("accent/default")));
+        assert_eq!(TEXT_ON_ACCENT, opaque(token("text/on-accent")));
+        assert_eq!(SUCCESS, opaque(token("success/default")));
+        assert_eq!(SUCCESS_SUBTLE, opaque(token("success/subtle")));
+        assert_eq!(WARNING, opaque(token("warning/default")));
+        assert_eq!(WARNING_SUBTLE, opaque(token("warning/subtle")));
     }
 }
