@@ -12,6 +12,7 @@ mod cookies;
 mod user_agent;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -138,6 +139,13 @@ pub(crate) fn clear_run(state: &SharedRegistry) {
     registry::lock(state).clear_run();
 }
 
+/// Replaces the live Shared Folder list the network face reads (issue #89).
+/// The control face calls this after a successful settings save, so the
+/// network face and the settings store never drift.
+pub(crate) fn set_shared_folders(state: &SharedRegistry, folders: Vec<PathBuf>) {
+    registry::lock(state).set_shared_folders(folders);
+}
+
 /// The connected Devices (issue #79): those with a live Session, in a stable
 /// order, each with its display name, kind and remote address.
 pub(crate) fn connected_devices(state: &SharedRegistry) -> Vec<ConnectedDevice> {
@@ -187,6 +195,7 @@ pub(crate) fn router(
             "/api/session",
             get(session).post(post_session).delete(delete_session),
         )
+        .route("/api/roots", get(roots))
         .with_state(state)
 }
 
@@ -563,6 +572,79 @@ async fn delete_session(State(state): State<NetworkState>, headers: HeaderMap) -
         .header(header::SET_COOKIE, cookies::clear_cookie())
         .body(Body::empty())
         .expect("a static header set builds")
+}
+
+/// One root in the `GET /api/roots` response (docs/host-api.md §5.1): the
+/// opaque, stable `root_id` and the folder's own name.
+#[derive(Serialize)]
+struct RootView {
+    root_id: String,
+    name: String,
+}
+
+/// The `GET /api/roots` response body.
+#[derive(Serialize)]
+struct RootsView {
+    roots: Vec<RootView>,
+}
+
+/// Serves `GET /api/roots` (docs/host-api.md §5.1, issue #89): the live Shared
+/// Folder list the control face keeps current, each with its stable opaque
+/// `root_id` and its own name, in the order the folders were added.
+///
+/// A live Session is required, using the same cookie and registry Session
+/// lookup as the other authenticated routes; without one the route answers 401
+/// `session_required`. The response carries `Cache-Control: no-store` like the
+/// other JSON routes.
+async fn roots(State(state): State<NetworkState>, headers: HeaderMap) -> Response {
+    let Some(token) = cookies::session_token(&headers) else {
+        return session_required();
+    };
+    let registry = registry::lock(&state.registry);
+    if registry.session(&token).is_none() {
+        return session_required();
+    }
+    let roots = registry
+        .shared_folders()
+        .iter()
+        .map(|path| RootView {
+            root_id: root_id(path),
+            name: root_name(path),
+        })
+        .collect();
+    drop(registry);
+    json(StatusCode::OK, &RootsView { roots })
+}
+
+/// The opaque, URL-safe id for a Shared Folder (issue #89): `root_` plus the
+/// first 128 bits of the SHA-256 of its canonical path, hex-encoded.
+///
+/// Hashing the canonical path makes the id deterministic — the same folder gets
+/// the same id across a Stop → Start cycle, a Host restart, or a fresh Host over
+/// the same app-data — while the one-way digest never leaks the path. The width
+/// keeps collisions negligible. Clients must not parse it (docs/host-api.md §1).
+fn root_id(canonical_path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_path.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+
+    let mut id = String::with_capacity("root_".len() + 32);
+    id.push_str("root_");
+    for byte in &digest[..16] {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    id
+}
+
+/// A Shared Folder's own name: its final path component (issue #89). A path
+/// with no final component (a filesystem root) falls back to its display form.
+fn root_name(canonical_path: &std::path::Path) -> String {
+    canonical_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| canonical_path.display().to_string())
 }
 
 /// The JSON body of `POST /api/session` (docs/host-api.md §4.4).

@@ -12,6 +12,7 @@
 //! `asked_ms + expiry` has passed reads as `expired` on the poll and on the
 //! pending list, and is not offered for approval; no background timer runs.
 
+use std::path::PathBuf;
 use std::sync::MutexGuard;
 
 use serde::Serialize;
@@ -126,6 +127,12 @@ pub(crate) struct Registry {
     /// Per-source-address failed-credential buckets, in memory for the Host run
     /// (issue #57). A restart — `clear_run` on Stop — clears them.
     rate_limit_buckets: std::collections::HashMap<String, RateLimitBucket>,
+    /// The live Shared Folder list the network face reads (issue #89): the
+    /// canonical absolute paths in the order they were added. Seeded from the
+    /// settings store at construction and replaced by the control face after
+    /// every successful add/remove, so a running Host's `GET /api/roots` never
+    /// serves a stale copy.
+    shared_folders: Vec<PathBuf>,
 }
 
 /// A failed-credential bucket for one source address (issue #57).
@@ -156,7 +163,21 @@ impl Registry {
             rate_limit_window_ms: RATE_LIMIT_WINDOW_MS,
             rate_limit_block_ms: RATE_LIMIT_BLOCK_MS,
             rate_limit_buckets: std::collections::HashMap::new(),
+            shared_folders: Vec::new(),
         }
+    }
+
+    /// The live Shared Folder list (issue #89): canonical absolute paths in the
+    /// order the Host user added them.
+    pub(crate) fn shared_folders(&self) -> Vec<PathBuf> {
+        self.shared_folders.clone()
+    }
+
+    /// Replaces the live Shared Folder list (issue #89). The control face calls
+    /// this after a successful settings save, so the network face reads the same
+    /// list the settings store persisted.
+    pub(crate) fn set_shared_folders(&mut self, folders: Vec<PathBuf>) {
+        self.shared_folders = folders;
     }
 
     /// Sets the failed-credential rate limit (issue #57): `max_failures` within

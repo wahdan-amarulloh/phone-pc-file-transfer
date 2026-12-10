@@ -30,6 +30,10 @@ getrandom = "=0.3.4"
 # docs/spec.md "Lifecycle and settings"): the standard memory-hard hash from
 # RustCrypto. Pinned exactly per repo convention, and `Cargo.lock` is committed.
 argon2 = "=0.5.3"
+# The stable, opaque `root_id` for each Shared Folder (issue #89): a truncated
+# SHA-256 of the canonical path, so the id is deterministic across restarts and
+# never leaks the path. Pinned exactly per repo convention.
+sha2 = "=0.10.9"
 
 # Dev-only: the seam-1 harness drives the network face like a Web Client
 # (an HTTP client with a cookie jar) and needs temporary folders. These are

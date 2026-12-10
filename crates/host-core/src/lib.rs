@@ -471,6 +471,9 @@ impl Host {
         if let Some(hash) = settings.password_hash.clone() {
             api::set_password_hash(&state, Some(hash));
         }
+        // Seed the network face with the persisted Shared Folders (issue #89),
+        // so a fresh Host over the same app-data serves the same list.
+        api::set_shared_folders(&state, settings.shared_folders.clone());
         Self {
             runtime,
             server: None,
@@ -519,7 +522,11 @@ impl Host {
         }
         let mut next = self.settings.clone();
         next.shared_folders.push(canonical);
-        self.commit(next)
+        self.commit(next)?;
+        // Keep the network face's live list current (issue #89), so a running
+        // Host's next `GET /api/roots` reflects the add.
+        api::set_shared_folders(&self.state, self.settings.shared_folders.clone());
+        Ok(())
     }
 
     /// Removes `folder` from the Shared Folders and persists the change.
@@ -537,7 +544,11 @@ impl Host {
         if next.shared_folders.len() == before {
             return Ok(());
         }
-        self.commit(next)
+        self.commit(next)?;
+        // Keep the network face's live list current (issue #89), so a running
+        // Host's next `GET /api/roots` reflects the removal.
+        api::set_shared_folders(&self.state, self.settings.shared_folders.clone());
+        Ok(())
     }
 
     /// The folder where incoming Transfers land: the explicitly chosen Receive

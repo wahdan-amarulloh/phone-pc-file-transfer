@@ -314,6 +314,26 @@ impl TestHost {
         self.host.revoke_device(device_id)
     }
 
+    /// Adds `folder` as a Shared Folder through the real control face
+    /// (issue #89), so a seam-1 test arranges its fixtures without writing
+    /// `settings.json` itself. The folder is stored as its canonical absolute
+    /// path and the network face's live list follows it.
+    pub fn add_shared_folder(&mut self, folder: &Path) -> std::io::Result<()> {
+        self.host.add_shared_folder(folder)
+    }
+
+    /// Removes `folder` from the Shared Folders through the control face
+    /// (issue #89); the network face's live list follows it.
+    pub fn remove_shared_folder(&mut self, folder: &Path) -> std::io::Result<()> {
+        self.host.remove_shared_folder(folder)
+    }
+
+    /// The Shared Folders the control face reports, as canonical absolute paths
+    /// in the order they were added (issue #89).
+    pub fn shared_folders(&self) -> Vec<PathBuf> {
+        self.host.shared_folders()
+    }
+
     /// The temporary Shared Folder this Host serves from.
     pub fn shared_folder(&self) -> &Path {
         self.shared_folder.path()
