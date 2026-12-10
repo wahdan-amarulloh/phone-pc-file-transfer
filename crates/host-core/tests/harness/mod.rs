@@ -14,7 +14,7 @@
 
 use std::path::Path;
 
-use host_core::{BindSpec, BoundAddr, Host};
+use host_core::{AdapterEnumerator, BindSpec, BoundAddr, Host, NetworkAdapter};
 use tempfile::TempDir;
 
 /// A started-or-stopped Host plus the Web-Client-shaped HTTP client that
@@ -40,14 +40,27 @@ pub struct TestHost {
 
 impl TestHost {
     /// Creates a stopped Host with its runtime, its temporary folders and its
-    /// cookie-jar HTTP client.
+    /// cookie-jar HTTP client, using the real OS adapter enumerator.
     pub fn new() -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("the harness runtime should start");
+        let runtime = build_runtime();
         let host = Host::new(runtime.handle().clone());
+        Self::assemble(runtime, host)
+    }
 
+    /// Creates a stopped Host that enumerates adapters through `enumerator`
+    /// instead of the real OS interfaces, so adapter selection and URL
+    /// composition are tested against a fixed list.
+    pub fn with_enumerator<E>(enumerator: E) -> Self
+    where
+        E: AdapterEnumerator + 'static,
+    {
+        let runtime = build_runtime();
+        let host = Host::with_enumerator(runtime.handle().clone(), enumerator);
+        Self::assemble(runtime, host)
+    }
+
+    /// The runtime the Host runs on, plus its temporary folders and client.
+    fn assemble(runtime: tokio::runtime::Runtime, host: Host) -> Self {
         let shared_folder = TempDir::new().expect("the temporary Shared Folder should exist");
         let receive_folder = TempDir::new().expect("the temporary Receive Folder should exist");
 
@@ -115,6 +128,17 @@ impl TestHost {
     pub fn receive_folder(&self) -> &Path {
         self.receive_folder.path()
     }
+
+    /// The local network adapters the Host's control face reports, through
+    /// the Host's injected (or real) adapter enumerator.
+    pub fn list_adapters(&self) -> std::io::Result<Vec<NetworkAdapter>> {
+        self.host.list_adapters()
+    }
+
+    /// The composed URL for `adapter` on the running Host's bound port.
+    pub fn url_for(&self, adapter: &NetworkAdapter) -> Option<String> {
+        self.host.url_for(adapter)
+    }
 }
 
 impl Drop for TestHost {
@@ -127,4 +151,12 @@ impl Drop for TestHost {
             runtime.shutdown_background();
         }
     }
+}
+
+/// The shared runtime builder for both Host constructors.
+fn build_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the harness runtime should start")
 }

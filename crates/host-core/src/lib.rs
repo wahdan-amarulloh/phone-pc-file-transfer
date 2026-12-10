@@ -80,6 +80,137 @@ impl BoundAddr {
     }
 }
 
+/// A local network adapter the Host can show in its adapter picker: a friendly
+/// name, an IPv4 address, and the OS adapter index that gives a stable order.
+///
+/// Only IPv4 is carried in v1: the default selection considers only IPv4
+/// (docs/spec.md), so a non-IPv4 address is not needed to compose a URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkAdapter {
+    /// The OS adapter index, used for a deterministic default selection.
+    pub index: u32,
+    /// The adapter's friendly name, e.g. `Ethernet` or `Wi-Fi`.
+    pub name: String,
+    /// The adapter's IPv4 address.
+    pub ipv4: std::net::Ipv4Addr,
+}
+
+impl NetworkAdapter {
+    /// Whether the adapter's IPv4 is in an RFC 1918 private range
+    /// (`10/8`, `172.16/12` or `192.168/16`): the obvious private-LAN choice.
+    pub fn is_private_lan(&self) -> bool {
+        let [a, b, ..] = self.ipv4.octets();
+        a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+    }
+}
+
+/// Removes the adapters the Host must not offer in the picker: loopback and
+/// link-local. The enumerator already drops down or disconnected interfaces;
+/// this is the deterministic filter the control face re-applies, so an injected
+/// list is filtered the same way as a real one.
+pub fn usable_adapters(adapters: Vec<NetworkAdapter>) -> Vec<NetworkAdapter> {
+    adapters
+        .into_iter()
+        .filter(|adapter| !adapter.ipv4.is_loopback() && !adapter.ipv4.is_link_local())
+        .collect()
+}
+
+/// The default adapter selection and whether it is a private-LAN address.
+///
+/// `is_private_lan` is `false` when no RFC 1918 adapter was available and the
+/// Host fell back to the first enumerable adapter, so the window can surface
+/// that there is no obvious private-LAN address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterSelection {
+    /// The selected adapter.
+    pub adapter: NetworkAdapter,
+    /// Whether the selected adapter has an RFC 1918 private IPv4 address.
+    pub is_private_lan: bool,
+}
+
+/// Picks the default adapter: the first RFC 1918 private IPv4 adapter by
+/// adapter index, or, when none qualifies, the first enumerable adapter (by
+/// index) with `is_private_lan` set to `false`. Returns `None` for an empty list.
+pub fn default_adapter(adapters: &[NetworkAdapter]) -> Option<AdapterSelection> {
+    if let Some(adapter) = adapters
+        .iter()
+        .filter(|adapter| adapter.is_private_lan())
+        .min_by_key(|adapter| adapter.index)
+    {
+        return Some(AdapterSelection {
+            adapter: adapter.clone(),
+            is_private_lan: true,
+        });
+    }
+
+    adapters
+        .iter()
+        .min_by_key(|adapter| adapter.index)
+        .map(|adapter| AdapterSelection {
+            adapter: adapter.clone(),
+            is_private_lan: false,
+        })
+}
+
+/// Supplies the Host's local network adapter list.
+///
+/// Production uses [`SystemAdapters`]. The Host window and seam-1 tests inject
+/// their own enumerator, so default selection and URL composition are
+/// deterministic and never touch the real interfaces. A plain `Fn` returning a
+/// fixed list is an `AdapterEnumerator` too.
+pub trait AdapterEnumerator: Send + Sync {
+    /// Enumerates the local adapters, skipping down or disconnected interfaces.
+    fn enumerate(&self) -> std::io::Result<Vec<NetworkAdapter>>;
+}
+
+impl<F> AdapterEnumerator for F
+where
+    F: Fn() -> std::io::Result<Vec<NetworkAdapter>> + Send + Sync,
+{
+    fn enumerate(&self) -> std::io::Result<Vec<NetworkAdapter>> {
+        self()
+    }
+}
+
+/// The production enumerator: the OS's network interfaces, via `if-addrs`.
+///
+/// It keeps operationally up IPv4 interfaces and orders them by adapter index.
+/// Loopback and link-local are removed by [`usable_adapters`] on the control
+/// face, so an injected list is filtered identically.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemAdapters;
+
+impl SystemAdapters {
+    /// Creates the production adapter enumerator.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AdapterEnumerator for SystemAdapters {
+    fn enumerate(&self) -> std::io::Result<Vec<NetworkAdapter>> {
+        let mut adapters: Vec<NetworkAdapter> = if_addrs::get_if_addrs()?
+            .into_iter()
+            .filter(|interface| interface.is_oper_up())
+            .filter_map(|interface| {
+                let ipv4 = match interface.addr {
+                    if_addrs::IfAddr::V4(addr) => addr.ip,
+                    if_addrs::IfAddr::V6(_) => return None,
+                };
+                Some(NetworkAdapter {
+                    index: interface.index.unwrap_or(0),
+                    name: interface.name,
+                    ipv4,
+                })
+            })
+            .collect();
+
+        // A stable order for the deterministic default selection.
+        adapters.sort_by_key(|adapter| adapter.index);
+        Ok(adapters)
+    }
+}
+
 /// The Host core's control face: the window and tests drive the server through it.
 ///
 /// A `Host` accepts its runtime (ADR 0005) and runs every task on it, so tests
@@ -87,9 +218,15 @@ impl BoundAddr {
 /// GPUI executor stays separate. `start` binds according to a [`BindSpec`] and
 /// reports the bound address; `stop` ends the server and releases the port so
 /// the same value can be started again.
+///
+/// The adapter list and the URL for a selected adapter are also on this face
+/// ([`Host::list_adapters`] and [`Host::url_for`]); [`default_adapter`] chooses
+/// the private-LAN default. The adapter enumerator is injected, so tests pass a
+/// fixed list instead of the real interfaces.
 pub struct Host {
     runtime: tokio::runtime::Handle,
     server: Option<RunningServer>,
+    adapters: Box<dyn AdapterEnumerator + Send + Sync>,
 }
 
 struct RunningServer {
@@ -98,12 +235,41 @@ struct RunningServer {
 }
 
 impl Host {
-    /// Creates a stopped Host that runs its tasks on `runtime`.
+    /// Creates a stopped Host that runs its tasks on `runtime`, enumerating the
+    /// real OS network adapters for the adapter picker.
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
+        Self::with_enumerator(runtime, SystemAdapters::new())
+    }
+
+    /// Creates a stopped Host that uses `enumerator` for its adapter list.
+    ///
+    /// The window uses [`Host::new`] (real interfaces); seam-1 tests pass a
+    /// fixed list so default selection and URL composition are deterministic.
+    pub fn with_enumerator<E>(runtime: tokio::runtime::Handle, enumerator: E) -> Self
+    where
+        E: AdapterEnumerator + 'static,
+    {
         Self {
             runtime,
             server: None,
+            adapters: Box::new(enumerator),
         }
+    }
+
+    /// The local network adapters the Host may offer in the picker, enumerated
+    /// by the injected enumerator with loopback and link-local addresses
+    /// removed. Ordered by adapter index.
+    pub fn list_adapters(&self) -> std::io::Result<Vec<NetworkAdapter>> {
+        Ok(usable_adapters(self.adapters.enumerate()?))
+    }
+
+    /// Composes the base URL for `adapter` from the running Host's bound port
+    /// (`#41`): `http://<adapter-ipv4>:<bound-port>`. Changing the selected
+    /// adapter changes only this URL, never the bind. `None` while stopped.
+    pub fn url_for(&self, adapter: &NetworkAdapter) -> Option<String> {
+        self.server
+            .as_ref()
+            .map(|server| format!("http://{}:{}", adapter.ipv4, server.bound.port))
     }
 
     /// Starts the network face according to `bind` and reports the bound address.
