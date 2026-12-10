@@ -10,6 +10,12 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "
 # Local network adapter enumeration (issue #42): friendly name, index and
 # operational status per interface. Pinned exactly per repo convention.
 if-addrs = "=0.16.0"
+# The persisted settings store (issue #50): serde for the JSON file, and dunce
+# to canonicalize stored paths without the Windows verbatim prefix while still
+# resolving symlinks and junctions (docs/spec.md, "Visibility and path safety").
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
+dunce = "=1.0.5"
 
 # Dev-only: the seam-1 harness drives the network face like a Web Client
 # (an HTTP client with a cookie jar) and needs temporary folders. These are
@@ -18,3 +24,6 @@ if-addrs = "=0.16.0"
 [dev-dependencies]
 reqwest = { version = "=0.12.24", default-features = false, features = ["cookies"] }
 tempfile = "=3.27.0"
+# The settings tests spell their expected canonical paths the same way the Host
+# stores them (tests/settings.rs, issue #50).
+dunce = "=1.0.5"

@@ -1,12 +1,13 @@
 //! The seam-1 test harness: a Web-Client-shaped driver for the Host core.
 //!
 //! A `TestHost` starts the real Host core in-process on a loopback ephemeral
-//! port with a temporary Shared Folder and a temporary Receive Folder (seam 1
-//! in `docs/spec.md`); `start_on` may bind it elsewhere when a test needs that.
-//! Its HTTP client keeps a cookie jar across requests, so the same client
-//! already behaves like a Web Client and will hold the Host's session cookie
-//! once Pairing and Sessions arrive. Later slices configure the folders on the
-//! control face and add the `/api` routes; the tests change, the harness stays.
+//! port with a temporary Shared Folder, a temporary Receive Folder and a
+//! temporary app-data folder (seam 1 in `docs/spec.md`); `start_on` may bind it
+//! elsewhere when a test needs that. Its HTTP client keeps a cookie jar across
+//! requests, so the same client already behaves like a Web Client and will hold
+//! the Host's session cookie once Pairing and Sessions arrive. Later slices
+//! configure the folders on the control face and add the `/api` routes; the
+//! tests change, the harness stays.
 //!
 //! Assertions in tests using this harness are on the network face (status
 //! codes, headers, bodies) and on the control face's reported bound address —
@@ -14,7 +15,7 @@
 
 use std::path::Path;
 
-use host_core::{AdapterEnumerator, BindSpec, BoundAddr, Host, NetworkAdapter};
+use host_core::{AdapterEnumerator, BindSpec, BoundAddr, Host, NetworkAdapter, SystemAdapters};
 use tempfile::TempDir;
 
 /// A started-or-stopped Host plus the Web-Client-shaped HTTP client that
@@ -26,6 +27,10 @@ pub struct TestHost {
     /// which is required because a test drops the harness inside an async
     /// context and `Runtime`'s own blocking `Drop` would panic there.
     runtime: Option<tokio::runtime::Runtime>,
+    /// The temporary app-data folder the Host keeps its settings in, so a test
+    /// never touches the real user profile. Underscore-prefixed: it is kept
+    /// alive for the `TestHost`'s lifetime and never read after construction.
+    _app_data: TempDir,
     /// The temporary Shared Folder.
     shared_folder: TempDir,
     /// The temporary Receive Folder.
@@ -43,8 +48,13 @@ impl TestHost {
     /// cookie-jar HTTP client, using the real OS adapter enumerator.
     pub fn new() -> Self {
         let runtime = build_runtime();
-        let host = Host::new(runtime.handle().clone());
-        Self::assemble(runtime, host)
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let host = Host::with_app_data(
+            runtime.handle().clone(),
+            app_data.path(),
+            SystemAdapters::new(),
+        );
+        Self::assemble(runtime, host, app_data)
     }
 
     /// Creates a stopped Host that enumerates adapters through `enumerator`
@@ -55,12 +65,13 @@ impl TestHost {
         E: AdapterEnumerator + 'static,
     {
         let runtime = build_runtime();
-        let host = Host::with_enumerator(runtime.handle().clone(), enumerator);
-        Self::assemble(runtime, host)
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let host = Host::with_app_data(runtime.handle().clone(), app_data.path(), enumerator);
+        Self::assemble(runtime, host, app_data)
     }
 
     /// The runtime the Host runs on, plus its temporary folders and client.
-    fn assemble(runtime: tokio::runtime::Runtime, host: Host) -> Self {
+    fn assemble(runtime: tokio::runtime::Runtime, host: Host, app_data: TempDir) -> Self {
         let shared_folder = TempDir::new().expect("the temporary Shared Folder should exist");
         let receive_folder = TempDir::new().expect("the temporary Receive Folder should exist");
 
@@ -71,6 +82,7 @@ impl TestHost {
 
         Self {
             runtime: Some(runtime),
+            _app_data: app_data,
             shared_folder,
             receive_folder,
             host,

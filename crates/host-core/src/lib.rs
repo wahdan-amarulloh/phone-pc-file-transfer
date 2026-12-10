@@ -3,10 +3,19 @@
 //! It must never depend on the window toolkit (see docs/adr/0003). Planned parts:
 //! the HTTP + WebSocket server, Sessions and Devices, Pairing and authentication,
 //! Shared Folder access with path canonicalization, the Transfer engine (queue,
-//! resume, Partials, naming, integrity), Offers, and the mDNS advertiser.
+//! resume, Partials, naming, integrity), Offers, the persisted settings store
+//! (Shared Folders, Receive Folder, concurrency, start-on-launch), and the mDNS
+//! advertiser.
 //!
 //! Its public interface has two faces: a network face for clients and a control
 //! face for the window and for tests (see docs/spec.md, "Testing Decisions").
+
+mod settings;
+
+pub use settings::{default_app_data_dir, APP_DATA_ENV};
+
+use settings::Settings;
+use std::path::{Path, PathBuf};
 
 /// Protocol version carried in the Companion App handshake.
 /// Bump it on any incompatible change to the control or byte-moving protocol.
@@ -243,10 +252,18 @@ impl AdapterEnumerator for SystemAdapters {
 /// ([`Host::list_adapters`] and [`Host::url_for`]); [`default_adapter`] chooses
 /// the private-LAN default. The adapter enumerator is injected, so tests pass a
 /// fixed list instead of the real interfaces.
+///
+/// The persisted settings (Shared Folders, Receive Folder, concurrency limit,
+/// start-on-launch) live on this face too: the Host loads them from its
+/// app-data folder when it is constructed and saves them, atomically, on every
+/// change. The app-data folder is injectable ([`Host::with_app_data`]), so
+/// tests point it at a temporary directory and never touch the real profile.
 pub struct Host {
     runtime: tokio::runtime::Handle,
     server: Option<RunningServer>,
     adapters: Box<dyn AdapterEnumerator + Send + Sync>,
+    app_data_dir: PathBuf,
+    settings: Settings,
 }
 
 struct RunningServer {
@@ -256,12 +273,14 @@ struct RunningServer {
 
 impl Host {
     /// Creates a stopped Host that runs its tasks on `runtime`, enumerating the
-    /// real OS network adapters for the adapter picker.
+    /// real OS network adapters for the adapter picker and keeping its settings
+    /// in the user's app-data folder (see [`default_app_data_dir`]).
     pub fn new(runtime: tokio::runtime::Handle) -> Self {
-        Self::with_enumerator(runtime, SystemAdapters::new())
+        Self::with_app_data(runtime, default_app_data_dir(), SystemAdapters::new())
     }
 
-    /// Creates a stopped Host that uses `enumerator` for its adapter list.
+    /// Creates a stopped Host that uses `enumerator` for its adapter list and
+    /// keeps its settings in the user's app-data folder.
     ///
     /// The window uses [`Host::new`] (real interfaces); seam-1 tests pass a
     /// fixed list so default selection and URL composition are deterministic.
@@ -269,10 +288,33 @@ impl Host {
     where
         E: AdapterEnumerator + 'static,
     {
+        Self::with_app_data(runtime, default_app_data_dir(), enumerator)
+    }
+
+    /// Creates a stopped Host that keeps its settings in `app_data_dir` and
+    /// enumerates adapters through `enumerator`.
+    ///
+    /// This is the test-facing constructor: a seam-1 test points `app_data_dir`
+    /// at a temporary directory and passes a fixed adapter list, so it never
+    /// touches the real user profile or the real interfaces. Production uses
+    /// [`Host::new`]. A missing or corrupt settings file falls back to the
+    /// defaults.
+    pub fn with_app_data<E>(
+        runtime: tokio::runtime::Handle,
+        app_data_dir: impl Into<PathBuf>,
+        enumerator: E,
+    ) -> Self
+    where
+        E: AdapterEnumerator + 'static,
+    {
+        let app_data_dir = app_data_dir.into();
+        let settings = Settings::load(&app_data_dir);
         Self {
             runtime,
             server: None,
             adapters: Box::new(enumerator),
+            app_data_dir,
+            settings,
         }
     }
 
@@ -290,6 +332,117 @@ impl Host {
         self.server
             .as_ref()
             .map(|server| format!("http://{}:{}", adapter.ipv4, server.bound.port))
+    }
+
+    /// The Shared Folders, as the canonical absolute paths the Host stores, in
+    /// the order they were added.
+    pub fn shared_folders(&self) -> Vec<PathBuf> {
+        self.settings.shared_folders.clone()
+    }
+
+    /// Adds `folder` as a Shared Folder and persists the change.
+    ///
+    /// The folder is stored as its canonical absolute path: a symlinked or
+    /// junctioned input stores the resolved target (docs/spec.md, "Visibility
+    /// and path safety"). Adding a folder already shared, under any spelling
+    /// that resolves to the same canonical path, is a no-op. Fails when the
+    /// folder does not exist or the settings cannot be persisted; on failure
+    /// nothing changes.
+    pub fn add_shared_folder(&mut self, folder: &Path) -> std::io::Result<()> {
+        let canonical = dunce::canonicalize(folder)?;
+        if self.settings.shared_folders.contains(&canonical) {
+            return Ok(());
+        }
+        let mut next = self.settings.clone();
+        next.shared_folders.push(canonical);
+        self.commit(next)
+    }
+
+    /// Removes `folder` from the Shared Folders and persists the change.
+    ///
+    /// The folder may be spelled the way it was added or the way the Host
+    /// stores it, and it may no longer exist on disk. Removing a folder that is
+    /// not shared is a no-op. Fails only when the settings cannot be persisted.
+    pub fn remove_shared_folder(&mut self, folder: &Path) -> std::io::Result<()> {
+        let canonical = dunce::canonicalize(folder).ok();
+        let mut next = self.settings.clone();
+        let before = next.shared_folders.len();
+        next.shared_folders.retain(|stored| {
+            canonical.as_deref() != Some(stored.as_path()) && stored.as_path() != folder
+        });
+        if next.shared_folders.len() == before {
+            return Ok(());
+        }
+        self.commit(next)
+    }
+
+    /// The folder where incoming Transfers land: the explicitly chosen Receive
+    /// Folder, or, while no choice is stored, `<first Shared Folder>\Received`
+    /// (docs/spec.md). `None` while there is no choice and no Shared Folder to
+    /// default from.
+    pub fn receive_folder(&self) -> Option<PathBuf> {
+        if let Some(explicit) = &self.settings.receive_folder {
+            return Some(explicit.clone());
+        }
+        self.settings
+            .shared_folders
+            .first()
+            .map(|first| first.join(settings::RECEIVE_SUBFOLDER))
+    }
+
+    /// Sets the Receive Folder to `folder`, stored as its canonical absolute
+    /// path, or clears the choice with `None` so the default applies again.
+    /// Fails when the folder does not exist or the settings cannot be persisted;
+    /// on failure nothing changes.
+    pub fn set_receive_folder(&mut self, folder: Option<&Path>) -> std::io::Result<()> {
+        let explicit = match folder {
+            Some(path) => Some(dunce::canonicalize(path)?),
+            None => None,
+        };
+        let mut next = self.settings.clone();
+        next.receive_folder = explicit;
+        self.commit(next)
+    }
+
+    /// How many Transfers run at once. Defaults to 3 (docs/spec.md).
+    pub fn concurrency(&self) -> u32 {
+        self.settings.concurrency
+    }
+
+    /// Sets how many Transfers run at once. A limit of zero is rejected, since
+    /// it could never run a Transfer. Fails when the settings cannot be
+    /// persisted; on failure nothing changes.
+    pub fn set_concurrency(&mut self, limit: u32) -> std::io::Result<()> {
+        if limit == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the concurrency limit must be at least 1",
+            ));
+        }
+        let mut next = self.settings.clone();
+        next.concurrency = limit;
+        self.commit(next)
+    }
+
+    /// Whether the server starts when the Host launches. Off by default.
+    pub fn start_on_launch(&self) -> bool {
+        self.settings.start_on_launch
+    }
+
+    /// Sets whether the server starts when the Host launches. Fails when the
+    /// settings cannot be persisted; on failure nothing changes.
+    pub fn set_start_on_launch(&mut self, start: bool) -> std::io::Result<()> {
+        let mut next = self.settings.clone();
+        next.start_on_launch = start;
+        self.commit(next)
+    }
+
+    /// Persists `next` and only then adopts it, so a failed save leaves both the
+    /// in-memory settings and the file at their previous values.
+    fn commit(&mut self, next: Settings) -> std::io::Result<()> {
+        next.save(&self.app_data_dir)?;
+        self.settings = next;
+        Ok(())
     }
 
     /// Starts the network face according to `bind` and reports the bound address.
