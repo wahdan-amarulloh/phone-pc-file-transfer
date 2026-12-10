@@ -78,6 +78,39 @@ impl std::fmt::Display for PairingActionError {
 
 impl std::error::Error for PairingActionError {}
 
+/// A connected Device as the control face lists it (issue #79): a Device with a
+/// live Session, each carrying its display name, kind and remote address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectedDevice {
+    /// The opaque Device id, stable across re-pairs of the same browser
+    /// family and remote address.
+    pub device_id: String,
+    /// The Device's display name, as renamed on the control face.
+    pub display_name: String,
+    /// The Device's kind: `"web"` or `"companion"`.
+    pub kind: String,
+    /// The Device's remote address (the client's IP).
+    pub remote_addr: String,
+}
+
+/// An error from renaming or revoking a Device by id (issue #79): the id is
+/// unknown, or the Device was already revoked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceActionError {
+    /// The `device_id` does not match a Device the Host knows.
+    NotFound,
+}
+
+impl std::fmt::Display for DeviceActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("the device id is unknown"),
+        }
+    }
+}
+
+impl std::error::Error for DeviceActionError {}
+
 /// Where the Host's network face binds and how it chooses its port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindSpec {
@@ -577,6 +610,33 @@ impl Host {
     /// id is an error, never a panic.
     pub fn deny_pairing_request(&self, pairing_request_id: &str) -> Result<(), PairingActionError> {
         api::deny_pairing_request(&self.state, pairing_request_id)
+    }
+
+    /// The connected Devices (issue #79): those with a live Session, in a
+    /// stable order, each with its display name, kind and remote address.
+    pub fn connected_devices(&self) -> Vec<ConnectedDevice> {
+        api::connected_devices(&self.state)
+    }
+
+    /// Renames a Device by `device_id` (issue #79): the new `display_name` is
+    /// kept on the Device record, so a later Session for the same browser
+    /// family and remote address reports the new name. An unknown or
+    /// already-revoked id is an error, never a panic.
+    pub fn rename_device(
+        &self,
+        device_id: &str,
+        display_name: &str,
+    ) -> Result<(), DeviceActionError> {
+        api::rename_device(&self.state, device_id, display_name)
+    }
+
+    /// Revokes a Device by `device_id` (issue #79): ends its Session and drops
+    /// its Device record, so its cookie's next authenticated request is 401
+    /// `session_required` and it leaves the connected list. The same browser
+    /// family and address may pair again through the normal flow. An unknown or
+    /// already-revoked id is an error, never a panic.
+    pub fn revoke_device(&self, device_id: &str) -> Result<(), DeviceActionError> {
+        api::revoke_device(&self.state, device_id)
     }
 
     /// Persists `next` and only then adopts it, so a failed save leaves both the

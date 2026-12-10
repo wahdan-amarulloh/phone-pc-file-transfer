@@ -20,8 +20,8 @@
 use std::path::Path;
 
 use host_core::{
-    AdapterEnumerator, BindSpec, BoundAddr, Host, NetworkAdapter, PairingActionError,
-    PendingPairingRequest, SystemAdapters,
+    AdapterEnumerator, BindSpec, BoundAddr, ConnectedDevice, DeviceActionError, Host,
+    NetworkAdapter, PairingActionError, PendingPairingRequest, SystemAdapters,
 };
 use tempfile::TempDir;
 
@@ -197,6 +197,26 @@ impl TestHost {
     /// denied and no cookie is ever set.
     pub fn deny_pairing_request(&self, id: &str) -> Result<(), PairingActionError> {
         self.host.deny_pairing_request(id)
+    }
+
+    /// The connected Devices (issue #79): those with a live Session, each with
+    /// its display name, kind and remote address.
+    pub fn connected_devices(&self) -> Vec<ConnectedDevice> {
+        self.host.connected_devices()
+    }
+
+    /// Renames a Device by `device_id` through the control face (issue #79).
+    pub fn rename_device(
+        &self,
+        device_id: &str,
+        display_name: &str,
+    ) -> Result<(), DeviceActionError> {
+        self.host.rename_device(device_id, display_name)
+    }
+
+    /// Revokes a Device by `device_id` through the control face (issue #79).
+    pub fn revoke_device(&self, device_id: &str) -> Result<(), DeviceActionError> {
+        self.host.revoke_device(device_id)
     }
 
     /// The temporary Shared Folder this Host serves from.

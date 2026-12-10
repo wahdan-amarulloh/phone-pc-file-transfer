@@ -25,7 +25,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::{
-    machine_name, HttpRouter, PairingActionError, PendingPairingRequest, PROTOCOL_VERSION,
+    machine_name, ConnectedDevice, DeviceActionError, HttpRouter, PairingActionError,
+    PendingPairingRequest, PROTOCOL_VERSION,
 };
 
 /// The registry shared by the network and control faces under a lock.
@@ -79,6 +80,29 @@ pub(crate) fn deny_pairing_request(
 /// Ends every Session and drops every Device record (issue #77's Stop rule).
 pub(crate) fn clear_run(state: &SharedRegistry) {
     registry::lock(state).clear_run();
+}
+
+/// The connected Devices (issue #79): those with a live Session, in a stable
+/// order, each with its display name, kind and remote address.
+pub(crate) fn connected_devices(state: &SharedRegistry) -> Vec<ConnectedDevice> {
+    registry::lock(state).connected_devices()
+}
+
+/// Renames a Device by id (issue #79); an unknown or revoked id is an error.
+pub(crate) fn rename_device(
+    state: &SharedRegistry,
+    device_id: &str,
+    display_name: &str,
+) -> Result<(), DeviceActionError> {
+    registry::lock(state).rename_device(device_id, display_name)
+}
+
+/// Revokes a Device by id (issue #79): ends its Session and drops the record.
+pub(crate) fn revoke_device(
+    state: &SharedRegistry,
+    device_id: &str,
+) -> Result<(), DeviceActionError> {
+    registry::lock(state).revoke_device(device_id)
 }
 
 /// The placeholder page served at `GET /` until the Web Client exists.
@@ -216,6 +240,7 @@ async fn pair(
         registry.add_pairing_request(registry::PairingRequest {
             browser: user_agent::browser_family(user_agent).to_string(),
             remote_addr: remote.to_string(),
+            remote_ip,
             display_name,
             kind,
             asked_ms: now_ms(),
@@ -236,20 +261,8 @@ async fn pair(
         );
     }
 
-    let device = registry::Device {
-        device_id: mint_id("dev_", 6),
-        display_name,
-        kind,
-        remote_addr: remote.to_string(),
-    };
-    let session = registry::Session {
-        session_id: mint_id("ses_", 8),
-        device_id: device.device_id.clone(),
-        kind,
-    };
-    let token = mint_id("", 32);
-    let admitted = device.clone();
-    registry.admit(device, token.clone(), session);
+    let browser = user_agent::browser_family(user_agent).to_string();
+    let (admitted, token) = registry.admit_or_repair(browser, remote_ip, display_name, kind);
     drop(registry);
 
     json_with_cookie(
