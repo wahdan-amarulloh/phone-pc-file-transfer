@@ -1,14 +1,16 @@
-//! Sidebar atoms from the design's component inventory, drawn with the color
-//! tokens in `docs/design/tokens.json`: `StatusPill`, `NavItem`, `InlineBanner`.
+//! Sidebar and Connection atoms from the design's component inventory, drawn
+//! with the color tokens in `docs/design/tokens.json`: `StatusPill`, `NavItem`,
+//! `InlineBanner`, `TextField` and `Dropdown`.
 //!
 //! These are small, dependency-free building blocks for the shell, not a theme
 //! system. Each takes an id and an accessible label so headless tests can find
-//! and assert on them.
+//! and assert on them. Interaction (click handlers, focus, key handling) is
+//! wired by the owner so the atoms stay presentational.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    div, px, rgba, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    div, px, rgba, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
 };
 
 use crate::colors;
@@ -55,14 +57,15 @@ pub fn status_pill(id: &'static str, label: &'static str, tone: Tone) -> impl In
         .child(label)
 }
 
-/// An inert sidebar `NavItem`. `selected` paints the selected state and is
-/// exposed as `aria-selected`; navigation itself is out of scope.
+/// A sidebar `NavItem`. `selected` paints the selected state and is exposed as
+/// `aria-selected`. The owner adds `.test_support()` and a click handler for the
+/// active items; this atom stays presentational so inert items can reuse it.
 pub fn nav_item(
     id: &'static str,
     label: &'static str,
     icon: IconName,
     selected: bool,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let (fg, bg) = if selected {
         (colors::TEXT_PRIMARY, colors::SELECTED)
     } else {
@@ -70,7 +73,6 @@ pub fn nav_item(
     };
     div()
         .id(id)
-        .test_support()
         .aria_label(label)
         .aria_selected(selected)
         .flex()
@@ -84,6 +86,86 @@ pub fn nav_item(
         .text_size(px(14.))
         .child(icon)
         .child(SharedString::from(label))
+}
+
+/// A `TextField` (docs/design/README.md, Atoms). `mono` uses the mono font for
+/// URLs and ports (docs/design/tokens.json, "fonts.mono"). The value is also
+/// the accessible label so tests can read it. The owner adds `.test_support()`
+/// and, for editable fields, focus and key handling.
+pub fn text_field(id: &'static str, value: SharedString, mono: bool) -> Stateful<Div> {
+    let field = div()
+        .id(id)
+        .aria_label(value.clone())
+        .flex()
+        .items_center()
+        .px(px(10.))
+        .py(px(7.))
+        .w_full()
+        .rounded_md()
+        .bg(rgba(colors::RAISED))
+        .border_1()
+        .border_color(rgba(colors::BORDER))
+        .text_size(px(13.))
+        .text_color(rgba(colors::TEXT_PRIMARY))
+        .child(value);
+    if mono {
+        field.font_family(crate::MONO_FONT)
+    } else {
+        field
+    }
+}
+
+/// A `Dropdown`'s closed control (docs/design/README.md, Atoms): the current
+/// value plus a chevron. `open` is exposed as `aria-expanded`. The owner adds
+/// `.test_support()` and the open/close click handler.
+pub fn dropdown(id: &'static str, value: SharedString, open: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .aria_label(value.clone())
+        .aria_expanded(open)
+        .flex()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .px(px(10.))
+        .py(px(7.))
+        .rounded_md()
+        .bg(rgba(colors::RAISED))
+        .border_1()
+        .border_color(rgba(colors::BORDER))
+        .text_size(px(13.))
+        .text_color(rgba(colors::TEXT_PRIMARY))
+        .child(value)
+        .child(IconName::ChevronDown)
+}
+
+/// A `Dropdown` option. `selected` paints the selected state and a check mark.
+/// The owner adds `.test_support()` and a click handler.
+pub fn dropdown_option(id: SharedString, label: SharedString, selected: bool) -> Stateful<Div> {
+    let (fg, bg) = if selected {
+        (colors::TEXT_PRIMARY, colors::SELECTED)
+    } else {
+        (colors::TEXT_PRIMARY, colors::RAISED)
+    };
+    let option = div()
+        .id(id)
+        .aria_label(label.clone())
+        .flex()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .px(px(10.))
+        .py(px(7.))
+        .rounded_md()
+        .bg(rgba(bg))
+        .text_color(rgba(fg))
+        .text_size(px(13.))
+        .child(label);
+    if selected {
+        option.child(IconName::Check)
+    } else {
+        option
+    }
 }
 
 /// A warning `InlineBanner`, used for the plain-HTTP notice pinned to the

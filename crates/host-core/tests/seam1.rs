@@ -148,7 +148,7 @@ async fn all_interfaces_takes_the_next_free_port_when_the_preferred_port_is_busy
         .expect("the dummy listener occupies the preferred port");
 
     let mut host = TestHost::new();
-    let bound = host.start_on(BindSpec::AllInterfaces).await;
+    let bound = host.start_on(BindSpec::all_interfaces()).await;
 
     assert_eq!(
         bound.ip,
@@ -182,12 +182,70 @@ async fn all_interfaces_takes_the_next_free_port_when_the_preferred_port_is_busy
 }
 
 #[tokio::test]
+async fn all_interfaces_starts_on_a_chosen_preferred_port_and_falls_back_from_it() {
+    // Hold a discovered port on every interface, so the Host must fall back
+    // from it; the port is chosen by the OS and stays busy for the whole test.
+    let occupied = tokio::net::TcpListener::bind(("0.0.0.0", 0))
+        .await
+        .expect("the dummy listener holds a free preferred port");
+    let preferred = occupied
+        .local_addr()
+        .expect("the dummy listener reports its address")
+        .port();
+
+    let mut host = TestHost::new();
+    let bound = host
+        .start_on(BindSpec::AllInterfaces {
+            preferred_port: preferred,
+        })
+        .await;
+
+    assert_eq!(
+        bound.ip,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        "AllInterfaces binds 0.0.0.0"
+    );
+    assert_ne!(
+        bound.port, preferred,
+        "the chosen preferred port is busy, so the Host falls back"
+    );
+    assert!(
+        bound.port > preferred && bound.port <= preferred + PORT_FALLBACK_ATTEMPTS,
+        "the fallback walks upward from the chosen preferred port, got {}",
+        bound.port
+    );
+
+    let response = host
+        .client()
+        .get(format!("http://127.0.0.1:{}/", bound.port))
+        .send()
+        .await
+        .expect("the Host answers on the fallback port");
+    assert_eq!(response.status(), 200);
+
+    // Once the chosen port is free again, the Host starts right on it.
+    host.stop().await;
+    drop(occupied);
+    let rebound = host
+        .start_on(BindSpec::AllInterfaces {
+            preferred_port: preferred,
+        })
+        .await;
+    assert_eq!(
+        rebound.port, preferred,
+        "the chosen preferred port is bound once it is free"
+    );
+
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn start_while_running_returns_the_current_bound_address_without_rebinding() {
     let mut host = TestHost::new();
 
     let first = host.start_on(BindSpec::Loopback).await;
     // Even a different spec reports the running binding instead of rebinding.
-    let second = host.start_on(BindSpec::AllInterfaces).await;
+    let second = host.start_on(BindSpec::all_interfaces()).await;
 
     assert_eq!(second, first, "a second Start reports the same binding");
 

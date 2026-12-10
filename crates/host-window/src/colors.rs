@@ -53,6 +53,12 @@ pub const WARNING: u32 = 0xF5B544FF;
 /// `warning/subtle` — the plain-HTTP notice background (#3B2F14).
 pub const WARNING_SUBTLE: u32 = 0x3B2F14FF;
 
+/// `danger/default` — an invalid port hint (#FF6B6B).
+pub const DANGER: u32 = 0xFF6B6BFF;
+
+/// `danger/subtle` — a danger surface (#3F1F24).
+pub const DANGER_SUBTLE: u32 = 0x3F1F24FF;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +109,7 @@ mod tests {
         assert_eq!(SUCCESS_SUBTLE, opaque(token("success/subtle")));
         assert_eq!(WARNING, opaque(token("warning/default")));
         assert_eq!(WARNING_SUBTLE, opaque(token("warning/subtle")));
+        assert_eq!(DANGER, opaque(token("danger/default")));
+        assert_eq!(DANGER_SUBTLE, opaque(token("danger/subtle")));
     }
 }

@@ -39,29 +39,49 @@ const PLACEHOLDER_PAGE: &str = concat!(
 /// needs no elevation, and below the dynamic range so it is stable across runs.
 pub const DEFAULT_PORT: u16 = 45152;
 
-/// How many ports above [`DEFAULT_PORT`] the Host tries before it falls back to
-/// an OS-chosen ephemeral port.
+/// How many ports above the preferred port the Host tries before it falls back
+/// to an OS-chosen ephemeral port.
 pub const PORT_FALLBACK_ATTEMPTS: u16 = 10;
 
 /// Where the Host's network face binds and how it chooses its port.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindSpec {
-    /// Bind every interface (`0.0.0.0`) on [`DEFAULT_PORT`], trying the next
+    /// Bind every interface (`0.0.0.0`) on `preferred_port`, trying the next
     /// free port upward ([`PORT_FALLBACK_ATTEMPTS`] attempts) and then an
     /// OS-chosen ephemeral port. This is the default: phones on the local
     /// network reach the Host through whichever adapter the window shows.
-    #[default]
-    AllInterfaces,
+    ///
+    /// The Connection screen's port field holds the preferred port and applies
+    /// it on the next Start, so a running Host is never rebound live. Use
+    /// [`BindSpec::all_interfaces()`] for the default preferred port
+    /// ([`DEFAULT_PORT`]); [`Default`] does the same.
+    AllInterfaces { preferred_port: u16 },
     /// Bind loopback (`127.0.0.1`) on an OS-chosen ephemeral port, so tests run
     /// in-process without a fixed port or network exposure.
     Loopback,
 }
 
+impl BindSpec {
+    /// Binds all interfaces on [`DEFAULT_PORT`], the Host's default preferred
+    /// port. The window and existing code start here.
+    pub const fn all_interfaces() -> Self {
+        Self::AllInterfaces {
+            preferred_port: DEFAULT_PORT,
+        }
+    }
+}
+
+impl Default for BindSpec {
+    fn default() -> Self {
+        Self::all_interfaces()
+    }
+}
+
 /// The address and port the Host's network face actually bound.
 ///
-/// The port can differ from [`DEFAULT_PORT`] when that port was busy. A caller
-/// composes `http://<adapter-ip>:<bound-port>` for whichever adapter it shows;
-/// [`BoundAddr::url`] gives the URL for the bound IP itself.
+/// The port can differ from the preferred port when that port was busy. A
+/// caller composes `http://<adapter-ip>:<bound-port>` for whichever adapter it
+/// shows; [`BoundAddr::url`] gives the URL for the bound IP itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoundAddr {
     /// The bound IP address (`0.0.0.0` for [`BindSpec::AllInterfaces`]).
@@ -330,9 +350,9 @@ async fn bind_listener(bind: BindSpec) -> std::io::Result<tokio::net::TcpListene
         BindSpec::Loopback => {
             tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await
         }
-        BindSpec::AllInterfaces => {
+        BindSpec::AllInterfaces { preferred_port } => {
             let interface = std::net::Ipv4Addr::UNSPECIFIED;
-            for port in preferred_ports() {
+            for port in preferred_ports(preferred_port) {
                 if let Ok(listener) = tokio::net::TcpListener::bind((interface, port)).await {
                     return Ok(listener);
                 }
@@ -344,8 +364,8 @@ async fn bind_listener(bind: BindSpec) -> std::io::Result<tokio::net::TcpListene
 
 /// The ports `AllInterfaces` tries, in order: the preferred port and a bounded
 /// run above it.
-fn preferred_ports() -> impl Iterator<Item = u16> {
-    (0..=PORT_FALLBACK_ATTEMPTS).filter_map(|offset| DEFAULT_PORT.checked_add(offset))
+fn preferred_ports(preferred_port: u16) -> impl Iterator<Item = u16> {
+    (0..=PORT_FALLBACK_ATTEMPTS).filter_map(move |offset| preferred_port.checked_add(offset))
 }
 
 fn router() -> HttpRouter {

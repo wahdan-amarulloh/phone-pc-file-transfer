@@ -7,8 +7,11 @@
 //! The shell follows `docs/design/README.md` and the colors in
 //! `docs/design/tokens.json`: a 40 px title bar across the top, a 264 px left
 //! sidebar, and the main area beside it. The sidebar carries the server block
-//! (status pill, URL, Start/Stop button, security summary), the inert nav list
-//! and the plain-HTTP notice pinned at the bottom.
+//! (status pill, URL, Start/Stop button, security summary), the nav list and
+//! the plain-HTTP notice pinned at the bottom. Explorer is the default screen;
+//! the Connection nav item switches the main area to the Connection screen
+//! (adapter picker, port field and address field), and the other items stay
+//! inert.
 
 pub mod colors;
 pub mod widgets;
@@ -17,11 +20,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::{
-    div, px, rgba, size, App, AppContext as _, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TaskExt as _, TestSupportExt as _, Window, WindowBounds, WindowOptions,
+    div, px, rgba, size, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TaskExt as _, TestSupportExt as _, Window,
+    WindowBounds, WindowOptions,
 };
-use host_core::{BindSpec, BoundAddr, Host};
+use host_core::{default_adapter, BindSpec, BoundAddr, Host, NetworkAdapter, DEFAULT_PORT};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use widgets::Tone;
@@ -53,6 +57,25 @@ pub const TITLE_BAR_HEIGHT: f32 = 40.;
 
 /// The left sidebar width, in pixels (docs/design/README.md, "Shell").
 pub const SIDEBAR_WIDTH: f32 = 264.;
+
+/// The port field's maximum length, enough for `65535`.
+const PORT_INPUT_MAX_LEN: usize = 5;
+
+/// The error shown under the port field when its text is not a valid port.
+const PORT_ERROR: &str = "Port must be a number between 1 and 65535.";
+
+/// The helper note under the port field.
+const PORT_NOTE: &str = "Applies on the next Start.";
+
+/// The main-area screen the sidebar nav selects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Screen {
+    /// The Explorer placeholder; the default screen.
+    #[default]
+    Explorer,
+    /// The Connection screen (adapter, port and address fields).
+    Connection,
+}
 
 /// The server block's state, mirroring the Host's control face.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -86,8 +109,8 @@ impl ServerState {
 /// The URL the sidebar shows for a bound Host.
 ///
 /// The Host binds all interfaces, so its bound IP is `0.0.0.0`, which a phone
-/// cannot open. Until the adapter picker (#42) composes the URL from a real
-/// adapter address, the window shows loopback at the bound port.
+/// cannot open. The sidebar shows loopback at the bound port; the Connection
+/// screen composes a reachable URL per selected adapter.
 fn display_url(bound: &BoundAddr) -> String {
     match bound.ip {
         std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
@@ -102,20 +125,83 @@ fn display_url(bound: &BoundAddr) -> String {
 pub struct Shell {
     host: SharedHost,
     server: ServerState,
+    screen: Screen,
+    /// The adapter list from the Host's control face, and the selection the
+    /// Connection screen's dropdown shows.
+    adapters: Vec<NetworkAdapter>,
+    selected_adapter: Option<NetworkAdapter>,
+    /// The composed URL for the selected adapter on the running Host, `None`
+    /// while stopped (the field then reads "Not running").
+    connection_url: Option<String>,
+    adapter_menu_open: bool,
+    /// The preferred port applied on the next Start, plus the field's text.
+    preferred_port: u16,
+    port_input: String,
+    port_error: Option<&'static str>,
+    port_focus: FocusHandle,
 }
 
 impl Shell {
-    /// Builds the shell around the given stopped Host.
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>, host: SharedHost) -> Self {
+    /// Builds the shell around the given stopped Host and starts loading the
+    /// adapter list from the Host's control face.
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>, host: SharedHost) -> Self {
+        let loading_host = Arc::clone(&host);
+        cx.spawn(async move |this, cx| {
+            let loaded = {
+                let host = loading_host.lock().await;
+                let adapters = host.list_adapters().unwrap_or_default();
+                default_adapter(&adapters).map(|selection| {
+                    let url = host.url_for(&selection.adapter);
+                    (adapters, selection.adapter, url)
+                })
+            };
+            if let Some((adapters, adapter, url)) = loaded {
+                let _ = this.update(cx, |this, cx| {
+                    this.adapters = adapters;
+                    this.selected_adapter = Some(adapter);
+                    if this.server.is_running() {
+                        this.connection_url = url;
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+
         Self {
             host,
             server: ServerState::Stopped,
+            screen: Screen::Explorer,
+            adapters: Vec::new(),
+            selected_adapter: None,
+            connection_url: None,
+            adapter_menu_open: false,
+            preferred_port: DEFAULT_PORT,
+            port_input: DEFAULT_PORT.to_string(),
+            port_error: None,
+            port_focus: cx.focus_handle(),
         }
     }
 
     /// The server block's current state, for tests and later tickets.
     pub fn server_state(&self) -> &ServerState {
         &self.server
+    }
+
+    /// The screen the main area currently shows.
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// The adapter the Connection screen currently selects, once the Host's
+    /// adapter list has loaded.
+    pub fn selected_adapter(&self) -> Option<&NetworkAdapter> {
+        self.selected_adapter.as_ref()
+    }
+
+    /// The preferred port applied on the next Start.
+    pub fn preferred_port(&self) -> u16 {
+        self.preferred_port
     }
 
     /// The sidebar's Start/Stop button: Start while stopped, Stop while
@@ -132,13 +218,27 @@ impl Shell {
 
     /// Starts the Host on its own runtime and moves to Running when it reports
     /// its bound address.
+    ///
+    /// The bind uses the preferred port from the Connection screen, so a changed
+    /// port applies on the next Start and a running Host is never rebound live.
+    /// While the Host is still locked for the start, the selected adapter's URL
+    /// is composed through the control face's `url_for`.
     fn start_server(&mut self, cx: &mut Context<Self>) {
         self.server = ServerState::Starting;
         cx.notify();
 
         let host = Arc::clone(&self.host);
+        let selected = self.selected_adapter.clone();
+        let preferred_port = self.preferred_port;
         cx.spawn(async move |this, cx| {
-            let started = host.lock().await.start(BindSpec::AllInterfaces).await;
+            let started = {
+                let mut host = host.lock().await;
+                let started = host.start(BindSpec::AllInterfaces { preferred_port }).await;
+                started.map(|bound| {
+                    let url = selected.as_ref().and_then(|adapter| host.url_for(adapter));
+                    (bound, url)
+                })
+            };
             let _ = this.update(cx, |this, cx| this.finish_start(started, cx));
         })
         .detach();
@@ -146,9 +246,16 @@ impl Shell {
 
     /// Records the outcome of `Host::start`: the bound address becomes the
     /// sidebar's display URL, or the block returns to Stopped.
-    fn finish_start(&mut self, started: std::io::Result<BoundAddr>, cx: &mut Context<Self>) {
+    fn finish_start(
+        &mut self,
+        started: std::io::Result<(BoundAddr, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
         self.server = match started {
-            Ok(bound) => ServerState::Running(display_url(&bound)),
+            Ok((bound, url)) => {
+                self.connection_url = url;
+                ServerState::Running(display_url(&bound))
+            }
             Err(_) => ServerState::Stopped,
         };
         cx.notify();
@@ -157,6 +264,7 @@ impl Shell {
     /// Stops the Host and returns the server block to Stopped.
     fn stop_server(&mut self, cx: &mut Context<Self>) {
         self.server = ServerState::Stopping;
+        self.connection_url = None;
         cx.notify();
 
         let host = Arc::clone(&self.host);
@@ -164,10 +272,74 @@ impl Shell {
             host.lock().await.stop().await;
             let _ = this.update(cx, |this, cx| {
                 this.server = ServerState::Stopped;
+                this.connection_url = None;
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Switches the main area to `screen` (the sidebar nav's action).
+    fn show_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        if self.screen != screen {
+            self.screen = screen;
+            cx.notify();
+        }
+    }
+
+    /// Opens or closes the Connection screen's adapter picker.
+    fn toggle_adapter_menu(&mut self, cx: &mut Context<Self>) {
+        self.adapter_menu_open = !self.adapter_menu_open;
+        cx.notify();
+    }
+
+    /// Selects an adapter in the picker. Changing the selection only recomposes
+    /// the URL for the running Host; the bind never changes. `url_for` runs on
+    /// the control face while the Host is locked.
+    fn select_adapter(&mut self, adapter: NetworkAdapter, cx: &mut Context<Self>) {
+        self.selected_adapter = Some(adapter.clone());
+        self.adapter_menu_open = false;
+        if self.server.is_running() {
+            let host = Arc::clone(&self.host);
+            cx.spawn(async move |this, cx| {
+                let url = host.lock().await.url_for(&adapter);
+                let _ = this.update(cx, |this, cx| {
+                    this.connection_url = url;
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            self.connection_url = None;
+        }
+        cx.notify();
+    }
+
+    /// Applies the port field's text to the preferred port when it is a valid
+    /// port; an invalid draft keeps the last valid port and shows the error.
+    fn apply_port_input(&mut self) {
+        match self.port_input.parse::<u16>() {
+            Ok(port) if port > 0 => {
+                self.preferred_port = port;
+                self.port_error = None;
+            }
+            _ => self.port_error = Some(PORT_ERROR),
+        }
+    }
+
+    /// The Connection screen's address text: the selected adapter's URL on the
+    /// running Host, or "Not running" while stopped.
+    fn connection_address(&self) -> String {
+        match &self.connection_url {
+            Some(url) => url.clone(),
+            None if self.server.is_running() => "No adapter".to_string(),
+            None => "Not running".to_string(),
+        }
+    }
+
+    /// A dropdown label for `adapter`: its friendly name and IPv4 address.
+    fn adapter_label(adapter: &NetworkAdapter) -> SharedString {
+        SharedString::from(format!("{} ({})", adapter.name, adapter.ipv4))
     }
 
     /// The sidebar's server block: status pill, URL field, Start/Stop button
@@ -228,20 +400,11 @@ impl Shell {
             )
     }
 
-    /// The sidebar's inert nav list: Explorer (selected), Connection, Devices
-    /// and Settings.
-    fn render_nav(&self) -> impl IntoElement {
-        const ITEMS: [(&str, &str, IconName, bool); 4] = [
-            ("nav-explorer", "Explorer", IconName::Folder, true),
-            ("nav-connection", "Connection", IconName::Globe, false),
-            ("nav-devices", "Devices", IconName::Phone, false),
-            (
-                "nav-settings",
-                "Settings",
-                IconName::SlidersHorizontal,
-                false,
-            ),
-        ];
+    /// The sidebar's nav list: Explorer (the default) and Connection are active
+    /// and switch the main area; Devices and Settings stay inert.
+    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let explorer_selected = self.screen == Screen::Explorer;
+        let connection_selected = self.screen == Screen::Connection;
 
         div()
             .id("sidebar-nav")
@@ -250,10 +413,229 @@ impl Shell {
             .flex_col()
             .gap(px(2.))
             .px(px(12.))
-            .children(
-                ITEMS.into_iter().map(|(id, label, icon, selected)| {
-                    widgets::nav_item(id, label, icon, selected)
-                }),
+            .child(
+                widgets::nav_item(
+                    "nav-explorer",
+                    "Explorer",
+                    IconName::Folder,
+                    explorer_selected,
+                )
+                .test_support()
+                .on_click(
+                    cx.listener(|this, _, _window, cx| this.show_screen(Screen::Explorer, cx)),
+                ),
+            )
+            .child(
+                widgets::nav_item(
+                    "nav-connection",
+                    "Connection",
+                    IconName::Globe,
+                    connection_selected,
+                )
+                .test_support()
+                .on_click(
+                    cx.listener(|this, _, _window, cx| this.show_screen(Screen::Connection, cx)),
+                ),
+            )
+            .child(
+                widgets::nav_item("nav-devices", "Devices", IconName::Phone, false).test_support(),
+            )
+            .child(
+                widgets::nav_item(
+                    "nav-settings",
+                    "Settings",
+                    IconName::SlidersHorizontal,
+                    false,
+                )
+                .test_support(),
+            )
+    }
+
+    /// The Connection screen: the adapter / port / address settings card
+    /// (docs/design/README.md, "Connection"). The password, Approval and QR
+    /// cards are later tickets.
+    fn render_connection(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let port_input = self.port_input.clone();
+        let port_error = self.port_error;
+        let address = self.connection_address();
+        let picker_value = self
+            .selected_adapter
+            .as_ref()
+            .map(Self::adapter_label)
+            .unwrap_or_else(|| SharedString::from("No adapter"));
+        let open = self.adapter_menu_open;
+        let selected_ipv4 = self.selected_adapter.as_ref().map(|a| a.ipv4);
+
+        let port_field = div()
+            .id("port-field-row")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                widgets::text_field("port-field", SharedString::from(port_input), true)
+                    .test_support()
+                    .track_focus(&self.port_focus)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.port_focus.focus(window, cx);
+                    }))
+                    .on_key_down(cx.listener(
+                        |this,
+                         event: &KeyDownEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Self>| {
+                            if !this.port_focus.is_focused(window) {
+                                return;
+                            }
+                            let key = event.keystroke.key.as_str();
+                            if key == "backspace" {
+                                this.port_input.pop();
+                            } else if let Some(character) = event.keystroke.key_char.as_ref() {
+                                if this.port_input.len() < PORT_INPUT_MAX_LEN
+                                    && character
+                                        .chars()
+                                        .all(|character| character.is_ascii_digit())
+                                {
+                                    this.port_input.push_str(character);
+                                } else {
+                                    return;
+                                }
+                            } else {
+                                return;
+                            }
+                            this.apply_port_input();
+                            cx.notify();
+                        },
+                    )),
+            );
+        let port_field = match port_error {
+            Some(error) => port_field
+                .child(
+                    div()
+                        .id("port-error")
+                        .test_support()
+                        .aria_label(error)
+                        .text_size(px(12.))
+                        .text_color(rgba(colors::DANGER))
+                        .child(error),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgba(colors::TEXT_MUTED))
+                        .child(PORT_NOTE),
+                ),
+            None => port_field.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_MUTED))
+                    .child(PORT_NOTE),
+            ),
+        };
+
+        let options = open.then(|| {
+            self.adapters
+                .iter()
+                .map(|adapter| {
+                    let adapter = adapter.clone();
+                    let selected = selected_ipv4 == Some(adapter.ipv4);
+                    widgets::dropdown_option(
+                        SharedString::from(format!("adapter-option-{}", adapter.index)),
+                        Self::adapter_label(&adapter),
+                        selected,
+                    )
+                    .test_support()
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.select_adapter(adapter.clone(), cx)
+                    }))
+                })
+                .collect::<Vec<_>>()
+        });
+
+        div()
+            .id("connection-screen")
+            .test_support()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(32.))
+            .gap(px(16.))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .text_color(rgba(colors::TEXT_PRIMARY))
+                    .child("Connection"),
+            )
+            .child(
+                div()
+                    .id("connection-card")
+                    .test_support()
+                    .w(px(480.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .p(px(16.))
+                    .rounded_lg()
+                    .bg(rgba(colors::SURFACE))
+                    .border_1()
+                    .border_color(rgba(colors::BORDER))
+                    .child(
+                        div()
+                            .id("connection-adapter-row")
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgba(colors::TEXT_SECONDARY))
+                                    .child("Adapter"),
+                            )
+                            .child(
+                                widgets::dropdown("adapter-picker", picker_value, open)
+                                    .test_support()
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.toggle_adapter_menu(cx)
+                                    })),
+                            )
+                            .children(options.unwrap_or_default()),
+                    )
+                    .child(
+                        div()
+                            .id("connection-port-row")
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgba(colors::TEXT_SECONDARY))
+                                    .child("Port"),
+                            )
+                            .child(port_field),
+                    )
+                    .child(
+                        div()
+                            .id("connection-address-row")
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgba(colors::TEXT_SECONDARY))
+                                    .child("Address"),
+                            )
+                            .child(
+                                widgets::text_field(
+                                    "connection-url",
+                                    SharedString::from(address),
+                                    true,
+                                )
+                                .test_support(),
+                            ),
+                    ),
             )
     }
 }
@@ -299,7 +681,7 @@ impl Render for Shell {
                             .border_r_1()
                             .border_color(rgba(colors::BORDER))
                             .child(self.render_server_block(cx))
-                            .child(self.render_nav())
+                            .child(self.render_nav(cx))
                             .child(div().flex_1())
                             .child(div().id("sidebar-footer").px(px(12.)).pb(px(12.)).child(
                                 widgets::inline_banner(
@@ -309,7 +691,16 @@ impl Render for Shell {
                                 ),
                             )),
                     )
-                    .child(
+                    .child({
+                        let content: AnyElement = match self.screen {
+                            Screen::Explorer => div()
+                                .id("explorer-placeholder")
+                                .test_support()
+                                .text_color(rgba(colors::TEXT_MUTED))
+                                .child("Main area")
+                                .into_any_element(),
+                            Screen::Connection => self.render_connection(cx).into_any_element(),
+                        };
                         div()
                             .id("main-area")
                             .test_support()
@@ -318,14 +709,8 @@ impl Render for Shell {
                             .min_w_0()
                             .bg(rgba(colors::WINDOW))
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .text_color(rgba(colors::TEXT_MUTED))
-                                    .child("Main area"),
-                            ),
-                    ),
+                            .child(content)
+                    }),
             )
     }
 }
@@ -423,15 +808,53 @@ mod tests {
     /// Opens the shell in a headless 1440 × 900 window, backed by a real Host
     /// runtime so Start and Stop do real work.
     fn open_shell_window(cx: &mut TestAppContext) -> TestShell {
-        let runtime = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .worker_threads(1)
-                .build()
-                .expect("the test Host runtime should build"),
-        );
+        let runtime = Arc::new(test_runtime());
         let host: SharedHost = Arc::new(Mutex::new(Host::new(runtime.handle().clone())));
+        open_shell_window_for(cx, host, runtime)
+    }
 
+    /// Opens the shell around a Host that reports a fixed adapter list, so the
+    /// Connection screen's default selection and URL composition are
+    /// deterministic and never touch the real interfaces.
+    fn open_shell_window_with_adapters(
+        cx: &mut TestAppContext,
+        adapters: Vec<NetworkAdapter>,
+    ) -> TestShell {
+        let runtime = Arc::new(test_runtime());
+        let host: SharedHost = Arc::new(Mutex::new(Host::with_enumerator(
+            runtime.handle().clone(),
+            move || Ok(adapters.clone()),
+        )));
+        open_shell_window_for(cx, host, runtime)
+    }
+
+    /// A fixed adapter list, in the given (index, name, IPv4) order.
+    fn adapters(list: &[(u32, &str, &str)]) -> Vec<NetworkAdapter> {
+        list.iter()
+            .map(|(index, name, ip)| NetworkAdapter {
+                index: *index,
+                name: (*name).to_string(),
+                ipv4: ip.parse().expect("a valid IPv4 literal in the fixture"),
+            })
+            .collect()
+    }
+
+    /// The single-thread Host runtime the window tests use.
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .expect("the test Host runtime should build")
+    }
+
+    /// Opens the shell around `host` on `runtime`, which the returned
+    /// `TestShell` keeps alive for the whole test.
+    fn open_shell_window_for(
+        cx: &mut TestAppContext,
+        host: SharedHost,
+        runtime: Arc<tokio::runtime::Runtime>,
+    ) -> TestShell {
         let mut built = None;
         let build = |window: &mut Window, cx: &mut Context<Root>| {
             let shell = cx.new(|cx| Shell::new(window, cx, Arc::clone(&host)));
@@ -467,6 +890,34 @@ mod tests {
                 Instant::now() < deadline,
                 "the server block never reached the expected state; current: {:?}",
                 cx.read(|cx| shell.read(cx).server_state().clone())
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Renders frames until the window satisfies `ready`, so asynchronous
+    /// updates (the adapter list, a composed URL) can be observed through the
+    /// UI rather than the entity.
+    fn wait_for_window(
+        cx: &mut TestAppContext,
+        window: gpui_kit::AnyWindowHandle,
+        mut ready: impl FnMut(&mut Window, &mut App) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let is_ready = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    ready(window, cx)
+                })
+                .unwrap();
+            if is_ready {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the window never reached the expected state"
             );
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -817,6 +1268,404 @@ mod tests {
         assert!(
             tokio::net::TcpStream::connect(&addr).await.is_err(),
             "the quit handler stops the Host and releases its port"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn clicking_connection_switches_the_main_area_and_explorer_stays_the_default(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let TestShell { window, .. } = open_shell_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert_eq!(window.find("nav-explorer").selected(), Some(true));
+            assert_eq!(window.find("nav-connection").selected(), Some(false));
+            assert!(
+                window.try_find("connection-screen").is_none(),
+                "Explorer is the default screen"
+            );
+            assert!(
+                window.find("explorer-placeholder").visible(),
+                "the main area shows the Explorer placeholder"
+            );
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("nav-connection").selected(),
+                Some(true),
+                "clicking Connection selects it"
+            );
+            assert_eq!(
+                window.find("nav-explorer").selected(),
+                Some(false),
+                "Explorer is no longer selected"
+            );
+            assert!(
+                window.find("connection-screen").visible(),
+                "the main area switches to the Connection screen"
+            );
+            assert!(window.try_find("explorer-placeholder").is_none());
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            // Devices and Settings stay inert: clicking Settings changes nothing.
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("nav-connection").selected(),
+                Some(true),
+                "the Settings nav item is inert"
+            );
+            assert!(
+                window.find("connection-screen").visible(),
+                "the Connection screen stays on an inert click"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn the_connection_screen_defaults_to_the_private_lan_adapter_and_updates_the_url_on_change(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+        } = open_shell_window_with_adapters(
+            cx,
+            adapters(&[(1, "Ethernet", "192.168.1.5"), (5, "vEthernet", "10.0.0.2")]),
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+
+        // The adapter list loads through the control face; the private-LAN
+        // adapter with the lowest index (Ethernet, not vEthernet) is default.
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                == Some("Ethernet (192.168.1.5)".to_string())
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("port-field").label(),
+                Some("45152"),
+                "the port field shows the preferred port"
+            );
+            assert_eq!(
+                window.find("connection-url").label(),
+                Some("Not running"),
+                "a stopped Host reads Not running"
+            );
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+
+        let bound_port = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .trim_start_matches("http://192.168.1.5:")
+                    .to_string()
+            })
+            .unwrap();
+        assert!(
+            !bound_port.is_empty(),
+            "the URL carries the actually bound port"
+        );
+
+        // Open the picker and select the other adapter, while the Host runs.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("adapter-picker", cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("adapter-picker").expanded(),
+                Some(true),
+                "the picker opens"
+            );
+            assert_eq!(
+                window.find("adapter-option-1").label(),
+                Some("Ethernet (192.168.1.5)"),
+                "the injected adapters are listed"
+            );
+            assert_eq!(
+                window.find("adapter-option-5").label(),
+                Some("vEthernet (10.0.0.2)")
+            );
+            window.click("adapter-option-5", cx);
+        })
+        .unwrap();
+
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://10.0.0.2:"))
+        });
+
+        let new_url = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+        assert_eq!(
+            new_url,
+            format!("http://10.0.0.2:{bound_port}"),
+            "the URL updates to the other adapter on the same bound port"
+        );
+
+        assert!(
+            cx.read(|cx| shell.read(cx).server_state().is_running()),
+            "changing the adapter never restarts the Host"
+        );
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", bound_port.parse::<u16>().unwrap())).is_ok(),
+            "the same Host still answers on the same bound port"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_changed_port_applies_on_the_next_start_and_the_url_shows_the_bound_port(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+        } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
+
+        // Discover a free port and keep it occupied, so the Host must fall
+        // back to the next port upward on the first Start.
+        let occupied = std::net::TcpListener::bind("0.0.0.0:0")
+            .expect("the dummy listener holds a free preferred port");
+        let preferred = occupied
+            .local_addr()
+            .expect("the dummy listener reports its address")
+            .port();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                .is_some_and(|label| label.starts_with("Ethernet ("))
+        });
+
+        // Focus the port field, clear it and type the occupied preferred port.
+        let digits = preferred.to_string();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("port-field", cx);
+            for _ in 0..5 {
+                window.press("backspace", cx);
+            }
+            window.input(&digits, cx);
+        })
+        .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("port-field").label(),
+                Some(digits.as_str()),
+                "the port field shows the typed port"
+            );
+            assert_eq!(
+                window.find("connection-url").label(),
+                Some("Not running"),
+                "typing a port does not rebind or start anything"
+            );
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+
+        // The URL reflects the actually bound port, which fell back from the
+        // occupied preferred port, while the port field still shows it.
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+        let (field_port, url_port) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let url_port = window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .trim_start_matches("http://192.168.1.5:")
+                    .to_string();
+                let field_port = window
+                    .find("port-field")
+                    .label()
+                    .expect("the port is shown")
+                    .to_string();
+                (field_port, url_port)
+            })
+            .unwrap();
+        assert_eq!(
+            field_port, digits,
+            "the port field keeps the preferred port"
+        );
+        assert_ne!(
+            url_port, field_port,
+            "the URL shows the fallback port, not the occupied preferred port"
+        );
+        assert!(url_port.parse::<u16>().unwrap() > preferred);
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", url_port.parse::<u16>().unwrap())).is_ok(),
+            "the Host answers on the bound port shown in the URL"
+        );
+
+        // Stop, free the preferred port and start again: the next Start takes
+        // the changed port, not the default.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Stopped));
+        drop(occupied);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                == Some(format!("http://192.168.1.5:{preferred}"))
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_invalid_port_shows_an_error_and_a_valid_port_clears_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+        } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                .is_some_and(|label| label.starts_with("Ethernet ("))
+        });
+
+        let retype = |cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, digits: &str| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.click("port-field", cx);
+                for _ in 0..5 {
+                    window.press("backspace", cx);
+                }
+                window.input(digits, cx);
+            })
+            .unwrap();
+        };
+
+        // 0 is below the valid range: the error shows. The preferred port
+        // keeps tracking the last valid draft, so the invalid one never
+        // applies.
+        retype(cx, window, "0");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("port-field").label(),
+                Some("0"),
+                "the draft stays in the field"
+            );
+            assert!(
+                window.find("port-error").visible(),
+                "a zero port shows the range error"
+            );
+        })
+        .unwrap();
+
+        // A valid port clears the error and becomes the preferred port.
+        retype(cx, window, "8080");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("port-error").is_none(),
+                "a valid port clears the error"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read(|cx| shell.read(cx).preferred_port()),
+            8080,
+            "a valid port becomes the preferred port applied on the next Start"
         );
     }
 }
