@@ -12,6 +12,10 @@ gpui-kit = "=0.13.0"
 # The Host's own runtime: the GPUI executor and the server runtime stay
 # separate (ADR 0005). Pinned like the Host core's tokio.
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "fs", "io-util", "time", "sync"] }
+# The Connection screen's scannable QR encoder. Pure Rust, pinned to an exact
+# version with Cargo.lock committed; the image/svg/pic/eps default features are
+# off because only the module matrix is needed.
+qrcode = { version = "=0.15.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }

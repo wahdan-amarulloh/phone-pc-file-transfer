@@ -59,6 +59,13 @@ pub const DANGER: u32 = 0xFF6B6BFF;
 /// `danger/subtle` — a danger surface (#3F1F24).
 pub const DANGER_SUBTLE: u32 = 0x3F1F24FF;
 
+/// The QR's light modules and quiet zone: `text/primary`, the lightest token,
+/// so the code stays scannable against its dark modules.
+pub const QR_LIGHT: u32 = TEXT_PRIMARY;
+
+/// The QR's dark modules: `bg/sidebar`, the darkest token, for contrast.
+pub const QR_DARK: u32 = SIDEBAR;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,5 +118,7 @@ mod tests {
         assert_eq!(WARNING_SUBTLE, opaque(token("warning/subtle")));
         assert_eq!(DANGER, opaque(token("danger/default")));
         assert_eq!(DANGER_SUBTLE, opaque(token("danger/subtle")));
+        assert_eq!(QR_LIGHT, opaque(token("text/primary")));
+        assert_eq!(QR_DARK, opaque(token("bg/sidebar")));
     }
 }

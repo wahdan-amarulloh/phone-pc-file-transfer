@@ -14,6 +14,7 @@
 //! inert.
 
 pub mod colors;
+pub mod qr;
 pub mod widgets;
 
 use gpui_kit::assets::IconName;
@@ -66,6 +67,16 @@ const PORT_ERROR: &str = "Port must be a number between 1 and 65535.";
 
 /// The helper note under the port field.
 const PORT_NOTE: &str = "Applies on the next Start.";
+
+/// The Connection screen's QR card title (docs/design/README.md, "Connection").
+const QR_TITLE: &str = "QR code";
+
+/// The caption under the QR: it encodes the bare address, no pairing token
+/// (that is #13/#61).
+const QR_NOTE: &str = "Scan with a phone camera to open the address.";
+
+/// The note shown in place of the QR while the Host is stopped.
+const QR_UNAVAILABLE: &str = "Start the server to show the QR code.";
 
 /// The main-area screen the sidebar nav selects.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +144,10 @@ pub struct Shell {
     /// The composed URL for the selected adapter on the running Host, `None`
     /// while stopped (the field then reads "Not running").
     connection_url: Option<String>,
+    /// The QR the Connection screen last rendered: the payload and matrix the
+    /// card drew, re-encoded from `connection_url` on every render so it always
+    /// matches the shown URL. `None` while stopped. Read by the headless test.
+    rendered_qr: Option<qr::QrEncoding>,
     adapter_menu_open: bool,
     /// The preferred port applied on the next Start, plus the field's text.
     preferred_port: u16,
@@ -175,6 +190,7 @@ impl Shell {
             adapters: Vec::new(),
             selected_adapter: None,
             connection_url: None,
+            rendered_qr: None,
             adapter_menu_open: false,
             preferred_port: DEFAULT_PORT,
             port_input: DEFAULT_PORT.to_string(),
@@ -191,6 +207,12 @@ impl Shell {
     /// The screen the main area currently shows.
     pub fn screen(&self) -> Screen {
         self.screen
+    }
+
+    /// The QR code the Connection screen last rendered (a small test seam): its
+    /// payload and module matrix, or `None` while the Host is stopped.
+    pub fn rendered_qr(&self) -> Option<&qr::QrEncoding> {
+        self.rendered_qr.as_ref()
     }
 
     /// The adapter the Connection screen currently selects, once the Host's
@@ -451,10 +473,19 @@ impl Shell {
             )
     }
 
-    /// The Connection screen: the adapter / port / address settings card
-    /// (docs/design/README.md, "Connection"). The password, Approval and QR
-    /// cards are later tickets.
+    /// The Connection screen: the adapter / port / address settings card beside
+    /// the QR card (docs/design/README.md, "Connection"). The password and
+    /// Approval cards are later tickets; the pairing-token QR is #13/#61.
     fn render_connection(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Re-encode the composed URL on every render, so the QR tracks the
+        // adapter and port; `None` while stopped hides the code. Stored for the
+        // headless test to compare against a freshly encoded URL.
+        let qr = self
+            .connection_url
+            .as_deref()
+            .and_then(qr::QrEncoding::encode);
+        self.rendered_qr = qr.clone();
+
         let port_input = self.port_input.clone();
         let port_error = self.port_error;
         let address = self.connection_address();
@@ -569,73 +600,136 @@ impl Shell {
             )
             .child(
                 div()
-                    .id("connection-card")
-                    .test_support()
-                    .w(px(480.))
+                    .id("connection-cards")
                     .flex()
-                    .flex_col()
+                    .items_start()
                     .gap(px(16.))
-                    .p(px(16.))
-                    .rounded_lg()
-                    .bg(rgba(colors::SURFACE))
-                    .border_1()
-                    .border_color(rgba(colors::BORDER))
                     .child(
                         div()
-                            .id("connection-adapter-row")
+                            .id("connection-card")
+                            .test_support()
+                            .w(px(480.))
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
+                            .gap(px(16.))
+                            .p(px(16.))
+                            .rounded_lg()
+                            .bg(rgba(colors::SURFACE))
+                            .border_1()
+                            .border_color(rgba(colors::BORDER))
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(rgba(colors::TEXT_SECONDARY))
-                                    .child("Adapter"),
+                                    .id("connection-adapter-row")
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgba(colors::TEXT_SECONDARY))
+                                            .child("Adapter"),
+                                    )
+                                    .child(
+                                        widgets::dropdown("adapter-picker", picker_value, open)
+                                            .test_support()
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.toggle_adapter_menu(cx)
+                                            })),
+                                    )
+                                    .children(options.unwrap_or_default()),
                             )
-                            .child(
-                                widgets::dropdown("adapter-picker", picker_value, open)
-                                    .test_support()
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.toggle_adapter_menu(cx)
-                                    })),
-                            )
-                            .children(options.unwrap_or_default()),
-                    )
-                    .child(
-                        div()
-                            .id("connection-port-row")
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(rgba(colors::TEXT_SECONDARY))
-                                    .child("Port"),
+                                    .id("connection-port-row")
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgba(colors::TEXT_SECONDARY))
+                                            .child("Port"),
+                                    )
+                                    .child(port_field),
                             )
-                            .child(port_field),
-                    )
-                    .child(
-                        div()
-                            .id("connection-address-row")
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .text_color(rgba(colors::TEXT_SECONDARY))
-                                    .child("Address"),
-                            )
-                            .child(
-                                widgets::text_field(
-                                    "connection-url",
-                                    SharedString::from(address),
-                                    true,
-                                )
-                                .test_support(),
+                                    .id("connection-address-row")
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgba(colors::TEXT_SECONDARY))
+                                            .child("Address"),
+                                    )
+                                    .child(
+                                        widgets::text_field(
+                                            "connection-url",
+                                            SharedString::from(address),
+                                            true,
+                                        )
+                                        .test_support(),
+                                    ),
                             ),
-                    ),
+                    )
+                    .child(self.render_qr_card(qr)),
+            )
+    }
+
+    /// The QR card beside the settings card (docs/design/README.md,
+    /// "Connection"): the composed URL's QR, or an unavailable note while
+    /// stopped. The Regenerate control and expiry note are #13 and stay out.
+    fn render_qr_card(&self, qr: Option<qr::QrEncoding>) -> impl IntoElement {
+        let body: AnyElement = match qr {
+            Some(encoding) => div()
+                .id("connection-qr-code")
+                .test_support()
+                .size(px(qr::AREA_SIZE))
+                .child(qr::square(encoding))
+                .into_any_element(),
+            None => div()
+                .id("connection-qr-unavailable")
+                .test_support()
+                .aria_label(QR_UNAVAILABLE)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(qr::AREA_SIZE))
+                .p(px(16.))
+                .rounded_md()
+                .border_1()
+                .border_color(rgba(colors::BORDER))
+                .text_size(px(12.))
+                .text_color(rgba(colors::TEXT_MUTED))
+                .child(QR_UNAVAILABLE)
+                .into_any_element(),
+        };
+
+        div()
+            .id("connection-qr-card")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(16.))
+            .rounded_lg()
+            .bg(rgba(colors::SURFACE))
+            .border_1()
+            .border_color(rgba(colors::BORDER))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_SECONDARY))
+                    .child(QR_TITLE),
+            )
+            .child(body)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_MUTED))
+                    .child(QR_NOTE),
             )
     }
 }
@@ -1667,5 +1761,164 @@ mod tests {
             8080,
             "a valid port becomes the preferred port applied on the next Start"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_connection_screen_renders_a_qr_of_the_shown_url_and_regenerates_it(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+        } = open_shell_window_with_adapters(
+            cx,
+            adapters(&[(1, "Ethernet", "192.168.1.5"), (5, "vEthernet", "10.0.0.2")]),
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("adapter-picker")
+                .and_then(|picker| picker.label().map(str::to_string))
+                .is_some_and(|label| label.starts_with("Ethernet ("))
+        });
+
+        // Stopped: the QR is unavailable beside "Not running", not drawn.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("connection-url").label(),
+                Some("Not running"),
+                "a stopped Host reads Not running"
+            );
+            assert!(
+                window.try_find("connection-qr-code").is_none(),
+                "the QR is hidden while stopped"
+            );
+            assert!(
+                window.find("connection-qr-unavailable").visible(),
+                "the card states the QR is unavailable while stopped"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| shell.read(cx).rendered_qr().is_none()),
+            "no QR encoding exists while stopped"
+        );
+
+        // Running: the drawn QR is a fresh encoding of exactly the shown URL.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+
+        let shown_url = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let qr = window.find("connection-qr-code");
+                assert!(qr.visible(), "the QR is visible while running");
+                let bounds = qr.bounds();
+                assert!(
+                    bounds.size.width >= px(200.) && bounds.size.height >= px(200.),
+                    "the QR card holds a scannable square, got {bounds:?}"
+                );
+                assert!(
+                    window.try_find("connection-qr-unavailable").is_none(),
+                    "the unavailable note is gone while running"
+                );
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+
+        let rendered = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("the running Connection screen rendered a QR");
+        assert_eq!(
+            rendered,
+            qr::QrEncoding::encode(&shown_url).expect("the shown URL encodes to a QR"),
+            "the drawn QR is a fresh encoding of the shown URL"
+        );
+        assert_eq!(
+            rendered.payload(),
+            shown_url,
+            "the QR payload is exactly the shown URL"
+        );
+
+        // Changing the adapter recomposes the URL, so the QR regenerates.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("adapter-picker", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("adapter-option-5", cx);
+        })
+        .unwrap();
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://10.0.0.2:"))
+        });
+
+        let new_url = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+        let regenerated = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("the changed URL re-rendered a QR");
+        assert_eq!(
+            regenerated,
+            qr::QrEncoding::encode(&new_url).expect("the changed URL encodes to a QR"),
+            "the QR follows the changed adapter's URL"
+        );
+        assert_eq!(regenerated.payload(), new_url);
+        assert_ne!(
+            regenerated, rendered,
+            "the QR changed when the composed URL changed"
+        );
+
+        // Stopping hides the QR again.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Stopped));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("connection-url").label(), Some("Not running"));
+            assert!(window.try_find("connection-qr-code").is_none());
+            assert!(window.find("connection-qr-unavailable").visible());
+        })
+        .unwrap();
+        assert!(cx.read(|cx| shell.read(cx).rendered_qr().is_none()));
     }
 }
