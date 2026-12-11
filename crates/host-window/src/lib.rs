@@ -14,6 +14,7 @@
 //! inert.
 
 pub mod colors;
+pub mod folder_picker;
 pub mod qr;
 pub mod widgets;
 

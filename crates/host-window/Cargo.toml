@@ -16,6 +16,14 @@ tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "
 # version with Cargo.lock committed; the image/svg/pic/eps default features are
 # off because only the module matrix is needed.
 qrcode = { version = "=0.15.0", default-features = false, features = ["std"] }
+# The native OS folder picker behind the folder_picker seam (issue #80): rfd
+# opens the platform's folder dialog (the common Win32 dialog on Windows). The
+# gpui-component dialog is an in-app widget rather than a native OS picker, so
+# it cannot fill this role. Pinned to an exact version with Cargo.lock
+# committed, like the GPUI pins (ADR 0003); the default features (the Linux
+# xdg-desktop-portal and wayland backends) are off because the Host window
+# runs on Windows and the Windows backend needs no features.
+rfd = { version = "=0.18.0", default-features = false }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }
