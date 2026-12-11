@@ -13,6 +13,7 @@
 mod api;
 mod mdns;
 mod password;
+mod path_safety;
 mod settings;
 
 pub use mdns::{machine_name, Advertisement, AdvertisementStatus};

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::header;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -25,6 +25,7 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::path_safety::{self, PathError};
 use crate::{
     machine_name, ConnectedDevice, DeviceActionError, HttpRouter, PairingActionError,
     PeerAddressSource, PendingPairingRequest, PROTOCOL_VERSION,
@@ -196,6 +197,7 @@ pub(crate) fn router(
             get(session).post(post_session).delete(delete_session),
         )
         .route("/api/roots", get(roots))
+        .route("/api/list/{root_id}", get(list))
         .with_state(state)
 }
 
@@ -616,6 +618,185 @@ async fn roots(State(state): State<NetworkState>, headers: HeaderMap) -> Respons
     json(StatusCode::OK, &RootsView { roots })
 }
 
+/// One entry in the `GET /api/list/{root_id}` response (docs/host-api.md §5.2).
+#[derive(Serialize)]
+struct ListEntry {
+    name: String,
+    /// `"file"` or `"folder"`.
+    kind: &'static str,
+    /// The file's byte size; `null` for a folder.
+    size: Option<u64>,
+    /// The file's modified time in milliseconds since the Unix epoch.
+    modified_ms: u64,
+}
+
+/// The `GET /api/list/{root_id}` response body.
+#[derive(Serialize)]
+struct ListView {
+    /// The requested path, decoded and `/`-joined; empty at the root.
+    path: String,
+    entries: Vec<ListEntry>,
+}
+
+/// Serves `GET /api/list/{root_id}?path=` (docs/host-api.md §5.2, issue #90):
+/// one level of a Shared Folder, folders first then case-insensitive name.
+///
+/// A live Session is required, using the same cookie and registry Session
+/// lookup as the other authenticated routes. The path is decoded and validated
+/// by the shared path-safety module (#87, #62 and the Receive Folder routes
+/// reuse it): bad encoding or segments are 400 `invalid_path`, an escaping link
+/// or unreadable folder is 403 `outside_root`, and an unknown root or missing
+/// folder is 404 `not_found`. The response carries `Cache-Control: no-store`.
+async fn list(
+    State(state): State<NetworkState>,
+    Path(requested_root_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = cookies::session_token(&headers) else {
+        return session_required();
+    };
+
+    // Resolve the root and release the registry lock before touching the disk,
+    // so a slow filesystem never stalls the control face.
+    let root = {
+        let registry = registry::lock(&state.registry);
+        if registry.session(&token).is_none() {
+            return session_required();
+        }
+        registry
+            .shared_folders()
+            .into_iter()
+            .find(|path| root_id(path) == requested_root_id)
+    };
+    let Some(root) = root else {
+        return not_found("The Shared Folder id is unknown.");
+    };
+
+    // The route controls query decoding itself (via `RawQuery` and the shared
+    // module), so malformed percent-encoding is the contract's 400
+    // `invalid_path`, never a generic extractor rejection.
+    let raw_path = path_query_param(query.as_deref());
+    let resolved = match path_safety::resolve_under(&root, raw_path) {
+        Ok(resolved) => resolved,
+        Err(PathError::InvalidPath) => return invalid_path(),
+        Err(PathError::OutsideRoot) => return outside_root(),
+        Err(PathError::NotFound) => return not_found("The folder was not found."),
+    };
+
+    let entries = match read_entries(&resolved.path, &root) {
+        Ok(entries) => entries,
+        // A path that is not a folder is a missing folder from this route's
+        // point of view; any other read error may be a link out of the root.
+        Err(ReadEntriesError::NotAFolder) => return not_found("The folder was not found."),
+        Err(ReadEntriesError::Unreadable) => return outside_root(),
+    };
+
+    json(
+        StatusCode::OK,
+        &ListView {
+            path: resolved.normalized,
+            entries,
+        },
+    )
+}
+
+/// The raw (still percent-encoded) value of the `path` query parameter, or `""`
+/// when absent. The route owns this so it can hand the value to the path-safety
+/// module rather than letting an extractor decode (and reject) it first.
+fn path_query_param(query: Option<&str>) -> &str {
+    let Some(query) = query else {
+        return "";
+    };
+    for pair in query.split('&') {
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        if key == "path" {
+            return value;
+        }
+    }
+    ""
+}
+
+/// Why reading a directory failed, split by the contract's response.
+enum ReadEntriesError {
+    /// The path exists but is not a folder (404 `not_found`).
+    NotAFolder,
+    /// The folder could not be read (403 `outside_root`): it may be a link out
+    /// of the root, or an unreadable folder.
+    Unreadable,
+}
+
+/// Lists one level of `dir`, folders first then case-insensitive name, with the
+/// entry's size and modified time.
+///
+/// `root` is the canonical Shared Folder, so an entry that is a link resolving
+/// outside is never followed or listed. A broken link or an entry that vanishes
+/// mid-listing is skipped; a failure to read the folder itself is reported.
+fn read_entries(
+    dir: &std::path::Path,
+    root: &std::path::Path,
+) -> Result<Vec<ListEntry>, ReadEntriesError> {
+    let read_dir = std::fs::read_dir(dir).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            ReadEntriesError::NotAFolder
+        }
+        _ => ReadEntriesError::Unreadable,
+    })?;
+
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let Ok(entry) = entry else {
+            return Err(ReadEntriesError::Unreadable);
+        };
+        let path = entry.path();
+
+        // Resolve every entry before reading its metadata, so the Host never
+        // follows a link out of the root (docs/host-api.md §1). An entry that
+        // resolves outside, a broken link, or an entry that vanishes mid-listing
+        // is simply not listed.
+        let Ok(canonical) = dunce::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical.starts_with(root) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::metadata(&canonical) else {
+            continue;
+        };
+
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let modified_ms = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0);
+        let (kind, size) = if metadata.is_dir() {
+            ("folder", None)
+        } else {
+            ("file", Some(metadata.len()))
+        };
+        entries.push(ListEntry {
+            name,
+            kind,
+            size,
+            modified_ms,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        let rank = |entry: &ListEntry| usize::from(entry.kind != "folder");
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
 /// The opaque, URL-safe id for a Shared Folder (issue #89): `root_` plus the
 /// first 128 bits of the SHA-256 of its canonical path, hex-encoded.
 ///
@@ -736,15 +917,39 @@ async fn post_session(
 
 /// The stable error codes this slice's routes use (docs/host-api.md §1).
 const INVALID_REQUEST: &str = "invalid_request";
+const INVALID_PATH: &str = "invalid_path";
 const INVALID_CREDENTIAL: &str = "invalid_credential";
 const INVALID_PAIR_TOKEN: &str = "invalid_pair_token";
 const SESSION_REQUIRED: &str = "session_required";
+const OUTSIDE_ROOT: &str = "outside_root";
 const NOT_FOUND: &str = "not_found";
 const RATE_LIMITED: &str = "rate_limited";
 
 /// A 400 `invalid_request` error in the contract's error envelope.
 fn invalid_request(message: &str) -> Response {
     error(StatusCode::BAD_REQUEST, INVALID_REQUEST, message)
+}
+
+/// A 400 `invalid_path` error in the contract's error envelope (issue #90):
+/// bad percent-encoding, or an empty, `.`, `..`, backslash or control-character
+/// segment.
+fn invalid_path() -> Response {
+    error(
+        StatusCode::BAD_REQUEST,
+        INVALID_PATH,
+        "That path is not valid.",
+    )
+}
+
+/// A 403 `outside_root` error in the contract's error envelope (issue #90): the
+/// path resolves outside the Shared Folder, including through a link, or the
+/// folder cannot be read.
+fn outside_root() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        OUTSIDE_ROOT,
+        "That path is outside the Shared Folder.",
+    )
 }
 
 /// A 401 `session_required` error in the contract's error envelope.
