@@ -3514,6 +3514,7 @@ dependencies = [
  "argon2",
  "axum",
  "dunce",
+ "futures-core",
  "gethostname",
  "getrandom 0.3.4",
  "httpdate",
@@ -3526,7 +3527,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]

@@ -13,24 +13,26 @@ mod user_agent;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::{OriginalUri, Path, RawQuery, State};
 use axum::http::header;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
+use futures_core::Stream;
 use serde::Deserialize;
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio_util::io::ReaderStream;
+use tokio::io::{AsyncRead, AsyncSeekExt};
 
 use crate::path_safety::{self, PathError};
 use crate::{
     machine_name, ConnectedDevice, DeviceActionError, HttpRouter, PairingActionError,
-    PeerAddressSource, PendingPairingRequest, PROTOCOL_VERSION,
+    PeerAddressSource, PendingPairingRequest, TransferRecord, PROTOCOL_VERSION,
 };
 
 /// The registry shared by the network and control faces under a lock.
@@ -153,6 +155,12 @@ pub(crate) fn set_shared_folders(state: &SharedRegistry, folders: Vec<PathBuf>) 
 /// order, each with its display name, kind and remote address.
 pub(crate) fn connected_devices(state: &SharedRegistry) -> Vec<ConnectedDevice> {
     registry::lock(state).connected_devices()
+}
+
+/// The current Transfer rows (issue #88), in creation order: one
+/// `host_to_device` row per `GET` download, for the control face to observe.
+pub(crate) fn transfers(state: &SharedRegistry) -> Vec<TransferRecord> {
+    registry::lock(state).transfer_records()
 }
 
 /// Renames a Device by id (issue #79); an unknown or revoked id is an error.
@@ -772,12 +780,7 @@ fn read_entries(
         };
 
         let name = entry.file_name().to_string_lossy().into_owned();
-        let modified_ms = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0);
+        let modified_ms = modified_ms(&metadata);
         let (kind, size) = if metadata.is_dir() {
             ("folder", None)
         } else {
@@ -853,13 +856,16 @@ fn parse_byte_range(range: &str, size: u64) -> ByteRange {
 /// Serves `GET`/`HEAD /api/files/{root_id}/{path}` (docs/host-api.md §5.3,
 /// issue #87): the bytes of one file with byte-range resume.
 ///
-/// This slice serves bytes and the HTTP validators only; it deliberately starts
-/// no Transfer record (#88 wires the `host_to_device` lifecycle onto this
-/// handler). A live Session is required. The path is decoded and validated by
-/// the shared path-safety module (#90): bad encoding or segments are 400
-/// `invalid_path`, an escaping link is 403 `outside_root`, and an unknown root,
-/// missing file or folder is 404 `not_found`. The body streams from disk, so a
-/// large file is never read whole into memory.
+/// A `GET` starts a `host_to_device` Transfer row for the download (issue
+/// #88): it is `running` with `bytes` at the requested range start, counted up
+/// as the Host writes the response, `done` when the last byte is written,
+/// `paused` when the connection drops mid-response, and `failed` when the
+/// source changes underneath. `HEAD` starts none. A live Session is required.
+/// The path is decoded and validated by the shared path-safety module (#90):
+/// bad encoding or segments are 400 `invalid_path`, an escaping link is 403
+/// `outside_root`, and an unknown root, missing file or folder is 404
+/// `not_found`. The body streams from disk, so a large file is never read
+/// whole into memory.
 async fn files(
     State(state): State<NetworkState>,
     method: Method,
@@ -879,20 +885,26 @@ async fn files(
         .and_then(|rest| rest.split_once('/').map(|(_, path)| path))
         .unwrap_or("");
 
-    let root = {
+    let (root, device_id) = {
         let registry = registry::lock(&state.registry);
-        if registry.session(&token).is_none() {
+        // The Session's Device owns the Transfer row this `GET` creates (issue
+        // #88); the id is cloned so the row outlives the lock.
+        let Some(device_id) = registry
+            .session(&token)
+            .map(|session| session.device_id.clone())
+        else {
             return session_required();
-        }
+        };
         let requested_root_id = uri
             .path()
             .strip_prefix("/api/files/")
             .and_then(|rest| rest.split('/').next())
             .unwrap_or("");
-        registry
+        let root = registry
             .shared_folders()
             .into_iter()
-            .find(|path| root_id(path) == requested_root_id)
+            .find(|path| root_id(path) == requested_root_id);
+        (root, device_id)
     };
     let Some(root) = root else {
         return not_found("The Shared Folder id is unknown.");
@@ -921,10 +933,7 @@ async fn files(
 
     let size = metadata.len();
     let modified = metadata.modified().ok();
-    let modified_ms = modified
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
+    let modified_ms = modified_ms(&metadata);
     let etag = format!("\"{size}-{modified_ms}\"");
 
     // `If-Range` with the current ETag lets the resume continue; a changed
@@ -941,6 +950,11 @@ async fn files(
         Some(range) if if_range_matches => parse_byte_range(range, size),
         _ => ByteRange::Whole,
     };
+    // A `Range` request for the same file and Session continues its paused
+    // Transfer row from the requested offset (issue #88, docs/host-api.md
+    // §5.3); every other request — a plain `GET`, an `If-Range` mismatch, an
+    // unsatisfiable range — starts a fresh row.
+    let resume = matches!(outcome, ByteRange::Partial { .. });
 
     let (status, content_range, content_length, start) = match outcome {
         ByteRange::Whole => (StatusCode::OK, None, size, 0),
@@ -1005,8 +1019,143 @@ async fn files(
             };
         }
     }
-    let body = Body::from_stream(ReaderStream::new(file.take(content_length)));
+
+    // A `GET` starts or continues a `host_to_device` Transfer row for this
+    // download (issue #88): it is `running` with `bytes` at the requested range
+    // start, and the streaming body counts it up as the Host writes. A
+    // `Range` request continues the paused row when one matches this file and
+    // Session. `HEAD` never reaches here, and a zero-length body started no row.
+    let transfer_id = registry::lock(&state.registry).start_transfer(&registry::TransferStart {
+        device_id: &device_id,
+        root: &root,
+        path: &resolved.normalized,
+        name,
+        size,
+        modified_ms,
+        start,
+        resume,
+    });
+    let body = Body::from_stream(TransferBody {
+        file,
+        source: resolved.path.clone(),
+        registry: state.registry.clone(),
+        transfer_id,
+        remaining: content_length,
+        source_size: size,
+        source_modified_ms: modified_ms,
+        buf: Vec::new(),
+    });
     builder.body(body).expect("a static file header set builds")
+}
+
+/// The largest chunk a Transfer body reads per poll (issue #88).
+const TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
+
+/// A file download's response body, counting the bytes into its Transfer row as
+/// the Host writes them (issue #88).
+///
+/// The row is `running` from creation and `done` when the last promised byte is
+/// written. The read buffer is reused across polls and the promised
+/// `Content-Length` bounds every read, so a large file streams from disk and is
+/// never read whole into memory. Every poll also re-checks the source against
+/// the size and modified time it was created with: a change mid-response fails
+/// the Transfer with `source_changed` and aborts the response (docs/host-api.md
+/// §5.3).
+struct TransferBody {
+    file: tokio::fs::File,
+    /// The canonical source path, re-stat'ed every poll.
+    source: PathBuf,
+    registry: SharedRegistry,
+    transfer_id: String,
+    /// Bytes still to write in this response.
+    remaining: u64,
+    /// The source's size when the response was built.
+    source_size: u64,
+    /// The source's modified time (epoch ms) when the response was built.
+    source_modified_ms: u64,
+    /// The reused read buffer, resized to the current chunk each poll.
+    buf: Vec<u8>,
+}
+
+impl Stream for TransferBody {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // `TransferBody` is Unpin, so the file can be pinned again on demand.
+        let this = &mut *self;
+        if this.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        // Every write is an opportunity to notice the source changed: the
+        // re-check fails the Transfer with `source_changed` and aborts the
+        // response when the size or modified time no longer matches (issue
+        // #88, docs/host-api.md §5.3).
+        match std::fs::metadata(&this.source) {
+            Ok(metadata)
+                if metadata.len() == this.source_size
+                    && modified_ms(&metadata) == this.source_modified_ms => {}
+            Ok(_) => {
+                registry::lock(&this.registry).fail_transfer(&this.transfer_id, "source_changed");
+                return Poll::Ready(Some(Err(source_changed())));
+            }
+            Err(error) => {
+                // The source vanished or became unreadable mid-response.
+                registry::lock(&this.registry).fail_transfer(&this.transfer_id, "source_changed");
+                return Poll::Ready(Some(Err(error)));
+            }
+        }
+        let want = (TRANSFER_CHUNK_SIZE as u64).min(this.remaining) as usize;
+        this.buf.resize(want, 0);
+        let mut read_buf = tokio::io::ReadBuf::new(&mut this.buf[..want]);
+        match AsyncRead::poll_read(Pin::new(&mut this.file), cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let written = read_buf.filled().len();
+                if written == 0 {
+                    // The source ended before the promised bytes: it changed
+                    // mid-response, between the re-check above and this read.
+                    registry::lock(&this.registry)
+                        .fail_transfer(&this.transfer_id, "source_changed");
+                    return Poll::Ready(Some(Err(source_changed())));
+                }
+                this.remaining -= written as u64;
+                let done = this.remaining == 0;
+                registry::lock(&this.registry).advance_transfer(
+                    &this.transfer_id,
+                    written as u64,
+                    done,
+                );
+                Poll::Ready(Some(Ok(Bytes::from(std::mem::take(&mut this.buf)))))
+            }
+            Poll::Ready(Err(error)) => {
+                // A read error means the source is no longer what the response
+                // promised: fail the row with the closest contract reason
+                // (docs/host-api.md §8.1) and surface the error.
+                registry::lock(&this.registry).fail_transfer(&this.transfer_id, "source_changed");
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// The error a mid-response source change surfaces (issue #88): the response
+/// promised bytes the source no longer has.
+fn source_changed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "the source changed mid-response",
+    )
+}
+
+impl Drop for TransferBody {
+    fn drop(&mut self) {
+        // The connection ended before the last promised byte: pause the row so
+        // it frees its slot and the next `Range` request for the same file and
+        // Session can continue it (issue #88). A body that was fully written is
+        // already `done`, a failed row keeps its reason, and a row cleared by a
+        // Stop is gone — all no-ops here.
+        registry::lock(&self.registry).pause_transfer(&self.transfer_id, "device_offline");
+    }
 }
 
 /// The `Content-Disposition` value for a download (docs/host-api.md §5.3): the
@@ -1343,6 +1492,18 @@ fn mint_id(prefix: &str, bytes: usize) -> String {
         id.push(HEX[(byte & 0x0f) as usize] as char);
     }
     id
+}
+
+/// The modified time of `metadata` in milliseconds since the Unix epoch — the
+/// ETag's second half (docs/host-api.md §5.3) and the Transfer row's resume
+/// identity (issue #88). An unreportable modified time reads as `0`.
+fn modified_ms(metadata: &std::fs::Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// The current time in milliseconds since the Unix epoch, for `asked_ms` and

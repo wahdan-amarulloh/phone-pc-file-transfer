@@ -300,6 +300,12 @@ impl TestHost {
         self.host.connected_devices()
     }
 
+    /// The current Transfer rows the control face reports (issue #88), in
+    /// creation order: one `host_to_device` row per `GET` download.
+    pub fn transfers(&self) -> Vec<host_core::TransferRecord> {
+        self.host.transfers()
+    }
+
     /// Renames a Device by `device_id` through the control face (issue #79).
     pub fn rename_device(
         &self,

@@ -1,6 +1,7 @@
 //! The in-memory registry shared by the network and control faces under a lock
 //! (issue #77): the Approval toggle, the Device records, the Sessions and the
-//! held Pairing requests (issue #78).
+//! held Pairing requests (issue #78), and the `host_to_device` Transfer rows of
+//! file downloads (issue #88).
 //!
 //! Device records live for the Host run only; the spec persists known
 //! *Companion App* Devices, not Web Client ones. Web Client Sessions end when
@@ -12,12 +13,14 @@
 //! `asked_ms + expiry` has passed reads as `expired` on the poll and on the
 //! pending list, and is not offered for approval; no background timer runs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
 
 use serde::Serialize;
 
-use crate::{ConnectedDevice, DeviceActionError, PairingActionError, PendingPairingRequest};
+use crate::{
+    ConnectedDevice, DeviceActionError, PairingActionError, PendingPairingRequest, TransferRecord,
+};
 
 /// A Device known to the Host for this run.
 ///
@@ -92,6 +95,71 @@ pub(crate) struct PairingRequest {
     pub(crate) cookie_delivered: bool,
 }
 
+/// The state of a Transfer row (issue #88): `running` while the Host writes the
+/// response body, `done` once the last byte is written, `paused` when the
+/// connection drops mid-response — the row frees its slot and resumes on the
+/// next `Range` request for the same file and Session — and `failed` when the
+/// source changed underneath the response. `queued` and `cancelled` are #54.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferState {
+    Running,
+    Done,
+    Paused,
+    Failed,
+}
+
+impl TransferState {
+    /// The contract's state name (docs/host-api.md §8.1).
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Paused => "paused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// One `host_to_device` Transfer row (issue #88): a file download in flight or
+/// paused, as the control face reports it.
+///
+/// `root`, `path`, `size` and `modified_ms` are the resume identity: a later
+/// request for the same file and Session continues this row while the source's
+/// size and modified time still match (docs/host-api.md §5.3). `bytes` is the
+/// file position the Host has reached, starting at the requested range start.
+pub(crate) struct TransferRow {
+    pub(crate) transfer_id: String,
+    pub(crate) direction: &'static str,
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) bytes: u64,
+    pub(crate) state: TransferState,
+    pub(crate) reason: Option<&'static str>,
+    pub(crate) device_id: String,
+    /// The canonical Shared Folder root the file lives under.
+    pub(crate) root: PathBuf,
+    /// The file's `/`-joined path under the root.
+    pub(crate) path: String,
+    /// The source's modified time at row creation, in milliseconds since the
+    /// Unix epoch — the ETag's second half.
+    pub(crate) modified_ms: u64,
+}
+
+/// What the network face hands [`Registry::start_transfer`] to start or
+/// continue a download's Transfer row (issue #88): the facts the row records,
+/// the requested range start, and whether a matching `paused` row may be
+/// continued instead of a fresh one.
+pub(crate) struct TransferStart<'a> {
+    pub(crate) device_id: &'a str,
+    pub(crate) root: &'a Path,
+    pub(crate) path: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) size: u64,
+    pub(crate) modified_ms: u64,
+    pub(crate) start: u64,
+    pub(crate) resume: bool,
+}
+
 /// The registry behind [`super::SharedRegistry`].
 pub(crate) struct Registry {
     approval_required: bool,
@@ -133,6 +201,12 @@ pub(crate) struct Registry {
     /// every successful add/remove, so a running Host's `GET /api/roots` never
     /// serves a stale copy.
     shared_folders: Vec<PathBuf>,
+    /// The `host_to_device` Transfer rows of file downloads, in creation order
+    /// (issue #88): one row per `GET` that reached a streaming body, cleared on
+    /// `clear_run`. A `running` row holds one of the settings store's concurrency
+    /// slots (#50); queueing, the network listing and cancel are #54, so this
+    /// slice accounts for the slot through the row's state only.
+    transfers: Vec<TransferRow>,
 }
 
 /// A failed-credential bucket for one source address (issue #57).
@@ -164,6 +238,7 @@ impl Registry {
             rate_limit_block_ms: RATE_LIMIT_BLOCK_MS,
             rate_limit_buckets: std::collections::HashMap::new(),
             shared_folders: Vec::new(),
+            transfers: Vec::new(),
         }
     }
 
@@ -454,17 +529,134 @@ impl Registry {
         }
     }
 
+    /// Starts a `host_to_device` Transfer row for a file download (issue
+    /// #88), returning its opaque id: a fresh row is `running` with `bytes` at
+    /// the requested range start, and the streaming body counts it up as the
+    /// Host writes. When `start.resume` is set, the most recent `paused` row
+    /// for the same Device, root, file, size and modified time is continued
+    /// instead — same `transfer_id`, `bytes` rebased to the requested start,
+    /// reason cleared (docs/host-api.md §5.3). `HEAD` never reaches here, and a
+    /// zero-length body does not either.
+    pub(crate) fn start_transfer(&mut self, start: &TransferStart<'_>) -> String {
+        if start.resume {
+            // Continue the most recent paused row for this file, rebasing its
+            // offset to the requested start (issue #88).
+            if let Some(row) = self.transfers.iter_mut().rev().find(|row| {
+                row.state == TransferState::Paused
+                    && row.device_id == start.device_id
+                    && row.root == start.root
+                    && row.path == start.path
+                    && row.size == start.size
+                    && row.modified_ms == start.modified_ms
+            }) {
+                row.state = TransferState::Running;
+                row.bytes = start.start;
+                row.reason = None;
+                return row.transfer_id.clone();
+            }
+        }
+        let transfer_id = super::mint_id("t_", 8);
+        self.transfers.push(TransferRow {
+            transfer_id: transfer_id.clone(),
+            direction: "host_to_device",
+            name: start.name.to_string(),
+            size: start.size,
+            bytes: start.start,
+            state: TransferState::Running,
+            reason: None,
+            device_id: start.device_id.to_string(),
+            root: start.root.to_path_buf(),
+            path: start.path.to_string(),
+            modified_ms: start.modified_ms,
+        });
+        transfer_id
+    }
+
+    /// Counts the bytes a streaming body has written for `transfer_id` (issue
+    /// #88), moving the row to `done` when the last byte of the response has
+    /// been written. A row that is no longer `running` — cleared by a Stop or
+    /// already settled — is left alone.
+    pub(crate) fn advance_transfer(&mut self, transfer_id: &str, written: u64, done: bool) {
+        if let Some(row) = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.transfer_id == transfer_id)
+        {
+            if row.state == TransferState::Running {
+                row.bytes += written;
+                if done {
+                    row.state = TransferState::Done;
+                }
+            }
+        }
+    }
+
+    /// Pauses `transfer_id` (issue #88): the connection dropped mid-response,
+    /// so the row leaves `running` — freeing its concurrency slot — and waits
+    /// for the next `Range` request for the same file and Session to continue
+    /// it (docs/host-api.md §5.3). A row that is not `running` (already done,
+    /// failed, or cleared by a Stop) is left alone.
+    pub(crate) fn pause_transfer(&mut self, transfer_id: &str, reason: &'static str) {
+        if let Some(row) = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.transfer_id == transfer_id)
+        {
+            if row.state == TransferState::Running {
+                row.state = TransferState::Paused;
+                row.reason = Some(reason);
+            }
+        }
+    }
+
+    /// Fails `transfer_id` (issue #88): the source changed while the Host was
+    /// serving, so the row leaves `running` with the given reason and keeps the
+    /// bytes written so far (docs/host-api.md §8.1). A row that is not `running`
+    /// — already done, paused, or cleared by a Stop — is left alone.
+    pub(crate) fn fail_transfer(&mut self, transfer_id: &str, reason: &'static str) {
+        if let Some(row) = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.transfer_id == transfer_id)
+        {
+            if row.state == TransferState::Running {
+                row.state = TransferState::Failed;
+                row.reason = Some(reason);
+            }
+        }
+    }
+
+    /// The Transfer rows in creation order (issue #88), as the control face
+    /// reports them.
+    pub(crate) fn transfer_records(&self) -> Vec<TransferRecord> {
+        self.transfers
+            .iter()
+            .map(|row| TransferRecord {
+                transfer_id: row.transfer_id.clone(),
+                direction: row.direction,
+                name: row.name.clone(),
+                size: row.size,
+                bytes: row.bytes,
+                state: row.state.as_str(),
+                reason: row.reason,
+                device_id: row.device_id.clone(),
+            })
+            .collect()
+    }
+
     /// Ends every Session, drops every Device record and every Pairing request,
-    /// discards the Pairing Token, and clears the failed-credential buckets.
-    /// Called on `stop`, so a cookie from before a Stop is unknown after the
-    /// next Start, a QR token from a previous run is rejected (issue #58), and a
-    /// restart clears the rate limit (issue #57).
+    /// discards the Pairing Token, clears the failed-credential buckets and
+    /// drops every Transfer row (issue #88). Called on `stop`, so a cookie from
+    /// before a Stop is unknown after the next Start, a QR token from a
+    /// previous run is rejected (issue #58), a restart clears the rate limit
+    /// (issue #57), and a download interrupted by the Stop leaves no row.
     pub(crate) fn clear_run(&mut self) {
         self.devices.clear();
         self.sessions.clear();
         self.pairing_requests.clear();
         self.pairing_token = None;
         self.rate_limit_buckets.clear();
+        self.transfers.clear();
     }
 
     /// Stores a held Pairing request (issue #78). It becomes pending and is

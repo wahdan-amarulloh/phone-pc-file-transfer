@@ -110,6 +110,37 @@ pub struct ConnectedDevice {
     pub remote_addr: String,
 }
 
+/// A Transfer row as the control face reports it (issue #88): one `GET`
+/// download of a file from a Shared Folder to one Device.
+///
+/// Rows live for the Host run only, are created by `GET` on a Shared Folder
+/// file (`HEAD` starts none), and carry enough to answer the Transfer object of
+/// docs/host-api.md §8.1 later (#54). `bytes` is the file position the Host has
+/// reached — it starts at the requested range start and reaches `size` when the
+/// row is `done`. A `running` row holds one of the settings store's concurrency
+/// slots (#50); queueing, the network listing and cancel are #54.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferRecord {
+    /// The opaque Transfer id, minted like every other id; clients may not
+    /// parse it (docs/host-api.md §1).
+    pub transfer_id: String,
+    /// The Transfer direction: `"host_to_device"` in this slice.
+    pub direction: &'static str,
+    /// The file's name under its Shared Folder.
+    pub name: String,
+    /// The file's size in bytes, as the source reported it at request time.
+    pub size: u64,
+    /// The file position the Host has reached, in bytes.
+    pub bytes: u64,
+    /// The row's state: `"running"`, `"done"`, `"paused"` or `"failed"`.
+    pub state: &'static str,
+    /// Why the row stopped: `"device_offline"` while paused, `"source_changed"`
+    /// when failed, and the contract's other reasons (docs/host-api.md §8.1).
+    pub reason: Option<&'static str>,
+    /// The id of the Device the file is being sent to.
+    pub device_id: String,
+}
+
 /// An error from renaming or revoking a Device by id (issue #79): the id is
 /// unknown, or the Device was already revoked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -817,6 +848,14 @@ impl Host {
     /// stable order, each with its display name, kind and remote address.
     pub fn connected_devices(&self) -> Vec<ConnectedDevice> {
         api::connected_devices(&self.state)
+    }
+
+    /// The current Transfer rows (issue #88), in the order the Host created
+    /// them: one `host_to_device` row per `GET` download of a Shared Folder
+    /// file, for the control face and the Host window to observe without the
+    /// network listing of #54.
+    pub fn transfers(&self) -> Vec<TransferRecord> {
+        api::transfers(&self.state)
     }
 
     /// Renames a Device by `device_id` (issue #79): the new `display_name` is

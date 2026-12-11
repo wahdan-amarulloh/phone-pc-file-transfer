@@ -34,10 +34,12 @@ argon2 = "=0.5.3"
 # SHA-256 of the canonical path, so the id is deterministic across restarts and
 # never leaks the path. Pinned exactly per repo convention.
 sha2 = "=0.10.9"
-# File serving (issue #87): `ReaderStream` turns a `tokio::fs::File` into a byte
-# stream, so a large file streams from disk and is never read whole into memory.
-# Pinned exactly per repo convention.
-tokio-util = { version = "=0.7.20", features = ["io"] }
+# The streaming response body (issue #88): the Transfer-counting download body
+# is a `futures_core::Stream` of `Result<Bytes, io::Error>`, which axum's
+# `Body::from_stream` accepts through its blanket `TryStream` implementation, so
+# a large file streams from disk and is never read whole into memory. Pinned
+# exactly per repo convention; already in the lock file via axum-core.
+futures-core = "=0.3.34"
 # The `Last-Modified` validator is an HTTP-date with second precision (issue
 # #87); the modified time in the ETag remains the source of truth. Pinned.
 httpdate = "=1.0.3"
