@@ -34,6 +34,16 @@ argon2 = "=0.5.3"
 # SHA-256 of the canonical path, so the id is deterministic across restarts and
 # never leaks the path. Pinned exactly per repo convention.
 sha2 = "=0.10.9"
+# File serving (issue #87): `ReaderStream` turns a `tokio::fs::File` into a byte
+# stream, so a large file streams from disk and is never read whole into memory.
+# Pinned exactly per repo convention.
+tokio-util = { version = "=0.7.20", features = ["io"] }
+# The `Last-Modified` validator is an HTTP-date with second precision (issue
+# #87); the modified time in the ETag remains the source of truth. Pinned.
+httpdate = "=1.0.3"
+# A best-effort `Content-Type` from the file's extension, falling back to
+# `application/octet-stream` (issue #87). Pinned.
+mime_guess = "=2.0.5"
 
 # Dev-only: the seam-1 harness drives the network face like a Web Client
 # (an HTTP client with a cookie jar) and needs temporary folders. These are

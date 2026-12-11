@@ -3515,14 +3515,17 @@ dependencies = [
  "dunce",
  "gethostname",
  "getrandom 0.3.4",
+ "httpdate",
  "if-addrs 0.16.0",
  "mdns-sd",
+ "mime_guess",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

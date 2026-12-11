@@ -17,13 +17,15 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{OriginalUri, Path, RawQuery, State};
 use axum::http::header;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 
 use crate::path_safety::{self, PathError};
 use crate::{
@@ -198,6 +200,8 @@ pub(crate) fn router(
         )
         .route("/api/roots", get(roots))
         .route("/api/list/{root_id}", get(list))
+        .route("/api/files/{root_id}", get(files))
+        .route("/api/files/{root_id}/{*path}", get(files))
         .with_state(state)
 }
 
@@ -797,6 +801,260 @@ fn read_entries(
     Ok(entries)
 }
 
+/// The parsed byte range of a `Range` request (docs/host-api.md §5.3).
+enum ByteRange {
+    /// Serve the whole file with 200: no range, an invalid range, a suffix
+    /// range, or a multi-range request (which the contract answers whole).
+    Whole,
+    /// Serve `start..=end` with 206.
+    Partial { start: u64, end: u64 },
+    /// The range starts at or beyond EOF (416).
+    Unsatisfiable,
+}
+
+/// Parses the single `Range` value the contract supports: `bytes=N-` or
+/// `bytes=N-M`. Anything else is ignored and the whole file is served, as
+/// HTTP permits; a multi-range request is answered whole by the contract.
+fn parse_byte_range(range: &str, size: u64) -> ByteRange {
+    let Some(spec) = range.trim().strip_prefix("bytes=") else {
+        return ByteRange::Whole;
+    };
+    // One range only: a multi-range request is answered with the whole file.
+    if spec.contains(',') {
+        return ByteRange::Whole;
+    }
+    let Some((start, end)) = spec.split_once('-') else {
+        return ByteRange::Whole;
+    };
+    // A suffix range (`-N`) is not part of the contract; ignore it.
+    let Ok(start) = start.trim().parse::<u64>() else {
+        return ByteRange::Whole;
+    };
+    // A range starting at or beyond the end is unsatisfiable. This also covers
+    // an empty file, where every start is at or beyond the end.
+    if start >= size {
+        return ByteRange::Unsatisfiable;
+    }
+    let end = if end.trim().is_empty() {
+        size - 1
+    } else {
+        match end.trim().parse::<u64>() {
+            // An end past EOF is clamped to the last byte, as HTTP allows.
+            Ok(end) => end.min(size - 1),
+            Err(_) => return ByteRange::Whole,
+        }
+    };
+    if start > end {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Partial { start, end }
+}
+
+/// Serves `GET`/`HEAD /api/files/{root_id}/{path}` (docs/host-api.md §5.3,
+/// issue #87): the bytes of one file with byte-range resume.
+///
+/// This slice serves bytes and the HTTP validators only; it deliberately starts
+/// no Transfer record (#88 wires the `host_to_device` lifecycle onto this
+/// handler). A live Session is required. The path is decoded and validated by
+/// the shared path-safety module (#90): bad encoding or segments are 400
+/// `invalid_path`, an escaping link is 403 `outside_root`, and an unknown root,
+/// missing file or folder is 404 `not_found`. The body streams from disk, so a
+/// large file is never read whole into memory.
+async fn files(
+    State(state): State<NetworkState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = cookies::session_token(&headers) else {
+        return session_required();
+    };
+
+    // The route owns path decoding (via the shared module), so malformed
+    // percent-encoding is the contract's 400 `invalid_path`, not a generic
+    // extractor rejection. `OriginalUri` preserves the raw, encoded path.
+    let raw_path = uri
+        .path()
+        .strip_prefix("/api/files/")
+        .and_then(|rest| rest.split_once('/').map(|(_, path)| path))
+        .unwrap_or("");
+
+    let root = {
+        let registry = registry::lock(&state.registry);
+        if registry.session(&token).is_none() {
+            return session_required();
+        }
+        let requested_root_id = uri
+            .path()
+            .strip_prefix("/api/files/")
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or("");
+        registry
+            .shared_folders()
+            .into_iter()
+            .find(|path| root_id(path) == requested_root_id)
+    };
+    let Some(root) = root else {
+        return not_found("The Shared Folder id is unknown.");
+    };
+
+    let resolved = match path_safety::resolve_under(&root, raw_path) {
+        Ok(resolved) => resolved,
+        Err(PathError::InvalidPath) => return invalid_path(),
+        Err(PathError::OutsideRoot) => return outside_root(),
+        Err(PathError::NotFound) => return not_found("The file was not found."),
+    };
+
+    // A folder is not a file: this route serves files only.
+    let metadata = match std::fs::metadata(&resolved.path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return match error.kind() {
+                std::io::ErrorKind::NotFound => not_found("The file was not found."),
+                _ => outside_root(),
+            }
+        }
+    };
+    if !metadata.is_file() {
+        return not_found("The file was not found.");
+    }
+
+    let size = metadata.len();
+    let modified = metadata.modified().ok();
+    let modified_ms = modified
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let etag = format!("\"{size}-{modified_ms}\"");
+
+    // `If-Range` with the current ETag lets the resume continue; a changed
+    // source (or any other If-Range value) falls back to the whole file, so
+    // versions are never mixed.
+    let if_range_matches = headers
+        .get(header::IF_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|value| value.trim() == etag);
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let outcome = match range {
+        Some(range) if if_range_matches => parse_byte_range(range, size),
+        _ => ByteRange::Whole,
+    };
+
+    let (status, content_range, content_length, start) = match outcome {
+        ByteRange::Whole => (StatusCode::OK, None, size, 0),
+        ByteRange::Partial { start, end } => (
+            StatusCode::PARTIAL_CONTENT,
+            Some(format!("bytes {start}-{end}/{size}")),
+            end - start + 1,
+            start,
+        ),
+        ByteRange::Unsatisfiable => return range_not_satisfiable(size),
+    };
+
+    let name = resolved
+        .segments
+        .last()
+        .map(String::as_str)
+        .unwrap_or("download");
+    let content_type = mime_guess::from_path(&resolved.path)
+        .first_or_octet_stream()
+        .to_string();
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_DISPOSITION, content_disposition(name))
+        .header(header::CONTENT_LENGTH, content_length.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(last_modified) = modified {
+        builder = builder.header(
+            header::LAST_MODIFIED,
+            httpdate::fmt_http_date(last_modified),
+        );
+    }
+    if let Some(content_range) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, content_range);
+    }
+
+    // `HEAD` answers the same headers with no body and starts nothing. A
+    // zero-length range has nothing to stream either.
+    if method == Method::HEAD || content_length == 0 {
+        return builder
+            .body(Body::empty())
+            .expect("a static file header set builds");
+    }
+
+    let mut file = match tokio::fs::File::open(&resolved.path).await {
+        Ok(file) => file,
+        Err(error) => {
+            return match error.kind() {
+                std::io::ErrorKind::NotFound => not_found("The file was not found."),
+                _ => outside_root(),
+            }
+        }
+    };
+    if start > 0 {
+        if let Err(error) = file.seek(std::io::SeekFrom::Start(start)).await {
+            return match error.kind() {
+                std::io::ErrorKind::NotFound => not_found("The file was not found."),
+                _ => outside_root(),
+            };
+        }
+    }
+    let body = Body::from_stream(ReaderStream::new(file.take(content_length)));
+    builder.body(body).expect("a static file header set builds")
+}
+
+/// The `Content-Disposition` value for a download (docs/host-api.md §5.3): the
+/// real UTF-8 name in RFC 5987 `filename*` plus an ASCII fallback, so a
+/// browser's download manager saves the real name.
+fn content_disposition(name: &str) -> String {
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_fallback(name),
+        rfc5987_encode(name)
+    )
+}
+
+/// An ASCII-only fallback filename: printable ASCII survives except the quote
+/// and backslash a quoted-string cannot carry, and anything else becomes `_`.
+fn ascii_fallback(name: &str) -> String {
+    let mut fallback: String = name
+        .chars()
+        .map(|ch| {
+            if ch == ' ' || (ch.is_ascii_graphic() && ch != '"' && ch != '\\') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if fallback.is_empty() {
+        fallback.push_str("download");
+    }
+    fallback
+}
+
+/// Percent-encodes `name` for RFC 5987's `filename*`: every byte outside the
+/// `attr-char` set becomes `%XX`, so a space is `%20` and a UTF-8 name is its
+/// percent-encoded bytes.
+fn rfc5987_encode(name: &str) -> String {
+    const ATTR_CHAR: &[u8] = b"!#$&+-.^_`|~";
+    let mut encoded = String::new();
+    for &byte in name.as_bytes() {
+        if byte.is_ascii_alphanumeric() || ATTR_CHAR.contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 /// The opaque, URL-safe id for a Shared Folder (issue #89): `root_` plus the
 /// first 128 bits of the SHA-256 of its canonical path, hex-encoded.
 ///
@@ -923,6 +1181,7 @@ const INVALID_PAIR_TOKEN: &str = "invalid_pair_token";
 const SESSION_REQUIRED: &str = "session_required";
 const OUTSIDE_ROOT: &str = "outside_root";
 const NOT_FOUND: &str = "not_found";
+const RANGE_NOT_SATISFIABLE: &str = "range_not_satisfiable";
 const RATE_LIMITED: &str = "rate_limited";
 
 /// A 400 `invalid_request` error in the contract's error envelope.
@@ -1011,6 +1270,27 @@ async fn verify_off_worker(hash: String, presented: Option<String>) -> bool {
     tokio::task::spawn_blocking(move || crate::password::verify(&hash, &presented))
         .await
         .unwrap_or(false)
+}
+
+/// A 416 `range_not_satisfiable` error in the contract's error envelope (issue
+/// #87), carrying `Content-Range: bytes */size` so the client learns the file's
+/// real length (docs/host-api.md §5.3).
+fn range_not_satisfiable(size: u64) -> Response {
+    let body = serde_json::to_vec(&ErrorEnvelope {
+        error: ApiError {
+            code: RANGE_NOT_SATISFIABLE,
+            message: "The requested byte range starts beyond the end of the file.".to_string(),
+            retry_after_seconds: None,
+        },
+    })
+    .expect("an API response serializes");
+    Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+        .body(Body::from(body))
+        .expect("a static header set builds")
 }
 
 /// A 404 `not_found` error in the contract's error envelope.
