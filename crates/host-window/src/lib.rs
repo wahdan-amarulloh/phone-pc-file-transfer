@@ -131,9 +131,10 @@ const RECEIVE_FOLDER_UNSET: &str =
 /// (docs/design/README.md, "Settings").
 const RECEIVE_FOLDER_BROWSE: &str = "Browse…";
 
-/// The Concurrency card's section label (docs/design/README.md,
-/// "Settings").
-const CONCURRENCY_TITLE: &str = "Concurrency";
+/// The Transfers card's section label (docs/design/README.md, "Settings":
+/// "concurrency (default 3)" is the card's only control, so the card carries
+/// the screen section's name).
+const TRANSFERS_TITLE: &str = "Transfers";
 
 /// The helper note under the concurrency field.
 const CONCURRENCY_NOTE: &str = "How many Transfers run at once.";
@@ -393,12 +394,12 @@ pub struct Shell {
     /// window renders rows from this list; the control face stays the owner.
     shared_folders: Vec<PathBuf>,
     /// The Receive Folder as the control face reports it, loaded by the async
-    /// load and kept in step by the card's Browse… action (issue #82). `None`
-    /// renders the card's unset state; the control face stays the owner.
+    /// load and kept in step by the card's Browse… action and by every Shared
+    /// Folder change (which can change the default, issue #82). `None` renders
+    /// the card's unset state; the control face stays the owner.
     receive_folder: Option<PathBuf>,
-    /// The concurrency limit applied through the control face's
-    /// `set_concurrency`, plus the field's text (issue #82).
-    concurrency: u32,
+    /// The concurrency field's text (issue #82); the limit itself lives on the
+    /// control face, whose read-back seeds and re-checks the text.
     concurrency_input: String,
     concurrency_error: Option<&'static str>,
     concurrency_focus: FocusHandle,
@@ -505,7 +506,6 @@ impl Shell {
                 this.pairing_token = pairing_token;
                 this.shared_folders = shared_folders;
                 this.receive_folder = receive_folder;
-                this.concurrency = concurrency;
                 this.concurrency_input = concurrency.to_string();
                 cx.notify();
             });
@@ -569,7 +569,6 @@ impl Shell {
             password_confirm_focus: cx.focus_handle(),
             shared_folders: Vec::new(),
             receive_folder: None,
-            concurrency: 3,
             concurrency_input: "3".to_string(),
             concurrency_error: None,
             concurrency_focus: cx.focus_handle(),
@@ -773,17 +772,20 @@ impl Shell {
         };
         let host = Arc::clone(&self.host);
         cx.spawn(async move |this, cx| {
-            let (result, folders) = {
+            let (result, folders, receive_folder) = {
                 let mut host = host.lock().await;
                 let result = host.add_shared_folder(&picked);
-                // Read the list back so the card renders what the control
-                // face stores, whatever the pick spelled.
+                // Read the list and the Receive Folder back so the cards
+                // render what the control face stores, whatever the pick
+                // spelled and however the add changed the default (issue #82).
                 let folders = host.shared_folders();
-                (result, folders)
+                let receive_folder = host.receive_folder();
+                (result, folders, receive_folder)
             };
             let _ = this.update(cx, |this, cx| {
                 if result.is_ok() {
                     this.shared_folders = folders;
+                    this.receive_folder = receive_folder;
                 }
                 cx.notify();
             });
@@ -792,19 +794,24 @@ impl Shell {
     }
 
     /// Removes one Shared Folder through the control face's
-    /// `remove_shared_folder` and re-renders the card from the list the
-    /// control face then reports. A removal that races another window is
-    /// already a no-op there, so the error stays unactionable.
+    /// `remove_shared_folder` and re-renders the cards from the list and the
+    /// Receive Folder the control face then reports: removing the last folder
+    /// drops the Receive Folder's default with it (issue #82). A removal that
+    /// races another window is already a no-op there, so the error stays
+    /// unactionable.
     fn remove_shared_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.host);
         cx.spawn(async move |this, cx| {
-            let folders = {
+            let (folders, receive_folder) = {
                 let mut host = host.lock().await;
                 let _ = host.remove_shared_folder(&folder);
-                host.shared_folders()
+                let folders = host.shared_folders();
+                let receive_folder = host.receive_folder();
+                (folders, receive_folder)
             };
             let _ = this.update(cx, |this, cx| {
                 this.shared_folders = folders;
+                this.receive_folder = receive_folder;
                 cx.notify();
             });
         })
@@ -815,20 +822,6 @@ impl Shell {
     fn toggle_adapter_menu(&mut self, cx: &mut Context<Self>) {
         self.adapter_menu_open = !self.adapter_menu_open;
         cx.notify();
-    }
-
-    /// The Receive Folder the card last rendered from (a small test seam, like
-    /// `shared_folders`): the value the async load filled and the card's
-    /// Browse… action keeps in step with the control face (issue #82).
-    pub fn receive_folder(&self) -> Option<&PathBuf> {
-        self.receive_folder.as_ref()
-    }
-
-    /// The concurrency limit the card last applied (a small test seam, like
-    /// `preferred_port`): the value the async load filled and the card's edits
-    /// keep in step with the control face (issue #82).
-    pub fn concurrency(&self) -> u32 {
-        self.concurrency
     }
 
     /// Runs the injected folder picker (issue #80) and, for a picked folder,
@@ -863,7 +856,6 @@ impl Shell {
     fn apply_concurrency_input(&mut self, cx: &mut Context<Self>) {
         match self.concurrency_input.parse::<u32>() {
             Ok(limit) if limit >= 1 => {
-                self.concurrency = limit;
                 self.concurrency_error = None;
                 let host = Arc::clone(&self.host);
                 cx.spawn(async move |this, cx| {
@@ -876,7 +868,6 @@ impl Shell {
                         host.concurrency()
                     };
                     let _ = this.update(cx, |this, cx| {
-                        this.concurrency = persisted;
                         this.concurrency_input = persisted.to_string();
                         cx.notify();
                     });
@@ -1693,7 +1684,7 @@ impl Shell {
 
     /// The Settings screen (docs/design/README.md, "Settings"; issue #81): the
     /// screen title and, first, the Shared Folders card, then the Receive
-    /// Folder and Concurrency cards (#82). The General card (#83) sits below
+    /// Folder and Transfers cards (#82). The General card (#83) sits below
     /// once its ticket lands.
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -1789,10 +1780,11 @@ impl Shell {
         )
     }
 
-    /// The Concurrency card (docs/design/README.md, "Settings"; issue #82):
-    /// the transfer limit the control face reports, editable with the port
-    /// field's text-input pattern (focus, digits, validation); a draft below 1
-    /// shows the error and keeps the last valid limit.
+    /// The Transfers card (docs/design/README.md, "Settings"; issue #82):
+    /// the card title follows the design's Settings section name; its
+    /// concurrency field applies the limit the control face reports, editable
+    /// with the port field's text-input pattern (focus, digits, validation); a
+    /// draft below 1 shows the error and keeps the last valid limit.
     fn render_concurrency_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let concurrency_input = self.concurrency_input.clone();
         let concurrency_error = self.concurrency_error;
@@ -1865,11 +1857,12 @@ impl Shell {
             .border_color(rgba(colors::BORDER))
             .child(
                 div()
-                    .id("concurrency-title")
+                    .id("transfers-title")
                     .test_support()
+                    .aria_label(TRANSFERS_TITLE)
                     .text_size(px(12.))
                     .text_color(rgba(colors::TEXT_SECONDARY))
-                    .child(CONCURRENCY_TITLE),
+                    .child(TRANSFERS_TITLE),
             )
             .child(field)
             .child(
@@ -2526,7 +2519,7 @@ mod tests {
     struct TestShell {
         window: gpui_kit::AnyWindowHandle,
         shell: Entity<Shell>,
-        _runtime: Arc<tokio::runtime::Runtime>,
+        runtime: Arc<tokio::runtime::Runtime>,
         /// The app-data folder a helper created for the Host's settings, kept
         /// alive for the whole test. `None` when the caller owns it.
         _app_data: Option<TempDir>,
@@ -2821,7 +2814,7 @@ mod tests {
         TestShell {
             window,
             shell,
-            _runtime: runtime,
+            runtime,
             _app_data: app_data,
         }
     }
@@ -3070,12 +3063,12 @@ mod tests {
         // GPUI task from another thread; allow parking so the deterministic
         // scheduler accepts that cross-thread wake.
         cx.executor().allow_parking();
-        // Keep the Host runtime alive for the whole test (the `_runtime` binding
-        // must outlive the destructuring result, so it cannot be `..`).
+        // The `runtime` binding stays alive for the whole test: dropping it
+        // would drop the Host's tasks, so Start would never report Running.
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime: _runtime,
             _app_data,
         } = open_shell_window(cx);
 
@@ -3161,10 +3154,12 @@ mod tests {
     fn pressing_start_twice_starts_one_host(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         cx.executor().allow_parking();
+        // The `runtime` binding stays alive for the whole test: dropping it
+        // would drop the Host's tasks, so Start would never report Running.
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime: _runtime,
             _app_data,
         } = open_shell_window(cx);
 
@@ -3217,7 +3212,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = open_shell_window_with_app_data(cx, app_data.path());
 
@@ -3265,7 +3260,7 @@ mod tests {
         .unwrap();
 
         // The flag was written: a fresh Host over the same app-data sees it.
-        let relaunched = Host::with_app_data(_runtime.handle().clone(), app_data.path(), || {
+        let relaunched = Host::with_app_data(runtime.handle().clone(), app_data.path(), || {
             Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
         });
         assert!(
@@ -3330,7 +3325,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime: _runtime,
             _app_data,
         } = open_shell_window_with_app_data(cx, app_data.path());
         cx.update_window(window, |_, window, cx| {
@@ -3459,7 +3454,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime: _runtime,
             _app_data,
         } = open_shell_window_with_adapters(
             cx,
@@ -3592,7 +3587,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime: _runtime,
             _app_data,
         } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
 
@@ -3718,7 +3713,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime: _runtime,
             _app_data,
         } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
 
@@ -3791,7 +3786,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime: _runtime,
             _app_data,
         } = open_shell_window_with_adapters(
             cx,
@@ -4346,7 +4341,7 @@ mod tests {
         let TestShell {
             window,
             shell: _,
-            _runtime,
+            runtime,
             ..
         } = shell_under_test;
 
@@ -4358,7 +4353,7 @@ mod tests {
         wait_for_connection_loaded(cx, window);
 
         // Unset: the card says so and offers only the Set action.
-        assert!(!password_required(&_runtime, &host));
+        assert!(!password_required(&runtime, &host));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
 
@@ -4459,7 +4454,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            password_required(&_runtime, &host),
+            password_required(&runtime, &host),
             "the control face reports password_required after the card set it"
         );
 
@@ -4491,7 +4486,7 @@ mod tests {
         let TestShell {
             window,
             shell: _,
-            _runtime,
+            runtime,
             ..
         } = shell_under_test;
 
@@ -4529,7 +4524,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            !password_required(&_runtime, &host),
+            !password_required(&runtime, &host),
             "an empty submit never sets a password"
         );
 
@@ -4558,7 +4553,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            !password_required(&_runtime, &host),
+            !password_required(&runtime, &host),
             "a mismatch never sets a password"
         );
 
@@ -4588,7 +4583,7 @@ mod tests {
                 == Some(PASSWORD_SET_PILL.to_string())
         });
         assert!(
-            password_required(&_runtime, &host),
+            password_required(&runtime, &host),
             "a corrected pair sets the password"
         );
     }
@@ -4620,7 +4615,7 @@ mod tests {
         let TestShell {
             window,
             shell: _,
-            _runtime,
+            runtime,
             ..
         } = shell_under_test;
 
@@ -4632,7 +4627,7 @@ mod tests {
         wait_for_connection_loaded(cx, window);
 
         // The relaunch with a stored password shows the set state.
-        assert!(password_required(&_runtime, &host));
+        assert!(password_required(&runtime, &host));
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
 
@@ -4702,7 +4697,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            !password_required(&_runtime, &host),
+            !password_required(&runtime, &host),
             "the control face reports no password after the card removed it"
         );
 
@@ -4802,7 +4797,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             ..
         } = shell_under_test;
 
@@ -4866,7 +4861,7 @@ mod tests {
 
         // Setting a password mints the Pairing Token the QR must carry.
         set_password_through_the_card(cx, window);
-        let first = runtime_pairing_token(&_runtime, &host);
+        let first = runtime_pairing_token(&runtime, &host);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -4923,7 +4918,7 @@ mod tests {
                 != Some(waiting_for.clone())
         });
 
-        let second = runtime_pairing_token(&_runtime, &host);
+        let second = runtime_pairing_token(&runtime, &host);
         assert_ne!(
             first.token, second.token,
             "Regenerate replaces the Pairing Token"
@@ -4952,7 +4947,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime: _runtime,
             _app_data,
         } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
 
@@ -5088,7 +5083,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5105,8 +5100,8 @@ mod tests {
         });
 
         // A fresh Host starts with Approval on: both faces agree.
-        assert!(approval_required(&_runtime, &host));
-        assert!(http_approval_required(&_runtime, &url));
+        assert!(approval_required(&runtime, &host));
+        assert!(http_approval_required(&runtime, &url));
 
         // One flip: the security summary follows on the next observation
         // round-trip, and the control face and the HTTP face report it off.
@@ -5115,8 +5110,8 @@ mod tests {
             window.find("security-summary").label() == Some(SECURITY_SUMMARY_OFF)
         })
         .await;
-        assert!(!approval_required(&_runtime, &host));
-        assert!(!http_approval_required(&_runtime, &url));
+        assert!(!approval_required(&runtime, &host));
+        assert!(!http_approval_required(&runtime, &url));
 
         // And back: a second flip restores Approval on on every face.
         click_approval_toggle(cx, window);
@@ -5124,8 +5119,8 @@ mod tests {
             window.find("security-summary").label() == Some(SECURITY_SUMMARY_ON)
         })
         .await;
-        assert!(approval_required(&_runtime, &host));
-        assert!(http_approval_required(&_runtime, &url));
+        assert!(approval_required(&runtime, &host));
+        assert!(http_approval_required(&runtime, &url));
     }
 
     /// With Approval on, a Web Client `POST /api/pair` against the running Host
@@ -5142,7 +5137,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5159,7 +5154,7 @@ mod tests {
 
         // The Host holds the request and reports 202 pending_approval with its
         // id (docs/host-api.md §4.2).
-        let pair = post_pair(&_runtime, &url);
+        let pair = post_pair(&runtime, &url);
         assert_eq!(pair.status, 202, "Approval is on, so the pair is held");
         assert_eq!(pair.body["status"], "pending_approval");
         let request_id = pair.body["pairing_request_id"]
@@ -5189,7 +5184,7 @@ mod tests {
         // `asked_ms` is the control face's own timestamp for the held request.
         let control_asked_ms = {
             let host = Arc::clone(&host);
-            _runtime
+            runtime
                 .block_on(async move { host.lock().await.pending_pairing_requests()[0].asked_ms })
         };
         assert_eq!(observed.asked_ms, control_asked_ms);
@@ -5208,7 +5203,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5223,7 +5218,7 @@ mod tests {
             window.find("security-summary").label() == Some(SECURITY_SUMMARY_OFF)
         })
         .await;
-        assert!(!approval_required(&_runtime, &host));
+        assert!(!approval_required(&runtime, &host));
 
         // Start, then pair as a Web Client: admitted at once.
         click_server_toggle(cx, window);
@@ -5237,7 +5232,7 @@ mod tests {
                 .to_string()
         });
 
-        let pair = post_pair(&_runtime, &url);
+        let pair = post_pair(&runtime, &url);
         assert_eq!(pair.status, 200, "Approval is off, so the pair is admitted");
         assert_eq!(pair.body["status"], "approved");
         assert!(
@@ -5263,7 +5258,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5279,7 +5274,7 @@ mod tests {
         });
 
         // Hold one Pairing request on the Approval path, and observe it.
-        let pair = post_pair(&_runtime, &url);
+        let pair = post_pair(&runtime, &url);
         assert_eq!(pair.status, 202, "Approval is on, so the pair is held");
         cx.wait_for(window, Duration::from_secs(5), |_, cx| {
             !shell.read(cx).pending_pairing_requests().is_empty()
@@ -5394,7 +5389,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5409,7 +5404,7 @@ mod tests {
                 .to_string()
         });
 
-        let pair = post_pair(&_runtime, &url);
+        let pair = post_pair(&runtime, &url);
         assert_eq!(pair.status, 202, "Approval is on, so the pair is held");
 
         let dialog = wait_for_approval_dialog(cx, window).await;
@@ -5473,7 +5468,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5487,7 +5482,7 @@ mod tests {
                 .expect("the running Host reports its URL")
                 .to_string()
         });
-        let pair = post_pair(&_runtime, &url);
+        let pair = post_pair(&runtime, &url);
         assert_eq!(pair.status, 202);
         wait_for_approval_dialog(cx, window).await;
 
@@ -5498,10 +5493,10 @@ mod tests {
         .unwrap();
 
         cx.wait_for(window, Duration::from_secs(5), |_, _cx| {
-            !connected_devices(&_runtime, &host).is_empty()
+            !connected_devices(&runtime, &host).is_empty()
         })
         .await;
-        let device_name = connected_devices(&_runtime, &host)
+        let device_name = connected_devices(&runtime, &host)
             .into_iter()
             .next()
             .expect("the approved Device is connected");
@@ -5510,7 +5505,7 @@ mod tests {
             .as_str()
             .expect("the pending Pairing request carries its id")
             .to_string();
-        let polled = poll_pair(&_runtime, &url, &request_id);
+        let polled = poll_pair(&runtime, &url, &request_id);
         assert_eq!(polled.status, 200, "the held request resolved approved");
         assert_eq!(polled.body["status"], "approved");
         assert_eq!(
@@ -5536,7 +5531,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5550,7 +5545,7 @@ mod tests {
                 .expect("the running Host reports its URL")
                 .to_string()
         });
-        let pair = post_pair(&_runtime, &url);
+        let pair = post_pair(&runtime, &url);
         assert_eq!(pair.status, 202);
         wait_for_approval_dialog(cx, window).await;
 
@@ -5566,7 +5561,7 @@ mod tests {
             .as_str()
             .expect("the pending Pairing request carries its id")
             .to_string();
-        let polled = poll_pair(&_runtime, &url, &request_id);
+        let polled = poll_pair(&runtime, &url, &request_id);
         assert_eq!(
             polled.status, 200,
             "denial is a resolved status, not an error"
@@ -5577,7 +5572,7 @@ mod tests {
             "a denial never sets a Session cookie"
         );
         assert!(
-            connected_devices(&_runtime, &_host).is_empty(),
+            connected_devices(&runtime, &_host).is_empty(),
             "a denied Device gains no Session"
         );
     }
@@ -5593,7 +5588,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5609,8 +5604,8 @@ mod tests {
         });
 
         // Two held requests in arrival order.
-        let first = post_pair(&_runtime, &url);
-        let second = post_pair(&_runtime, &url);
+        let first = post_pair(&runtime, &url);
+        let second = post_pair(&runtime, &url);
         assert_eq!(first.status, 202);
         assert_eq!(second.status, 202);
 
@@ -5672,7 +5667,7 @@ mod tests {
         })
         .unwrap();
         cx.wait_for(window, Duration::from_secs(5), |_, _cx| {
-            connected_devices(&_runtime, &host)
+            connected_devices(&runtime, &host)
                 .first()
                 .map(|name| *name == remaining)
                 .unwrap_or(false)
@@ -5692,7 +5687,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5713,10 +5708,10 @@ mod tests {
         // so the poll actually sees the pending request before it lapses.
         {
             let host = Arc::clone(&host);
-            _runtime.block_on(async move { host.lock().await.set_pairing_expiry_ms(1_000) });
+            runtime.block_on(async move { host.lock().await.set_pairing_expiry_ms(1_000) });
         }
         let paired_at = Instant::now();
-        let pair = post_pair(&_runtime, &url);
+        let pair = post_pair(&runtime, &url);
         assert_eq!(pair.status, 202);
         wait_for_approval_dialog(cx, window).await;
 
@@ -5730,7 +5725,7 @@ mod tests {
             .as_str()
             .expect("the pending Pairing request carries its id")
             .to_string();
-        let polled = poll_pair(&_runtime, &url, &request_id);
+        let polled = poll_pair(&runtime, &url, &request_id);
         assert_eq!(
             polled.body["status"], "expired",
             "the shortened expiry fired"
@@ -5738,7 +5733,7 @@ mod tests {
 
         wait_for_approval_dialog_gone(cx, window).await;
         assert!(
-            connected_devices(&_runtime, &host).is_empty(),
+            connected_devices(&runtime, &host).is_empty(),
             "an expired request never gained a Session"
         );
     }
@@ -5753,7 +5748,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5780,7 +5775,7 @@ mod tests {
                 .to_string()
         });
 
-        let pair = post_pair(&_runtime, &url);
+        let pair = post_pair(&runtime, &url);
         assert_eq!(pair.status, 200, "Approval is off, so the pair is admitted");
         assert!(
             pair.cookie.is_some(),
@@ -5808,7 +5803,7 @@ mod tests {
         let TestShell {
             window,
             shell,
-            _runtime,
+            runtime,
             _app_data,
         } = shell_under_test;
 
@@ -5822,7 +5817,7 @@ mod tests {
                 .expect("the running Host reports its URL")
                 .to_string()
         });
-        post_pair(&_runtime, &url);
+        post_pair(&runtime, &url);
         wait_for_approval_dialog(cx, window).await;
 
         cx.update_window(window, |_, window, cx| {
@@ -5990,7 +5985,7 @@ mod tests {
         let TestShell {
             window,
             shell: _,
-            _runtime,
+            runtime,
             _app_data: _,
         } = shell_under_test;
 
@@ -6030,7 +6025,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            runtime_shared_folders(&_runtime, &host),
+            runtime_shared_folders(&runtime, &host),
             vec![first_canonical.clone()],
             "the control face lists the added folder"
         );
@@ -6052,7 +6047,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            runtime_shared_folders(&_runtime, &host),
+            runtime_shared_folders(&runtime, &host),
             vec![first_canonical.clone()],
             "a duplicate pick leaves the control face unchanged"
         );
@@ -6076,7 +6071,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            runtime_shared_folders(&_runtime, &host),
+            runtime_shared_folders(&runtime, &host),
             vec![first_canonical.clone()],
             "a cancelled pick leaves the control face unchanged"
         );
@@ -6100,7 +6095,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            runtime_shared_folders(&_runtime, &host).is_empty(),
+            runtime_shared_folders(&runtime, &host).is_empty(),
             "the control face no longer lists the removed folder"
         );
 
@@ -6121,7 +6116,7 @@ mod tests {
         let second_canonical =
             dunce::canonicalize(second.path()).expect("the second folder exists");
         assert_eq!(
-            runtime_shared_folders(&_runtime, &host),
+            runtime_shared_folders(&runtime, &host),
             vec![second_canonical],
             "the second folder is the only Shared Folder now"
         );
@@ -6230,7 +6225,7 @@ mod tests {
     /// The Settings screen's two remaining cards (issue #82): the Receive
     /// Folder card defaults to `<first Shared Folder>\Received` while no
     /// choice is stored, shows an unset state with neither, and its Browse…
-    /// action drives the #80 picker seam; the Concurrency card shows the
+    /// action drives the #80 picker seam; the Transfers card shows the
     /// store's limit (default 3) and rejects a draft below 1 like the port
     /// field rejects an invalid port.
     ///
@@ -6273,7 +6268,12 @@ mod tests {
             );
             assert!(
                 window.find("concurrency-card").visible(),
-                "the Concurrency card is on the Settings screen"
+                "the Transfers card is on the Settings screen"
+            );
+            assert_eq!(
+                window.find("transfers-title").label(),
+                Some(TRANSFERS_TITLE),
+                "the card carries the design's Settings section name"
             );
             assert_eq!(
                 window.find("concurrency-field").label(),
@@ -6309,6 +6309,80 @@ mod tests {
             .expect("seeding the Shared Folder should persist");
     }
 
+    /// A Shared Folder change moves the Receive Folder card live (issue #82):
+    /// the control face stays the owner, so adding the first Shared Folder
+    /// makes the default `<first Shared Folder>\Received` appear on the open
+    /// Settings screen, and removing the only folder drops the card back to
+    /// its unset state. The existing tests seed the folder before launch, so
+    /// this transition is the one they never exercised.
+    #[gpui_kit::test]
+    async fn a_shared_folder_change_updates_the_receive_folder_card_live(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let (_base, folder) = temp_subfolder("shared");
+        let picked = folder.clone();
+        let picker: Box<dyn folder_picker::FolderPicker> = Box::new(move || Some(picked.clone()));
+        let (shell_under_test, host) = open_shell_window_with_picker(cx, app_data.path(), picker);
+        let TestShell {
+            window, runtime, ..
+        } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, window).await;
+
+        // No Shared Folder yet: the unset state shows and no field renders.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("receive-folder-unset").visible(),
+                "with no Shared Folder the card starts unset"
+            );
+            assert!(window.try_find("receive-folder-field").is_none());
+            window.click("shared-folders-add", cx);
+        })
+        .unwrap();
+
+        // Adding the first Shared Folder makes the default Receive Folder
+        // appear: the field renders `<Shared Folder>\Received`.
+        let canonical = dunce::canonicalize(&folder).expect("the picked folder exists");
+        let default_folder = canonical.join("Received");
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("receive-folder-field")
+                .and_then(|field| field.label().map(str::to_string))
+                == Some(default_folder.to_string_lossy().into_owned())
+        })
+        .await;
+        assert_eq!(
+            runtime_receive_folder(&runtime, &host),
+            Some(default_folder),
+            "the control face reports the default Receive Folder"
+        );
+
+        // Removing the only Shared Folder drops the default again: the card
+        // returns to its unset state.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shared-folder-remove-0", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.try_find("receive-folder-field").is_none()
+                && window.try_find("receive-folder-unset").is_some()
+        })
+        .await;
+        assert_eq!(
+            runtime_receive_folder(&runtime, &host),
+            None,
+            "the control face drops the default with the folder"
+        );
+    }
+
     /// Reads the Host's Receive Folder off its own runtime, for a non-async
     /// test thread (issue #82).
     fn runtime_receive_folder(
@@ -6329,8 +6403,8 @@ mod tests {
     /// The Receive Folder card's default and Browse… flow through the #80
     /// picker seam (issue #82): with one Shared Folder and no stored choice
     /// the field shows `<first Shared Folder>\Received`; Browse… sets the
-    /// picked folder on the control face and the field follows with its
-    /// canonical spelling; a cancelled pick changes nothing.
+    /// picked Receive Folder on the control face and the field follows with
+    /// its canonical spelling; a cancelled pick changes nothing.
     #[gpui_kit::test]
     async fn the_receive_folder_defaults_browse_sets_it_and_a_cancelled_pick_changes_nothing(
         cx: &mut TestAppContext,
@@ -6339,15 +6413,15 @@ mod tests {
         cx.executor().allow_parking();
         let app_data = TempDir::new().expect("the temporary app-data folder should exist");
         let (_shared_base, shared) = temp_subfolder("shared");
-        let (_inbox_base, inbox) = temp_subfolder("inbox");
+        let (_picked_base, picked) = temp_subfolder("picked");
         seed_shared_folder(app_data.path(), &shared);
 
-        // The picker's script: the first Browse… picks the inbox, the second
-        // cancels.
-        let inbox_pick = inbox.clone();
+        // The picker's script: the first Browse… picks the Receive Folder, the
+        // second cancels.
+        let picked_receive_folder = picked.clone();
         let script =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
-                Some(inbox_pick),
+                Some(picked_receive_folder),
                 None,
             ])));
         let scripted = std::sync::Arc::clone(&script);
@@ -6361,7 +6435,7 @@ mod tests {
 
         let (shell_under_test, host) = open_shell_window_with_picker(cx, app_data.path(), picker);
         let TestShell {
-            window, _runtime, ..
+            window, runtime, ..
         } = shell_under_test;
 
         cx.update_window(window, |_, window, cx| {
@@ -6384,24 +6458,24 @@ mod tests {
         })
         .await;
 
-        // Browse… picks the inbox: the control face stores it and the field
-        // shows its canonical spelling.
+        // Browse… picks the Receive Folder: the control face stores it and
+        // the field shows its canonical spelling.
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click("receive-folder-browse", cx);
         })
         .unwrap();
-        let inbox_canonical = dunce::canonicalize(&inbox).expect("the picked folder exists");
+        let picked_canonical = dunce::canonicalize(&picked).expect("the picked folder exists");
         cx.wait_for(window, Duration::from_secs(5), |window, _| {
             window
                 .try_find("receive-folder-field")
                 .and_then(|field| field.label().map(str::to_string))
-                == Some(inbox_canonical.to_string_lossy().into_owned())
+                == Some(picked_canonical.to_string_lossy().into_owned())
         })
         .await;
         assert_eq!(
-            runtime_receive_folder(&_runtime, &host),
-            Some(inbox_canonical.clone()),
+            runtime_receive_folder(&runtime, &host),
+            Some(picked_canonical.clone()),
             "Browse… sets the Receive Folder on the control face"
         );
 
@@ -6416,14 +6490,14 @@ mod tests {
             window.render_frame(cx);
             assert_eq!(
                 window.find("receive-folder-field").label(),
-                Some(inbox_canonical.to_string_lossy().as_ref()),
+                Some(picked_canonical.to_string_lossy().as_ref()),
                 "a cancelled pick leaves the field unchanged"
             );
         })
         .unwrap();
         assert_eq!(
-            runtime_receive_folder(&_runtime, &host),
-            Some(inbox_canonical),
+            runtime_receive_folder(&runtime, &host),
+            Some(picked_canonical),
             "a cancelled pick leaves the control face unchanged"
         );
     }
@@ -6441,13 +6515,13 @@ mod tests {
         cx.executor().allow_parking();
         let app_data = TempDir::new().expect("the temporary app-data folder should exist");
         let (_shared_base, shared) = temp_subfolder("shared");
-        let (_inbox_base, inbox) = temp_subfolder("inbox");
+        let (_picked_base, picked) = temp_subfolder("picked");
         seed_shared_folder(app_data.path(), &shared);
 
         // First launch: edit both settings on the same screen.
-        let inbox_pick = inbox.clone();
+        let picked_receive_folder = picked.clone();
         let picker: Box<dyn folder_picker::FolderPicker> =
-            Box::new(move || Some(inbox_pick.clone()));
+            Box::new(move || Some(picked_receive_folder.clone()));
         let first = open_shell_window_with_picker(cx, app_data.path(), picker).0;
         cx.update_window(first.window, |_, window, cx| {
             window.render_frame(cx);
@@ -6471,7 +6545,7 @@ mod tests {
 
         // The store holds both values: a fresh Host over the same app-data
         // loads them, which is what a relaunch of the window does.
-        let inbox_canonical = dunce::canonicalize(&inbox).expect("the picked folder exists");
+        let picked_canonical = dunce::canonicalize(&picked).expect("the picked folder exists");
         {
             let runtime = test_runtime();
             let reloaded = Host::with_app_data(runtime.handle().clone(), app_data.path(), || {
@@ -6479,7 +6553,7 @@ mod tests {
             });
             assert_eq!(
                 reloaded.receive_folder(),
-                Some(inbox_canonical.clone()),
+                Some(picked_canonical.clone()),
                 "the Receive Folder persisted to the store"
             );
             assert_eq!(
@@ -6502,7 +6576,7 @@ mod tests {
             window
                 .try_find("receive-folder-field")
                 .and_then(|field| field.label().map(str::to_string))
-                == Some(inbox_canonical.to_string_lossy().into_owned())
+                == Some(picked_canonical.to_string_lossy().into_owned())
                 && window
                     .try_find("concurrency-field")
                     .and_then(|field| field.label().map(str::to_string))
@@ -6545,7 +6619,7 @@ mod tests {
         cx.executor().allow_parking();
         let (shell_under_test, host) = open_shell_window_with_host(cx);
         let TestShell {
-            window, _runtime, ..
+            window, runtime, ..
         } = shell_under_test;
 
         cx.update_window(window, |_, window, cx| {
@@ -6570,7 +6644,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            runtime_concurrency(&_runtime, &host),
+            runtime_concurrency(&runtime, &host),
             3,
             "an invalid limit never reaches the control face"
         );
@@ -6589,7 +6663,7 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(
-            runtime_concurrency(&_runtime, &host),
+            runtime_concurrency(&runtime, &host),
             7,
             "the valid limit reaches the control face"
         );
