@@ -89,6 +89,10 @@ pub const SIDEBAR_WIDTH: f32 = 264.;
 /// The port field's maximum length, enough for `65535`.
 const PORT_INPUT_MAX_LEN: usize = 5;
 
+/// The concurrency field's maximum length: two digits cover any useful limit
+/// and keep an absurd draft from ever reaching the control face.
+const CONCURRENCY_INPUT_MAX_LEN: usize = 2;
+
 /// The error shown under the port field when its text is not a valid port.
 const PORT_ERROR: &str = "Port must be a number between 1 and 65535.";
 
@@ -113,6 +117,30 @@ const QR_REGENERATE: &str = "Regenerate";
 
 /// The Settings screen's title (docs/design/README.md, "Settings").
 const SETTINGS_TITLE: &str = "Settings";
+
+/// The Receive Folder card's section label (docs/design/README.md,
+/// "Settings").
+const RECEIVE_FOLDER_TITLE: &str = "Receive Folder";
+
+/// The Receive Folder card's unset state: no Shared Folder exists to
+/// default from and no choice is stored.
+const RECEIVE_FOLDER_UNSET: &str =
+    "No Shared Folder yet, so no Receive Folder is set. Add one above.";
+
+/// The action that opens the folder picker for the Receive Folder
+/// (docs/design/README.md, "Settings").
+const RECEIVE_FOLDER_BROWSE: &str = "Browse…";
+
+/// The Concurrency card's section label (docs/design/README.md,
+/// "Settings").
+const CONCURRENCY_TITLE: &str = "Concurrency";
+
+/// The helper note under the concurrency field.
+const CONCURRENCY_NOTE: &str = "How many Transfers run at once.";
+
+/// The error shown under the concurrency field when its text is not a
+/// limit of at least 1.
+const CONCURRENCY_ERROR: &str = "The limit must be at least 1.";
 
 /// The Shared Folders card's section label (docs/design/README.md, "Settings").
 const SHARED_FOLDERS_TITLE: &str = "Shared Folders";
@@ -364,6 +392,16 @@ pub struct Shell {
     /// async load and kept in step by the card's actions (issue #81). The
     /// window renders rows from this list; the control face stays the owner.
     shared_folders: Vec<PathBuf>,
+    /// The Receive Folder as the control face reports it, loaded by the async
+    /// load and kept in step by the card's Browse… action (issue #82). `None`
+    /// renders the card's unset state; the control face stays the owner.
+    receive_folder: Option<PathBuf>,
+    /// The concurrency limit applied through the control face's
+    /// `set_concurrency`, plus the field's text (issue #82).
+    concurrency: u32,
+    concurrency_input: String,
+    concurrency_error: Option<&'static str>,
+    concurrency_focus: FocusHandle,
     /// The folder picker behind the card's "Add folder…" action (issue #80).
     /// The shell owns it so a headless test injects a picker instead of the
     /// native dialog.
@@ -415,6 +453,12 @@ impl Shell {
                 // The Shared Folders load with everything else, so the
                 // Settings screen opens on the persisted list (issue #81).
                 let shared_folders = host.shared_folders();
+                // The Receive Folder and the concurrency limit load with
+                // everything else, so the Settings screen opens on the
+                // persisted values (issue #82). The port field's own pattern
+                // seeds its input text from the loaded value.
+                let receive_folder = host.receive_folder();
+                let concurrency = host.concurrency();
                 // The Pairing Token only exists while a password is set
                 // (issue #58); a fresh run starts without one until it is set
                 // or regenerated (issue #61).
@@ -432,6 +476,8 @@ impl Shell {
                     pairing_token,
                     approval_required,
                     shared_folders,
+                    receive_folder,
+                    concurrency,
                 )
             };
             let (
@@ -443,6 +489,8 @@ impl Shell {
                 pairing_token,
                 approval_required,
                 shared_folders,
+                receive_folder,
+                concurrency,
             ) = loaded;
             let _ = this.update(cx, |this, cx| {
                 this.adapters = adapters;
@@ -456,6 +504,9 @@ impl Shell {
                 this.observed.approval_required = approval_required;
                 this.pairing_token = pairing_token;
                 this.shared_folders = shared_folders;
+                this.receive_folder = receive_folder;
+                this.concurrency = concurrency;
+                this.concurrency_input = concurrency.to_string();
                 cx.notify();
             });
         })
@@ -517,6 +568,11 @@ impl Shell {
             password_enter_focus: cx.focus_handle(),
             password_confirm_focus: cx.focus_handle(),
             shared_folders: Vec::new(),
+            receive_folder: None,
+            concurrency: 3,
+            concurrency_input: "3".to_string(),
+            concurrency_error: None,
+            concurrency_focus: cx.focus_handle(),
             folder_picker,
         }
     }
@@ -758,6 +814,77 @@ impl Shell {
     /// Opens or closes the Connection screen's adapter picker.
     fn toggle_adapter_menu(&mut self, cx: &mut Context<Self>) {
         self.adapter_menu_open = !self.adapter_menu_open;
+        cx.notify();
+    }
+
+    /// The Receive Folder the card last rendered from (a small test seam, like
+    /// `shared_folders`): the value the async load filled and the card's
+    /// Browse… action keeps in step with the control face (issue #82).
+    pub fn receive_folder(&self) -> Option<&PathBuf> {
+        self.receive_folder.as_ref()
+    }
+
+    /// The concurrency limit the card last applied (a small test seam, like
+    /// `preferred_port`): the value the async load filled and the card's edits
+    /// keep in step with the control face (issue #82).
+    pub fn concurrency(&self) -> u32 {
+        self.concurrency
+    }
+
+    /// Runs the injected folder picker (issue #80) and, for a picked folder,
+    /// sets the Receive Folder through the control face's
+    /// `set_receive_folder(Some)` and re-renders the field from the value the
+    /// control face stores. A cancelled pick changes nothing.
+    fn pick_and_set_receive_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(picked) = self.folder_picker.pick_folder() else {
+            return;
+        };
+        let host = Arc::clone(&self.host);
+        cx.spawn(async move |this, cx| {
+            let folder = {
+                let mut host = host.lock().await;
+                // Best-effort: a failed write keeps the previous value; the
+                // read-back below shows whatever the control face stores.
+                let _ = host.set_receive_folder(Some(&picked));
+                host.receive_folder()
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.receive_folder = folder;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Applies the concurrency field's text to the limit when it is at least
+    /// 1, persisting it through the control face's `set_concurrency`; a
+    /// smaller draft keeps the last valid limit and shows the error, so a
+    /// value below 1 never reaches the control face (which refuses zero).
+    fn apply_concurrency_input(&mut self, cx: &mut Context<Self>) {
+        match self.concurrency_input.parse::<u32>() {
+            Ok(limit) if limit >= 1 => {
+                self.concurrency = limit;
+                self.concurrency_error = None;
+                let host = Arc::clone(&self.host);
+                cx.spawn(async move |this, cx| {
+                    let persisted = {
+                        let mut host = host.lock().await;
+                        // Best-effort: a failed write keeps the previous value;
+                        // the read-back below shows whatever the control face
+                        // stores.
+                        let _ = host.set_concurrency(limit);
+                        host.concurrency()
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.concurrency = persisted;
+                        this.concurrency_input = persisted.to_string();
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            _ => self.concurrency_error = Some(CONCURRENCY_ERROR),
+        }
         cx.notify();
     }
 
@@ -1565,9 +1692,9 @@ impl Shell {
     }
 
     /// The Settings screen (docs/design/README.md, "Settings"; issue #81): the
-    /// screen title and, first, the Shared Folders card. The Receive Folder and
-    /// concurrency card (#82) and the General card (#83) sit below it once
-    /// their tickets land; the layout reserves the column for them.
+    /// screen title and, first, the Shared Folders card, then the Receive
+    /// Folder and Concurrency cards (#82). The General card (#83) sits below
+    /// once its ticket lands.
     fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("settings-screen")
@@ -1595,7 +1722,161 @@ impl Shell {
                     .flex()
                     .flex_col()
                     .gap(px(16.))
-                    .child(self.render_shared_folders_card(cx)),
+                    .child(self.render_shared_folders_card(cx))
+                    .child(self.render_receive_folder_card(cx))
+                    .child(self.render_concurrency_card(cx)),
+            )
+    }
+
+    /// The Receive Folder card (docs/design/README.md, "Settings"; issue #82):
+    /// a mono TextField showing the control face's Receive Folder — the
+    /// `<first Shared Folder>\Received` default while no choice is stored —
+    /// or the coherent unset state while there is no Shared Folder and no
+    /// choice either, plus the Browse… action behind the #80 picker seam.
+    fn render_receive_folder_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut card = div()
+            .id("receive-folder-card")
+            .test_support()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .p(px(16.))
+            .rounded_lg()
+            .bg(rgba(colors::SURFACE))
+            .border_1()
+            .border_color(rgba(colors::BORDER))
+            .child(
+                div()
+                    .id("receive-folder-title")
+                    .test_support()
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_SECONDARY))
+                    .child(RECEIVE_FOLDER_TITLE),
+            );
+        card = match &self.receive_folder {
+            Some(folder) => card.child(
+                div()
+                    .id("receive-folder-row")
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        widgets::text_field(
+                            "receive-folder-field",
+                            SharedString::from(folder.to_string_lossy().into_owned()),
+                            true,
+                        )
+                        .test_support(),
+                    ),
+            ),
+            None => card.child(
+                div()
+                    .id("receive-folder-unset")
+                    .test_support()
+                    .aria_label(RECEIVE_FOLDER_UNSET)
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_MUTED))
+                    .child(RECEIVE_FOLDER_UNSET),
+            ),
+        };
+        card.child(
+            Button::new("receive-folder-browse")
+                .secondary()
+                .label(RECEIVE_FOLDER_BROWSE)
+                .icon(IconName::Folder)
+                .on_click(cx.listener(|this, _, _window, cx| this.pick_and_set_receive_folder(cx))),
+        )
+    }
+
+    /// The Concurrency card (docs/design/README.md, "Settings"; issue #82):
+    /// the transfer limit the control face reports, editable with the port
+    /// field's text-input pattern (focus, digits, validation); a draft below 1
+    /// shows the error and keeps the last valid limit.
+    fn render_concurrency_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let concurrency_input = self.concurrency_input.clone();
+        let concurrency_error = self.concurrency_error;
+
+        let field = div()
+            .id("concurrency-field-row")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                widgets::text_field(
+                    "concurrency-field",
+                    SharedString::from(concurrency_input),
+                    true,
+                )
+                .test_support()
+                .track_focus(&self.concurrency_focus)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.concurrency_focus.focus(window, cx);
+                }))
+                .on_key_down(cx.listener(
+                    |this, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>| {
+                        if !this.concurrency_focus.is_focused(window) {
+                            return;
+                        }
+                        let key = event.keystroke.key.as_str();
+                        if key == "backspace" {
+                            this.concurrency_input.pop();
+                        } else if let Some(character) = event.keystroke.key_char.as_ref() {
+                            if this.concurrency_input.len() < CONCURRENCY_INPUT_MAX_LEN
+                                && character
+                                    .chars()
+                                    .all(|character| character.is_ascii_digit())
+                            {
+                                this.concurrency_input.push_str(character);
+                            } else {
+                                return;
+                            }
+                        } else {
+                            return;
+                        }
+                        this.apply_concurrency_input(cx);
+                    },
+                )),
+            );
+        let field = match concurrency_error {
+            Some(error) => field.child(
+                div()
+                    .id("concurrency-error")
+                    .test_support()
+                    .aria_label(error)
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::DANGER))
+                    .child(error),
+            ),
+            None => field,
+        };
+
+        div()
+            .id("concurrency-card")
+            .test_support()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .p(px(16.))
+            .rounded_lg()
+            .bg(rgba(colors::SURFACE))
+            .border_1()
+            .border_color(rgba(colors::BORDER))
+            .child(
+                div()
+                    .id("concurrency-title")
+                    .test_support()
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_SECONDARY))
+                    .child(CONCURRENCY_TITLE),
+            )
+            .child(field)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_MUTED))
+                    .child(CONCURRENCY_NOTE),
             )
     }
 
@@ -5944,6 +6225,374 @@ mod tests {
         })
         .await;
         cx.run_until_parked();
+    }
+
+    /// The Settings screen's two remaining cards (issue #82): the Receive
+    /// Folder card defaults to `<first Shared Folder>\Received` while no
+    /// choice is stored, shows an unset state with neither, and its Browse…
+    /// action drives the #80 picker seam; the Concurrency card shows the
+    /// store's limit (default 3) and rejects a draft below 1 like the port
+    /// field rejects an invalid port.
+    ///
+    /// The Shared Folders card comes first (issue #81); the General card
+    /// (#83) sits below these once its ticket lands.
+    #[gpui_kit::test]
+    fn the_settings_screen_shows_the_unset_receive_folder_and_the_default_concurrency(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, _host) = open_shell_window_with_host(cx);
+        let TestShell { window, .. } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+
+            assert!(
+                window.find("receive-folder-card").visible(),
+                "the Receive Folder card is on the Settings screen"
+            );
+            assert!(
+                window.find("receive-folder-unset").visible(),
+                "with no Shared Folder and no choice the card shows its unset state"
+            );
+            assert!(
+                window.try_find("receive-folder-field").is_none(),
+                "no Receive Folder field renders while the folder is unset"
+            );
+            assert_eq!(
+                window.find("receive-folder-unset").label(),
+                Some(RECEIVE_FOLDER_UNSET)
+            );
+            assert_eq!(
+                window.find("receive-folder-browse").label(),
+                Some(RECEIVE_FOLDER_BROWSE),
+                "the card offers Browse…"
+            );
+            assert!(
+                window.find("concurrency-card").visible(),
+                "the Concurrency card is on the Settings screen"
+            );
+            assert_eq!(
+                window.find("concurrency-field").label(),
+                Some("3"),
+                "the concurrency control shows the default limit 3"
+            );
+            assert!(
+                window.try_find("concurrency-error").is_none(),
+                "a fresh screen shows no concurrency error"
+            );
+        })
+        .unwrap();
+    }
+
+    /// A folder on the Host: a fresh temporary directory with a named
+    /// subfolder, the shape the settings tests need for Shared Folders and
+    /// Receive Folder picks (issue #82).
+    fn temp_subfolder(name: &str) -> (TempDir, PathBuf) {
+        let base = TempDir::new().expect("the temporary folder root should exist");
+        let folder = base.path().join(name);
+        std::fs::create_dir(&folder).expect("the folder should be created");
+        (base, folder)
+    }
+
+    /// Seeds the store behind `app_data` with one Shared Folder, as a
+    /// previous launch would have (issue #82).
+    fn seed_shared_folder(app_data: &Path, folder: &Path) {
+        let runtime = test_runtime();
+        let mut host = Host::with_app_data(runtime.handle().clone(), app_data, || {
+            Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+        });
+        host.add_shared_folder(folder)
+            .expect("seeding the Shared Folder should persist");
+    }
+
+    /// Reads the Host's Receive Folder off its own runtime, for a non-async
+    /// test thread (issue #82).
+    fn runtime_receive_folder(
+        runtime: &tokio::runtime::Runtime,
+        host: &SharedHost,
+    ) -> Option<PathBuf> {
+        let host = Arc::clone(host);
+        runtime.block_on(async move { host.lock().await.receive_folder() })
+    }
+
+    /// Reads the Host's concurrency limit off its own runtime, for a
+    /// non-async test thread (issue #82).
+    fn runtime_concurrency(runtime: &tokio::runtime::Runtime, host: &SharedHost) -> u32 {
+        let host = Arc::clone(host);
+        runtime.block_on(async move { host.lock().await.concurrency() })
+    }
+
+    /// The Receive Folder card's default and Browse… flow through the #80
+    /// picker seam (issue #82): with one Shared Folder and no stored choice
+    /// the field shows `<first Shared Folder>\Received`; Browse… sets the
+    /// picked folder on the control face and the field follows with its
+    /// canonical spelling; a cancelled pick changes nothing.
+    #[gpui_kit::test]
+    async fn the_receive_folder_defaults_browse_sets_it_and_a_cancelled_pick_changes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let (_shared_base, shared) = temp_subfolder("shared");
+        let (_inbox_base, inbox) = temp_subfolder("inbox");
+        seed_shared_folder(app_data.path(), &shared);
+
+        // The picker's script: the first Browse… picks the inbox, the second
+        // cancels.
+        let inbox_pick = inbox.clone();
+        let script =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                Some(inbox_pick),
+                None,
+            ])));
+        let scripted = std::sync::Arc::clone(&script);
+        let picker: Box<dyn folder_picker::FolderPicker> = Box::new(move || {
+            scripted
+                .lock()
+                .expect("the picker script lock")
+                .pop_front()
+                .expect("the script has an answer for every pick")
+        });
+
+        let (shell_under_test, host) = open_shell_window_with_picker(cx, app_data.path(), picker);
+        let TestShell {
+            window, _runtime, ..
+        } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, window).await;
+
+        // While no choice is stored, the field shows the default: a
+        // `Received` subfolder of the first Shared Folder.
+        let default_folder = dunce::canonicalize(&shared)
+            .expect("the Shared Folder exists")
+            .join("Received");
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("receive-folder-field")
+                .and_then(|field| field.label().map(str::to_string))
+                == Some(default_folder.to_string_lossy().into_owned())
+        })
+        .await;
+
+        // Browse… picks the inbox: the control face stores it and the field
+        // shows its canonical spelling.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("receive-folder-browse", cx);
+        })
+        .unwrap();
+        let inbox_canonical = dunce::canonicalize(&inbox).expect("the picked folder exists");
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("receive-folder-field")
+                .and_then(|field| field.label().map(str::to_string))
+                == Some(inbox_canonical.to_string_lossy().into_owned())
+        })
+        .await;
+        assert_eq!(
+            runtime_receive_folder(&_runtime, &host),
+            Some(inbox_canonical.clone()),
+            "Browse… sets the Receive Folder on the control face"
+        );
+
+        // A cancelled pick changes nothing.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("receive-folder-browse", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("receive-folder-field").label(),
+                Some(inbox_canonical.to_string_lossy().as_ref()),
+                "a cancelled pick leaves the field unchanged"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            runtime_receive_folder(&_runtime, &host),
+            Some(inbox_canonical),
+            "a cancelled pick leaves the control face unchanged"
+        );
+    }
+
+    /// Both Settings edits round-trip through the #50 store (issue #82): the
+    /// Browse… pick and a typed concurrency limit persist, a relaunch over
+    /// the same app-data shows every value again, and deleting the store
+    /// restores the defaults on screen (the first Shared Folder's `Received`
+    /// subfolder and the limit 3).
+    #[gpui_kit::test]
+    async fn editing_both_settings_persists_and_deleting_the_store_restores_the_defaults(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let (_shared_base, shared) = temp_subfolder("shared");
+        let (_inbox_base, inbox) = temp_subfolder("inbox");
+        seed_shared_folder(app_data.path(), &shared);
+
+        // First launch: edit both settings on the same screen.
+        let inbox_pick = inbox.clone();
+        let picker: Box<dyn folder_picker::FolderPicker> =
+            Box::new(move || Some(inbox_pick.clone()));
+        let first = open_shell_window_with_picker(cx, app_data.path(), picker).0;
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, first.window).await;
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("receive-folder-browse", cx);
+        })
+        .unwrap();
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("concurrency-field", cx);
+            window.press("backspace", cx);
+            window.input("5", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // The store holds both values: a fresh Host over the same app-data
+        // loads them, which is what a relaunch of the window does.
+        let inbox_canonical = dunce::canonicalize(&inbox).expect("the picked folder exists");
+        {
+            let runtime = test_runtime();
+            let reloaded = Host::with_app_data(runtime.handle().clone(), app_data.path(), || {
+                Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+            });
+            assert_eq!(
+                reloaded.receive_folder(),
+                Some(inbox_canonical.clone()),
+                "the Receive Folder persisted to the store"
+            );
+            assert_eq!(
+                reloaded.concurrency(),
+                5,
+                "the concurrency limit persisted to the store"
+            );
+        }
+
+        // Rebuild the screen from the store: every edited value returns.
+        let relaunch: Box<dyn folder_picker::FolderPicker> = Box::new(|| None);
+        let second = open_shell_window_with_picker(cx, app_data.path(), relaunch).0;
+        cx.update_window(second.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, second.window).await;
+        cx.wait_for(second.window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("receive-folder-field")
+                .and_then(|field| field.label().map(str::to_string))
+                == Some(inbox_canonical.to_string_lossy().into_owned())
+                && window
+                    .try_find("concurrency-field")
+                    .and_then(|field| field.label().map(str::to_string))
+                    == Some("5".to_string())
+        })
+        .await;
+
+        // Deleting the store restores the defaults on the next launch: with
+        // the Shared Folder gone too, the Receive Folder shows the unset
+        // state again and the limit back to 3.
+        std::fs::remove_file(app_data.path().join("settings.json"))
+            .expect("the settings file to dissolve");
+        let third = open_shell_window_with_picker(cx, app_data.path(), Box::new(|| None)).0;
+        cx.update_window(third.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, third.window).await;
+        cx.wait_for(third.window, Duration::from_secs(5), |window, _| {
+            window.try_find("receive-folder-field").is_none()
+                && window.try_find("receive-folder-unset").is_some()
+                && window
+                    .try_find("concurrency-field")
+                    .and_then(|field| field.label().map(str::to_string))
+                    == Some("3".to_string())
+        })
+        .await;
+    }
+
+    /// The concurrency field rejects a draft below 1 the way the port field
+    /// rejects an invalid port (issue #82): the error shows, the draft stays
+    /// in the field, the last valid limit stays applied and nothing reaches
+    /// the control face — which refuses zero anyway.
+    #[gpui_kit::test]
+    fn an_invalid_concurrency_limit_shows_an_error_and_never_reaches_the_control_face(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, host) = open_shell_window_with_host(cx);
+        let TestShell {
+            window, _runtime, ..
+        } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+            window.click("concurrency-field", cx);
+            window.press("backspace", cx);
+            window.input("0", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("concurrency-field").label(),
+                Some("0"),
+                "the draft stays in the field"
+            );
+            assert_eq!(
+                window.find("concurrency-error").label(),
+                Some(CONCURRENCY_ERROR),
+                "a limit below 1 shows the error"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            runtime_concurrency(&_runtime, &host),
+            3,
+            "an invalid limit never reaches the control face"
+        );
+
+        // Typing a valid limit clears the error and applies it.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("backspace", cx);
+            window.input("7", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("concurrency-error").is_none(),
+                "a valid limit clears the error"
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            runtime_concurrency(&_runtime, &host),
+            7,
+            "the valid limit reaches the control face"
+        );
     }
 
     /// The scrim is the design's 60% scrim: black at 60% opacity, so the shell
