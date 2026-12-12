@@ -269,6 +269,10 @@ struct PairRequest {
     /// is set.
     #[serde(default)]
     pair_token: Option<String>,
+    /// The Companion App's protocol version (issue #91, docs/host-api.md §2):
+    /// required when `client` is `"companion"`, ignored for a Web Client.
+    #[serde(default)]
+    protocol_version: Option<u32>,
 }
 
 /// The immediate-success pair result of §4.2, without `device_token` (that is
@@ -322,6 +326,11 @@ async fn pair(
         "companion" => "companion",
         _ => return invalid_request("The client must be \"web\" or \"companion\"."),
     };
+    // The §2 gate runs before any credential check or Pairing state, so a
+    // wrong version never counts as a failed credential (issue #91).
+    if let Err(response) = gate_protocol_version(kind, request.protocol_version) {
+        return response;
+    }
 
     let user_agent = headers
         .get(header::USER_AGENT)
@@ -539,6 +548,53 @@ fn derive_display_name(
             .unwrap_or_else(|| user_agent::display_name(user_agent, remote_ip)),
         _ => user_agent::display_name(user_agent, remote_ip),
     }
+}
+
+/// The §2 protocol-version gate for a `companion` request (issue #91):
+/// `protocol_version` is required and must match `PROTOCOL_VERSION` exactly
+/// (the rule for v1 is an exact match; v1 fails closed). A missing version is
+/// 400 `invalid_request`; any other value is 426 `incompatible_protocol` with
+/// the exact §2 body. The Web Client sends no version and is never gated.
+///
+/// Runs before any credential check, so a wrong version never counts as a
+/// failed credential (docs/host-api.md §2, §3).
+fn gate_protocol_version(kind: &str, protocol_version: Option<u32>) -> Result<(), Response> {
+    if kind != "companion" {
+        return Ok(());
+    }
+    match protocol_version {
+        None => Err(invalid_request(
+            "The Companion App must send its protocol_version.",
+        )),
+        Some(version) if version == PROTOCOL_VERSION => Ok(()),
+        Some(sent) => Err(incompatible_protocol(sent)),
+    }
+}
+
+/// A 426 `incompatible_protocol` error in the contract's error envelope
+/// (issue #91, docs/host-api.md §2): the Companion App's protocol version is
+/// not supported. The body is the exact §2 fixture, the message interpolating
+/// the version the app sent, and both §2 fields present.
+fn incompatible_protocol(sent: u32) -> Response {
+    let body = serde_json::to_vec(&ErrorEnvelope {
+        error: ApiError {
+            code: INCOMPATIBLE_PROTOCOL,
+            message: format!(
+                "This Host uses protocol {PROTOCOL_VERSION}; the Companion App sent {sent}. \
+                 Update the Host or the app."
+            ),
+            retry_after_seconds: None,
+            host_protocol_version: Some(PROTOCOL_VERSION),
+            supported_protocol_versions: Some(vec![PROTOCOL_VERSION]),
+        },
+    })
+    .expect("an API response serializes");
+    Response::builder()
+        .status(StatusCode::UPGRADE_REQUIRED)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .expect("a static header set builds")
 }
 
 /// The Session object of `GET /api/session` (docs/host-api.md §4.5).
@@ -1247,6 +1303,10 @@ struct SessionRequest {
     /// missing credential, not a malformed request.
     #[serde(default)]
     password: Option<String>,
+    /// The Companion App's protocol version (issue #91, docs/host-api.md §2):
+    /// required when `client` is `"companion"`, ignored for a Web Client.
+    #[serde(default)]
+    protocol_version: Option<u32>,
 }
 
 /// Serves `POST /api/session`: the Web Client's password sign-in (issue #56).
@@ -1274,6 +1334,12 @@ async fn post_session(
         "companion" => "companion",
         _ => return invalid_request("The client must be \"web\" or \"companion\"."),
     };
+    // The §2 gate runs before any credential check — including the rate
+    // limit — so a wrong version never counts as a failed credential
+    // (issue #91, docs/host-api.md §2 and §3).
+    if let Err(response) = gate_protocol_version(kind, request.protocol_version) {
+        return response;
+    }
 
     let user_agent = headers
         .get(header::USER_AGENT)
@@ -1332,6 +1398,7 @@ const OUTSIDE_ROOT: &str = "outside_root";
 const NOT_FOUND: &str = "not_found";
 const RANGE_NOT_SATISFIABLE: &str = "range_not_satisfiable";
 const RATE_LIMITED: &str = "rate_limited";
+const INCOMPATIBLE_PROTOCOL: &str = "incompatible_protocol";
 
 /// A 400 `invalid_request` error in the contract's error envelope.
 fn invalid_request(message: &str) -> Response {
@@ -1395,6 +1462,8 @@ fn rate_limited(retry_after_seconds: u64) -> Response {
             code: RATE_LIMITED,
             message: format!("Too many failed attempts. Wait {retry_after_seconds} seconds."),
             retry_after_seconds: Some(retry_after_seconds),
+            host_protocol_version: None,
+            supported_protocol_versions: None,
         },
     })
     .expect("an API response serializes");
@@ -1430,6 +1499,8 @@ fn range_not_satisfiable(size: u64) -> Response {
             code: RANGE_NOT_SATISFIABLE,
             message: "The requested byte range starts beyond the end of the file.".to_string(),
             retry_after_seconds: None,
+            host_protocol_version: None,
+            supported_protocol_versions: None,
         },
     })
     .expect("an API response serializes");
@@ -1461,6 +1532,14 @@ struct ApiError {
     /// the `Retry-After` header.
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_seconds: Option<u64>,
+    /// Present only on `incompatible_protocol` (issue #91, docs/host-api.md
+    /// §2): the Host's protocol version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_protocol_version: Option<u32>,
+    /// Present only on `incompatible_protocol` (issue #91, docs/host-api.md
+    /// §2): the versions this Host supports (one, today).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supported_protocol_versions: Option<Vec<u32>>,
 }
 
 /// Builds an error response in the envelope, with `Cache-Control: no-store`.
@@ -1472,6 +1551,8 @@ fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
                 code,
                 message: message.to_string(),
                 retry_after_seconds: None,
+                host_protocol_version: None,
+                supported_protocol_versions: None,
             },
         },
     )
