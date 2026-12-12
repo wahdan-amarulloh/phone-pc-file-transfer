@@ -3535,6 +3535,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "host-core",
+ "jiff 1.1.0",
  "qrcode",
  "reqwest",
  "rfd",

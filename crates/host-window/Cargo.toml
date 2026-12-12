@@ -24,6 +24,12 @@ qrcode = { version = "=0.15.0", default-features = false, features = ["std"] }
 # xdg-desktop-portal and wayland backends) are off because the Host window
 # runs on Windows and the Windows backend needs no features.
 rfd = { version = "=0.18.0", default-features = false }
+# The Approval dialog's Asked clock time (issue #85): a `PairingRequest`'s
+# `asked_ms` renders as the local clock time after its Just-now window passes,
+# so the timestamp needs a real time-zone conversion. jiff is the same crate
+# gpui-component already pulls in, pinned to the version in Cargo.lock; the
+# default features keep the system time zone.
+jiff = "=1.1.0"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }

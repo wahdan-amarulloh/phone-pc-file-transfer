@@ -66,6 +66,23 @@ pub const QR_LIGHT: u32 = TEXT_PRIMARY;
 /// The QR's dark modules: `bg/sidebar`, the darkest token, for contrast.
 pub const QR_DARK: u32 = SIDEBAR;
 
+/// The dialogs' scrim (docs/design/README.md, "Approval dialog": "Modal over a
+/// 60% scrim"): black at 60% opacity, so the shell stays visible behind the
+/// dialog. Not a color token; the tokens file has no scrim variable, and the
+/// opacity is the design's own hard value like the spacing and radii.
+pub const SCRIM: u32 = 0x00000099;
+
+/// The scrim's color as GPUI's `rgba`-style floats: `(red, green, blue, alpha)`
+/// in 0.0–1.0, so a test can read the 60% opacity straight from the constant.
+pub fn scrim_rgba() -> (f32, f32, f32, f32) {
+    (
+        ((SCRIM >> 24) & 0xFF) as f32 / 255.,
+        ((SCRIM >> 16) & 0xFF) as f32 / 255.,
+        ((SCRIM >> 8) & 0xFF) as f32 / 255.,
+        (SCRIM & 0xFF) as f32 / 255.,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +137,15 @@ mod tests {
         assert_eq!(DANGER_SUBTLE, opaque(token("danger/subtle")));
         assert_eq!(QR_LIGHT, opaque(token("text/primary")));
         assert_eq!(QR_DARK, opaque(token("bg/sidebar")));
+    }
+
+    /// The scrim is not a token, so nothing in the tokens file can contradict
+    /// it; this pins the constant's own shape (black, 60% alpha) against
+    /// accidental edits (issue #85).
+    #[test]
+    fn the_scrim_constant_carries_the_designs_60_percent() {
+        let (red, green, blue, alpha) = scrim_rgba();
+        assert_eq!((red, green, blue), (0., 0., 0.));
+        assert!((alpha - 0.6).abs() < 1e-6, "alpha was {alpha}");
     }
 }
