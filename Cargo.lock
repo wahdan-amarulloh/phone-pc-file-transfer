@@ -3533,6 +3533,7 @@ dependencies = [
 name = "host-window"
 version = "0.1.0"
 dependencies = [
+ "dunce",
  "gpui-kit",
  "host-core",
  "jiff 1.1.0",

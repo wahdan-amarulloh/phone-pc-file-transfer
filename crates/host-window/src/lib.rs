@@ -36,6 +36,7 @@ use host_core::{
     default_adapter, BindSpec, BoundAddr, Host, NetworkAdapter, PairingToken,
     PendingPairingRequest, DEFAULT_PORT,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -108,6 +109,24 @@ const QR_EXPIRY_NOTE: &str = "Single-use code. It expires after 2 minutes; Regen
 
 /// The Regenerate control's label (docs/design/README.md, "Connection").
 const QR_REGENERATE: &str = "Regenerate";
+
+/// The Settings screen's title (docs/design/README.md, "Settings").
+const SETTINGS_TITLE: &str = "Settings";
+
+/// The Shared Folders card's section label (docs/design/README.md, "Settings").
+const SHARED_FOLDERS_TITLE: &str = "Shared Folders";
+
+/// The Shared Folders card's empty state: no Shared Folder exists yet.
+const SHARED_FOLDERS_EMPTY: &str =
+    "No Shared Folders yet. Devices can only browse folders you add here.";
+
+/// The action that opens the folder picker for a new Shared Folder
+/// (docs/design/README.md, "Settings").
+const ADD_FOLDER_ACTION: &str = "Add folder…";
+
+/// The action that removes one Shared Folder row (docs/design/README.md,
+/// "Settings").
+const REMOVE_FOLDER_ACTION: &str = "Remove";
 
 /// The Approval dialog's width, in pixels (docs/design/README.md, "Approval
 /// dialog": "Dialog (440 px)").
@@ -227,6 +246,8 @@ pub enum Screen {
     Explorer,
     /// The Connection screen (adapter, port and address fields).
     Connection,
+    /// The Settings screen (the Shared Folders card; #82/#83 add the rest).
+    Settings,
 }
 
 /// The server block's state, mirroring the Host's control face.
@@ -338,6 +359,14 @@ pub struct Shell {
     password_error: Option<&'static str>,
     password_enter_focus: FocusHandle,
     password_confirm_focus: FocusHandle,
+    /// The Shared Folders as the control face reports them, loaded by the
+    /// async load and kept in step by the card's actions (issue #81). The
+    /// window renders rows from this list; the control face stays the owner.
+    shared_folders: Vec<PathBuf>,
+    /// The folder picker behind the card's "Add folder…" action (issue #80).
+    /// The shell owns it so a headless test injects a picker instead of the
+    /// native dialog.
+    folder_picker: Box<dyn folder_picker::FolderPicker>,
 }
 
 impl Shell {
@@ -346,6 +375,18 @@ impl Shell {
     /// preferred port and selected adapter (by IPv4 identity) from the settings
     /// store before falling back to the private-LAN default (issue #45).
     pub fn new(_window: &mut Window, cx: &mut Context<Self>, host: SharedHost) -> Self {
+        Self::with_folder_picker(_window, cx, host, folder_picker::default_folder_picker())
+    }
+
+    /// Like [`Shell::new`], with the folder picker injected (issue #80): the
+    /// production shell uses the native dialog; tests swap in a stub so no real
+    /// dialog ever opens. Production callers use [`Shell::new`].
+    pub fn with_folder_picker(
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        host: SharedHost,
+        folder_picker: Box<dyn folder_picker::FolderPicker>,
+    ) -> Self {
         let loading_host = Arc::clone(&host);
         cx.spawn(async move |this, cx| {
             let loaded = {
@@ -370,6 +411,9 @@ impl Shell {
                 // summary never renders a stale default; the poll below keeps
                 // the snapshot in step from its first round (issue #84).
                 let approval_required = host.approval_required();
+                // The Shared Folders load with everything else, so the
+                // Settings screen opens on the persisted list (issue #81).
+                let shared_folders = host.shared_folders();
                 // The Pairing Token only exists while a password is set
                 // (issue #58); a fresh run starts without one until it is set
                 // or regenerated (issue #61).
@@ -386,6 +430,7 @@ impl Shell {
                     password_set,
                     pairing_token,
                     approval_required,
+                    shared_folders,
                 )
             };
             let (
@@ -396,6 +441,7 @@ impl Shell {
                 password_set,
                 pairing_token,
                 approval_required,
+                shared_folders,
             ) = loaded;
             let _ = this.update(cx, |this, cx| {
                 this.adapters = adapters;
@@ -408,6 +454,7 @@ impl Shell {
                 this.password_set = password_set;
                 this.observed.approval_required = approval_required;
                 this.pairing_token = pairing_token;
+                this.shared_folders = shared_folders;
                 cx.notify();
             });
         })
@@ -468,6 +515,8 @@ impl Shell {
             password_error: None,
             password_enter_focus: cx.focus_handle(),
             password_confirm_focus: cx.focus_handle(),
+            shared_folders: Vec::new(),
+            folder_picker,
         }
     }
 
@@ -646,6 +695,63 @@ impl Shell {
             self.screen = screen;
             cx.notify();
         }
+    }
+
+    /// The Shared Folders the Settings card last rendered from (a small test
+    /// seam, like `rendered_qr`): the list the async load filled and the card's
+    /// actions keep in step with the control face (issue #81).
+    pub fn shared_folders(&self) -> &[PathBuf] {
+        &self.shared_folders
+    }
+
+    /// Runs the injected folder picker (issue #80) and, for a picked folder,
+    /// adds it through the control face's `add_shared_folder`. The picker runs
+    /// on the UI thread like every other GPUI interaction; only the Host call
+    /// crosses to the runtime. A duplicate pick is a control-face no-op
+    /// (`add_shared_folder` already refuses to add the same canonical path
+    /// twice), and a cancelled pick changes nothing.
+    fn pick_and_add_shared_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(picked) = self.folder_picker.pick_folder() else {
+            return;
+        };
+        let host = Arc::clone(&self.host);
+        cx.spawn(async move |this, cx| {
+            let (result, folders) = {
+                let mut host = host.lock().await;
+                let result = host.add_shared_folder(&picked);
+                // Read the list back so the card renders what the control
+                // face stores, whatever the pick spelled.
+                let folders = host.shared_folders();
+                (result, folders)
+            };
+            let _ = this.update(cx, |this, cx| {
+                if result.is_ok() {
+                    this.shared_folders = folders;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Removes one Shared Folder through the control face's
+    /// `remove_shared_folder` and re-renders the card from the list the
+    /// control face then reports. A removal that races another window is
+    /// already a no-op there, so the error stays unactionable.
+    fn remove_shared_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let host = Arc::clone(&self.host);
+        cx.spawn(async move |this, cx| {
+            let folders = {
+                let mut host = host.lock().await;
+                let _ = host.remove_shared_folder(&folder);
+                host.shared_folders()
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.shared_folders = folders;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Opens or closes the Connection screen's adapter picker.
@@ -1177,11 +1283,12 @@ impl Shell {
             )
     }
 
-    /// The sidebar's nav list: Explorer (the default) and Connection are active
-    /// and switch the main area; Devices and Settings stay inert.
+    /// The sidebar's nav list: Explorer, Connection and Settings switch the
+    /// main area; Devices stays inert until #49.
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let explorer_selected = self.screen == Screen::Explorer;
         let connection_selected = self.screen == Screen::Connection;
+        let settings_selected = self.screen == Screen::Settings;
 
         div()
             .id("sidebar-nav")
@@ -1222,9 +1329,12 @@ impl Shell {
                     "nav-settings",
                     "Settings",
                     IconName::SlidersHorizontal,
-                    false,
+                    settings_selected,
                 )
-                .test_support(),
+                .test_support()
+                .on_click(
+                    cx.listener(|this, _, _window, cx| this.show_screen(Screen::Settings, cx)),
+                ),
             )
     }
 
@@ -1451,6 +1561,143 @@ impl Shell {
                     )
                     .child(self.render_qr_card(qr, cx)),
             )
+    }
+
+    /// The Settings screen (docs/design/README.md, "Settings"; issue #81): the
+    /// screen title and, first, the Shared Folders card. The Receive Folder and
+    /// concurrency card (#82) and the General card (#83) sit below it once
+    /// their tickets land; the layout reserves the column for them.
+    fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("settings-screen")
+            .test_support()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(32.))
+            .gap(px(16.))
+            .child(
+                div()
+                    .id("settings-title")
+                    .test_support()
+                    .aria_label(SETTINGS_TITLE)
+                    .text_size(px(18.))
+                    .text_color(rgba(colors::TEXT_PRIMARY))
+                    .child(SETTINGS_TITLE),
+            )
+            .child(
+                div()
+                    .id("settings-cards")
+                    .w(px(480.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(self.render_shared_folders_card(cx)),
+            )
+    }
+
+    /// The Shared Folders card (docs/design/README.md, "Settings"; issue #81):
+    /// one row per Shared Folder showing its canonical path with a Remove
+    /// action, an empty state when none exist, and the "Add folder…" action
+    /// behind the #80 picker seam. The list is the control face's, kept in
+    /// step by this card's own actions.
+    fn render_shared_folders_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.shared_folders.is_empty();
+        let mut card = div()
+            .id("shared-folders-card")
+            .test_support()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .p(px(16.))
+            .rounded_lg()
+            .bg(rgba(colors::SURFACE))
+            .border_1()
+            .border_color(rgba(colors::BORDER))
+            .child(
+                div()
+                    .id("shared-folders-title")
+                    .test_support()
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_SECONDARY))
+                    .child(SHARED_FOLDERS_TITLE),
+            );
+        if empty {
+            card = card.child(
+                div()
+                    .id("shared-folders-empty")
+                    .test_support()
+                    .aria_label(SHARED_FOLDERS_EMPTY)
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_MUTED))
+                    .child(SHARED_FOLDERS_EMPTY),
+            );
+        } else {
+            let rows = self
+                .shared_folders
+                .iter()
+                .enumerate()
+                .map(|(index, folder)| {
+                    let folder = folder.clone();
+                    let path = folder.to_string_lossy().into_owned();
+                    div()
+                        .id(SharedString::from(format!("shared-folder-row-{index}")))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded_md()
+                        .bg(rgba(colors::RAISED))
+                        .border_1()
+                        .border_color(rgba(colors::BORDER))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("shared-folder-path-{index}")))
+                                .test_support()
+                                .aria_label(SharedString::from(path.clone()))
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.))
+                                .text_color(rgba(colors::TEXT_PRIMARY))
+                                .truncate()
+                                .child(SharedString::from(path)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "shared-folder-remove-{index}"
+                            )))
+                            .danger()
+                            .label(REMOVE_FOLDER_ACTION)
+                            .on_click(cx.listener(
+                                move |this, _, _window, cx| {
+                                    this.remove_shared_folder(folder.clone(), cx)
+                                },
+                            )),
+                        )
+                });
+            card = card.child(
+                div()
+                    .id("shared-folders-list")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(rows),
+            );
+        }
+        card.child(
+            Button::new("shared-folders-add")
+                .secondary()
+                .label(ADD_FOLDER_ACTION)
+                .icon(IconName::FolderPlus)
+                .on_click(cx.listener(|this, _, _window, cx| this.pick_and_add_shared_folder(cx))),
+        )
     }
 
     /// The password card (docs/design/README.md, "Connection"): its set/unset
@@ -1831,6 +2078,7 @@ impl Render for Shell {
                                 .child("Main area")
                                 .into_any_element(),
                             Screen::Connection => self.render_connection(cx).into_any_element(),
+                            Screen::Settings => self.render_settings(cx).into_any_element(),
                         };
                         // The main area is a column, so the first-Start
                         // firewall explanation can sit above the screen
@@ -2088,6 +2336,36 @@ mod tests {
         (shell, host)
     }
 
+    /// Opens the shell around a Host whose settings live in `app_data`, with
+    /// the given folder picker injected for the Settings screen's "Add
+    /// folder…" action (issue #81). The Host handle comes back so a test can
+    /// read the control face the card drives.
+    fn open_shell_window_with_picker(
+        cx: &mut TestAppContext,
+        app_data: &Path,
+        picker: Box<dyn folder_picker::FolderPicker>,
+    ) -> (TestShell, SharedHost) {
+        let runtime = Arc::new(test_runtime());
+        let adapters = adapters(&[(1, "Ethernet", "192.168.1.5")]);
+        let host: SharedHost = Arc::new(Mutex::new(Host::with_app_data(
+            runtime.handle().clone(),
+            app_data,
+            move || Ok(adapters.clone()),
+        )));
+        let built = open_shell_window_with(cx, Arc::clone(&host), runtime, None, picker);
+        (built, host)
+    }
+
+    /// Reads the Host's Shared Folder list off its own runtime, for a
+    /// non-async test thread (issue #81).
+    fn runtime_shared_folders(
+        runtime: &tokio::runtime::Runtime,
+        host: &SharedHost,
+    ) -> Vec<PathBuf> {
+        let host = Arc::clone(host);
+        runtime.block_on(async move { host.lock().await.shared_folders() })
+    }
+
     /// Reads the Host's `password_required` state (what `GET /api/host` reports)
     /// off its own runtime, for a non-async test thread (issue #60).
     fn password_required(runtime: &tokio::runtime::Runtime, host: &SharedHost) -> bool {
@@ -2228,9 +2506,29 @@ mod tests {
         runtime: Arc<tokio::runtime::Runtime>,
         app_data: Option<TempDir>,
     ) -> TestShell {
+        open_shell_window_with(
+            cx,
+            host,
+            runtime,
+            app_data,
+            folder_picker::default_folder_picker(),
+        )
+    }
+
+    /// Like [`open_shell_window_for`] with the folder picker injected, so the
+    /// Settings screen's "Add folder…" action drives a stub instead of the
+    /// native dialog (issue #81).
+    fn open_shell_window_with(
+        cx: &mut TestAppContext,
+        host: SharedHost,
+        runtime: Arc<tokio::runtime::Runtime>,
+        app_data: Option<TempDir>,
+        folder_picker: Box<dyn folder_picker::FolderPicker>,
+    ) -> TestShell {
         let mut built = None;
         let build = |window: &mut Window, cx: &mut Context<Root>| {
-            let shell = cx.new(|cx| Shell::new(window, cx, Arc::clone(&host)));
+            let shell = cx
+                .new(|cx| Shell::with_folder_picker(window, cx, Arc::clone(&host), folder_picker));
             built = Some(shell.clone());
             Root::new(shell, window, cx)
         };
@@ -2852,15 +3150,15 @@ mod tests {
         .unwrap();
 
         cx.update_window(window, |_, window, cx| {
-            // Devices and Settings stay inert: clicking Settings changes nothing.
+            // Devices stays inert: clicking it changes nothing.
             window.render_frame(cx);
-            window.click("nav-settings", cx);
+            window.click("nav-devices", cx);
             window.render_frame(cx);
 
             assert_eq!(
                 window.find("nav-connection").selected(),
                 Some(true),
-                "the Settings nav item is inert"
+                "the Devices nav item is inert"
             );
             assert!(
                 window.find("connection-screen").visible(),
@@ -5287,6 +5585,364 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Clicking Settings switches the main area to the Settings screen and
+    /// marks that NavItem selected; the Connection NavItem loses selection
+    /// (issue #81).
+    #[gpui_kit::test]
+    fn clicking_settings_switches_the_main_area_and_selects_the_item(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let TestShell { window, .. } = open_shell_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("settings-screen").is_none(),
+                "Explorer is the default screen"
+            );
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("nav-settings").selected(),
+                Some(true),
+                "clicking Settings selects it"
+            );
+            assert_eq!(
+                window.find("nav-explorer").selected(),
+                Some(false),
+                "Explorer is no longer selected"
+            );
+            assert!(
+                window.find("settings-screen").visible(),
+                "the main area switches to the Settings screen"
+            );
+            assert!(
+                window.try_find("explorer-placeholder").is_none(),
+                "the Explorer placeholder is gone"
+            );
+            assert!(
+                window.try_find("connection-screen").is_none(),
+                "the Connection screen is not shown"
+            );
+        })
+        .unwrap();
+    }
+
+    /// A fresh Host has no Shared Folders: the card renders its empty state
+    /// with the Add folder… action, and nothing breaks (issue #81).
+    #[gpui_kit::test]
+    fn the_settings_screen_shows_the_empty_shared_folders_state(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let TestShell { window, shell, .. } = open_shell_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+
+            assert_eq!(window.find("settings-title").label(), Some(SETTINGS_TITLE));
+            assert!(
+                window.find("shared-folders-card").visible(),
+                "the Shared Folders card is on the Settings screen"
+            );
+            assert!(
+                window.find("shared-folders-empty").visible(),
+                "a fresh Host shows the empty state"
+            );
+            assert_eq!(
+                window.find("shared-folders-empty").label(),
+                Some(SHARED_FOLDERS_EMPTY)
+            );
+            assert!(
+                window.try_find("shared-folders-list").is_none(),
+                "no rows render for an empty list"
+            );
+            assert_eq!(
+                window.find("shared-folders-add").label(),
+                Some(ADD_FOLDER_ACTION),
+                "the card offers Add folder…"
+            );
+        })
+        .unwrap();
+
+        assert!(
+            cx.read(|cx| shell.read(cx).shared_folders().is_empty()),
+            "the entity holds no Shared Folder yet"
+        );
+    }
+
+    /// The headless end-to-end drive of the Shared Folders card (issue #81):
+    /// Add folder… through the injected picker adds the folder on the control
+    /// face and a row appears with its canonical path; picking the same folder
+    /// again is a no-op; a cancelled pick changes nothing; Remove drops the
+    /// row and the control face no longer lists the folder.
+    #[gpui_kit::test]
+    async fn the_shared_folders_card_adds_duplicates_cancels_and_removes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let first = TempDir::new().expect("the first picked folder should exist");
+        let second = TempDir::new().expect("the second picked folder should exist");
+
+        // The picker answers from a script: the first pick, the same pick
+        // again (a duplicate), a cancelled pick, then the second folder.
+        let script =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                Some(first.path().to_path_buf()),
+                Some(first.path().to_path_buf()),
+                None,
+                Some(second.path().to_path_buf()),
+            ])));
+        let scripted = std::sync::Arc::clone(&script);
+        let picker: Box<dyn folder_picker::FolderPicker> = Box::new(move || {
+            scripted
+                .lock()
+                .expect("the picker script lock")
+                .pop_front()
+                .expect("the script has an answer for every pick")
+        });
+
+        let (shell_under_test, host) = open_shell_window_with_picker(cx, app_data.path(), picker);
+        let TestShell {
+            window,
+            shell: _,
+            _runtime,
+            _app_data: _,
+        } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, window).await;
+
+        // Add: the row appears with the canonical path, and the control face
+        // lists the folder.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shared-folders-add", cx);
+        })
+        .unwrap();
+        let first_canonical = dunce::canonicalize(first.path()).expect("the first folder exists");
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("shared-folder-row-0")
+                .and_then(|row| row.visible().then_some(()))
+                .is_some()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("shared-folder-path-0").label(),
+                Some(first_canonical.to_string_lossy().as_ref()),
+                "the row shows the canonical path"
+            );
+            assert!(
+                window.find("shared-folder-remove-0").visible(),
+                "the row is removable"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            runtime_shared_folders(&_runtime, &host),
+            vec![first_canonical.clone()],
+            "the control face lists the added folder"
+        );
+
+        // A duplicate pick is a no-op: still one row, one Shared Folder.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shared-folders-add", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("shared-folder-row-1").is_none(),
+                "a duplicate pick adds no row"
+            );
+            assert!(window.find("shared-folder-row-0").visible());
+        })
+        .unwrap();
+        assert_eq!(
+            runtime_shared_folders(&_runtime, &host),
+            vec![first_canonical.clone()],
+            "a duplicate pick leaves the control face unchanged"
+        );
+
+        // A cancelled pick changes nothing.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shared-folders-add", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("shared-folder-row-1").is_none(),
+                "a cancelled pick adds no row"
+            );
+            assert!(
+                window.find("shared-folder-row-0").visible(),
+                "the existing row stays"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            runtime_shared_folders(&_runtime, &host),
+            vec![first_canonical.clone()],
+            "a cancelled pick leaves the control face unchanged"
+        );
+
+        // Remove: the row goes and the control face no longer lists it.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shared-folder-remove-0", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.try_find("shared-folder-row-0").is_none()
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("shared-folders-empty").visible(),
+                "removing the last folder returns to the empty state"
+            );
+        })
+        .unwrap();
+        assert!(
+            runtime_shared_folders(&_runtime, &host).is_empty(),
+            "the control face no longer lists the removed folder"
+        );
+
+        // The scripted second folder still adds after the removal, so the
+        // empty-to-one transition works both ways.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shared-folders-add", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("shared-folder-row-0")
+                .and_then(|row| row.visible().then_some(()))
+                .is_some()
+        })
+        .await;
+        let second_canonical =
+            dunce::canonicalize(second.path()).expect("the second folder exists");
+        assert_eq!(
+            runtime_shared_folders(&_runtime, &host),
+            vec![second_canonical],
+            "the second folder is the only Shared Folder now"
+        );
+    }
+
+    /// Shared Folders round-trip through the #50 store: a relaunch over the
+    /// same app-data directory shows the same folders, and deleting the store
+    /// restores the empty default (issue #81).
+    #[gpui_kit::test]
+    async fn shared_folders_persist_across_relaunch_and_deleting_the_store_restores_empty(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let picked = TempDir::new().expect("the picked folder should exist");
+
+        // First launch: add one folder through the card.
+        let first_path = picked.path().to_path_buf();
+        let picker: Box<dyn folder_picker::FolderPicker> =
+            Box::new(move || Some(first_path.clone()));
+        let first = open_shell_window_with_picker(cx, app_data.path(), picker).0;
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, first.window).await;
+        cx.update_window(first.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shared-folders-add", cx);
+        })
+        .unwrap();
+        cx.wait_for(first.window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("shared-folder-row-0")
+                .and_then(|row| row.visible().then_some(()))
+                .is_some()
+        })
+        .await;
+
+        // The store holds the folder: a fresh Host over the same app-data
+        // loads it, which is what a relaunch of the window does.
+        let canonical = dunce::canonicalize(picked.path()).expect("the picked folder exists");
+        {
+            let runtime = test_runtime();
+            let reloaded = Host::with_app_data(runtime.handle().clone(), app_data.path(), || {
+                Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+            });
+            assert_eq!(
+                reloaded.shared_folders(),
+                vec![canonical.clone()],
+                "the add persisted to the store"
+            );
+        }
+
+        // Relaunch the window over the same store: the same row shows.
+        let relaunch: Box<dyn folder_picker::FolderPicker> = Box::new(|| None);
+        let second = open_shell_window_with_picker(cx, app_data.path(), relaunch).0;
+        cx.update_window(second.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, second.window).await;
+        cx.wait_for(second.window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("shared-folder-path-0")
+                .and_then(|path| path.label().map(str::to_string))
+                == Some(canonical.to_string_lossy().into_owned())
+        })
+        .await;
+
+        // Deleting the store restores the empty default on the next launch.
+        std::fs::remove_file(app_data.path().join("settings.json"))
+            .expect("the settings file to dissolve");
+        let third = open_shell_window_with_picker(cx, app_data.path(), Box::new(|| None)).0;
+        cx.update_window(third.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, third.window).await;
+        cx.update_window(third.window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("shared-folders-empty").visible(),
+                "deleting the store restores the empty default"
+            );
+            assert!(window.try_find("shared-folder-row-0").is_none());
+        })
+        .unwrap();
+    }
+
+    /// Waits until the Settings screen's async load has landed. An empty
+    /// list renders no row, so the wait is on the screen itself plus a settled
+    /// executor; the row-level waits in the tests handle the loaded list.
+    async fn wait_for_settings_loaded(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.find("settings-screen").visible()
+        })
+        .await;
+        cx.run_until_parked();
     }
 
     /// The scrim is the design's 60% scrim: black at 60% opacity, so the shell

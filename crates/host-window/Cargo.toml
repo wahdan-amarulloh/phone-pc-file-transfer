@@ -36,6 +36,10 @@ gpui-kit = { version = "=0.13.0", features = ["test-support"] }
 # The first-Start firewall test points the Host's settings at a temporary
 # app-data folder so it never touches the real user profile (issue #40).
 tempfile = "=3.27.0"
+# The Settings tests assert the canonical path a row shows against the same
+# canonicalization rule the control face applies (issue #81); dunce is already
+# in Cargo.lock through host-core.
+dunce = "=1.0.5"
 # Dev-only HTTP client for the observation tests (issue #84): it acts as a Web
 # Client against the running network face, with the same pin and feature set as
 # host-core's harness (crates/host-core/Cargo.toml), and serde_json parses the
