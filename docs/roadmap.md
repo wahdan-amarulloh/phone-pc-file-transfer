@@ -41,6 +41,7 @@ Run per milestone, for the parts with no automated seam.
 - A phone browser scans the QR code and downloads and uploads a multi-GB file; interrupt Wi-Fi mid-way and confirm it resumes.
 - (M1, #75) mDNS in the field: with the Host started (all interfaces), another machine on the same network browsing `_ppft._tcp.local.` (e.g. `dns-sd -B _ppft _tcp` on macOS, or an Android mDNS browser) sees the Host's machine name with the bound port and the `proto=1` and `host=<machine name>` TXT records; after Stop the service disappears. The advertisement-failure path is deliberately not automated — forcing a multicast-daemon failure portably is not cheap: with multicast blocked (firewall), Start must still succeed, serve the URL, and surface the failure on the control face. The ignored live-browse tests cover the same behaviour on one machine: `just mdns-live`.
 - Right-click menus, drag between panes, OS file drop, and the progress bars behave as in the Figma designs. The GPUI spike's manual checks were recorded for its verdict in `crates/host-window-spike/README.md`.
+- (M2, #81) Settings screen folder picker: with the Settings screen open, "Add folder…" opens the real OS folder picker; choosing a folder adds its canonical path as a Shared Folder row, cancelling changes nothing, and picking the same folder again adds nothing. Remove drops the row.
 - (M2) Lock the phone screen mid-Transfer; the Device stays connected or reconnects.
 - (M2) Change Permission off disables Rename, Delete and overwrite on Device Storage.
 

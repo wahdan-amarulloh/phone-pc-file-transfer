@@ -11,7 +11,8 @@
 //! Toggle), the nav list and the plain-HTTP notice pinned at the bottom.
 //! Explorer is the default screen; the Connection nav item switches the main
 //! area to the Connection screen (adapter picker, port field and address
-//! field), and the other items stay inert.
+//! field) and the Settings nav item to the Settings screen (Shared Folders);
+//! Devices stays inert until #49.
 //!
 //! The shell observes the Host's control face from the background runtime —
 //! one poll, one snapshot, one notification path (issue #84): the Approval
