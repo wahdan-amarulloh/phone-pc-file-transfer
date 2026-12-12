@@ -29,6 +29,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncSeekExt};
 
+use crate::companion_devices;
 use crate::path_safety::{self, PathError};
 use crate::{
     machine_name, ConnectedDevice, DeviceActionError, HttpRouter, PairingActionError,
@@ -38,12 +39,18 @@ use crate::{
 /// The registry shared by the network and control faces under a lock.
 pub(crate) type SharedRegistry = Arc<Mutex<registry::Registry>>;
 
-/// The network face's per-request state: the shared registry plus the
-/// peer-address source that keys the failed-credential rate limiter (issue
-/// #57). Both are cheap `Arc` clones, so axum can clone the state per request.
+/// The persisted Companion Device store shared by the network and control
+/// faces under a lock (issue #92).
+pub(crate) type SharedCompanionDevices = companion_devices::SharedCompanionDevices;
+
+/// The network face's per-request state: the shared registry, the persisted
+/// Companion Device store, and the peer-address source that keys the
+/// failed-credential rate limiter (issue #57). All are cheap `Arc` clones, so
+/// axum can clone the state per request.
 #[derive(Clone)]
 pub(crate) struct NetworkState {
     registry: SharedRegistry,
+    companion_devices: SharedCompanionDevices,
     peer_address: Arc<dyn PeerAddressSource + Send + Sync>,
 }
 
@@ -187,14 +194,16 @@ pub(crate) fn revoke_device(
 /// embedded in the binary so the Host never reads its own page from disk.
 const WEB_CLIENT_PAGE: &str = include_str!("../../../../web-client/index.html");
 
-/// Builds the network face's router over `state` and the peer-address source
-/// that keys the rate limiter (issue #57).
+/// Builds the network face's router over `state`, the Companion Device store,
+/// and the peer-address source that keys the rate limiter (issue #57).
 pub(crate) fn router(
     registry: SharedRegistry,
+    companion_devices: SharedCompanionDevices,
     peer_address: Arc<dyn PeerAddressSource + Send + Sync>,
 ) -> HttpRouter {
     let state = NetworkState {
         registry,
+        companion_devices,
         peer_address,
     };
     axum::Router::<NetworkState>::new()
@@ -275,12 +284,16 @@ struct PairRequest {
     protocol_version: Option<u32>,
 }
 
-/// The immediate-success pair result of §4.2, without `device_token` (that is
-/// the Companion App's, #64, and never appears for a Web Client).
+/// The immediate-success pair result of §4.2. `device_token` is the Companion
+/// App's (issue #92) and is present only for a newly paired Companion Device —
+/// never for a Web Client and never on re-pairing — so it is omitted, not
+/// null, whenever there is none (docs/host-api.md §4.2).
 #[derive(Serialize)]
 struct PairApproved {
     status: &'static str,
     device: registry::Device,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_token: Option<String>,
 }
 
 /// The held pair result of §4.2. The pairing request is stored in the registry
@@ -389,6 +402,7 @@ async fn pair(
                 &PairApproved {
                     status: "approved",
                     device: admitted,
+                    device_token: None,
                 },
                 cookies::session_cookie(&token),
             );
@@ -411,6 +425,7 @@ async fn pair(
             &PairApproved {
                 status: "approved",
                 device: admitted,
+                device_token: None,
             },
             cookies::session_cookie(&token),
         );
@@ -448,6 +463,66 @@ async fn pair(
         );
     }
 
+    // A Companion App under Approval-off is admitted at once and, on first
+    // Pairing, minted a Device Token (issue #92, docs/host-api.md §4.2): the
+    // token is returned exactly once, only its hash is stored, and the store
+    // save must succeed BEFORE the token leaves the Host — a failed write
+    // answers 500 `server_error` and admits nothing.
+    if kind == "companion" {
+        let identity = companion_identity(&request, user_agent, &remote_ip);
+        let known = companion_devices::lock(&state.companion_devices).find(&identity);
+        let (device, device_token, session_token) = match known {
+            // Known Device: re-pairing. Same `device_id`, no token (§4.2); the
+            // Host user's rename, if any, is kept.
+            Some(record) => {
+                let display_name = kept_display_name(&registry, &record);
+                let (device, _session, token) = registry.admit_companion(
+                    &record.device_id,
+                    display_name,
+                    user_agent::browser_family(user_agent).to_string(),
+                    remote_ip,
+                );
+                (device, None, token)
+            }
+            None => {
+                let device_token = mint_id("dt_", 32);
+                let record = companion_devices::CompanionDeviceRecord {
+                    device_id: mint_id("dev_", 6),
+                    identity,
+                    display_name,
+                    token_hash: companion_devices::token_hash(&device_token),
+                };
+                // Persist first (issue #92): a failed write must not hand the
+                // app a token the Host will forget after Start.
+                let admitted =
+                    companion_devices::lock(&state.companion_devices).admit(record.clone());
+                if let Err(error) = admitted {
+                    drop(registry);
+                    eprintln!("saving the Companion Device store failed: {error}");
+                    return server_error("Pairing could not be recorded; try again.");
+                }
+                let (device, _session, token) = registry.admit_companion(
+                    &record.device_id,
+                    record.display_name,
+                    user_agent::browser_family(user_agent).to_string(),
+                    remote_ip,
+                );
+                (device, Some(device_token), token)
+            }
+        };
+        drop(registry);
+        let body = PairApproved {
+            status: "approved",
+            device,
+            device_token,
+        };
+        return json_with_cookie(
+            StatusCode::OK,
+            &body,
+            cookies::session_cookie(&session_token),
+        );
+    }
+
     let browser = user_agent::browser_family(user_agent).to_string();
     let (admitted, _session, token) =
         registry.admit_or_repair(browser, remote_ip, display_name, kind);
@@ -458,6 +533,7 @@ async fn pair(
         &PairApproved {
             status: "approved",
             device: admitted,
+            device_token: None,
         },
         cookies::session_cookie(&token),
     )
@@ -498,6 +574,7 @@ async fn poll_pair(
                     &PairApproved {
                         status: "approved",
                         device,
+                        device_token: None,
                     },
                 )
             } else {
@@ -512,6 +589,7 @@ async fn poll_pair(
                     &PairApproved {
                         status: "approved",
                         device,
+                        device_token: None,
                     },
                     cookies::session_cookie(&token),
                 )
@@ -548,6 +626,35 @@ fn derive_display_name(
             .unwrap_or_else(|| user_agent::display_name(user_agent, remote_ip)),
         _ => user_agent::display_name(user_agent, remote_ip),
     }
+}
+
+/// A Companion App's reported identity (issue #92): `device_name`, else
+/// `model`, trimmed. Re-pairing matches on this, so a later rename of the
+/// mutable `display_name` never stops the Host recognising the Device. When
+/// neither is reported the identity falls back to today's User-Agent naming,
+/// the same string the Device's `display_name` then starts from.
+fn companion_identity(request: &PairRequest, user_agent: &str, remote_ip: &str) -> String {
+    request
+        .device_name
+        .as_deref()
+        .or(request.model.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| user_agent::display_name(user_agent, remote_ip))
+}
+
+/// The display name a known Companion Device keeps on re-pairing (issue #92):
+/// the Host user's rename wins, and only a Device never renamed falls back to
+/// its original display name.
+fn kept_display_name(
+    registry: &registry::Registry,
+    record: &companion_devices::CompanionDeviceRecord,
+) -> String {
+    registry
+        .device(&record.device_id)
+        .map(|device| device.display_name.clone())
+        .unwrap_or_else(|| record.display_name.clone())
 }
 
 /// The §2 protocol-version gate for a `companion` request (issue #91):
@@ -1399,10 +1506,18 @@ const NOT_FOUND: &str = "not_found";
 const RANGE_NOT_SATISFIABLE: &str = "range_not_satisfiable";
 const RATE_LIMITED: &str = "rate_limited";
 const INCOMPATIBLE_PROTOCOL: &str = "incompatible_protocol";
+const SERVER_ERROR: &str = "server_error";
 
 /// A 400 `invalid_request` error in the contract's error envelope.
 fn invalid_request(message: &str) -> Response {
     error(StatusCode::BAD_REQUEST, INVALID_REQUEST, message)
+}
+
+/// A 500 `server_error` error in the contract's error envelope (issue #92):
+/// an unexpected failure on the Host's side, here a Companion Device store
+/// save that failed, so no token is handed out before the Host can remember it.
+fn server_error(message: &str) -> Response {
+    error(StatusCode::INTERNAL_SERVER_ERROR, SERVER_ERROR, message)
 }
 
 /// A 400 `invalid_path` error in the contract's error envelope (issue #90):

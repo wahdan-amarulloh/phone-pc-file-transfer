@@ -464,6 +464,50 @@ impl Registry {
         (device, session, token)
     }
 
+    /// Admits a Companion App Device under its stable store `device_id`
+    /// (issue #92).
+    ///
+    /// The Companion Device store owns the identity: a known Device re-pairs
+    /// into the same `device_id` whether the Host still holds its record from
+    /// this run or recovered it from the store after a Start. A live Session
+    /// for the Device is replaced (one Session per Device, §3). Returns the
+    /// Device, the new Session, and its cookie token.
+    pub(crate) fn admit_companion(
+        &mut self,
+        device_id: &str,
+        display_name: String,
+        browser: String,
+        remote_ip: String,
+    ) -> (Device, Session, String) {
+        let device = match self.devices.get(device_id) {
+            Some(existing) => existing.clone(),
+            None => {
+                let device = Device {
+                    device_id: device_id.to_string(),
+                    display_name,
+                    kind: "companion",
+                    browser,
+                    remote_addr: remote_ip,
+                };
+                self.devices
+                    .insert(device.device_id.clone(), device.clone());
+                device
+            }
+        };
+
+        // One Session per Device: the old token becomes unknown.
+        self.sessions
+            .retain(|_, session| session.device_id != device.device_id);
+        let session = Session {
+            session_id: super::mint_id("ses_", 8),
+            device_id: device.device_id.clone(),
+            kind: "companion",
+        };
+        let token = super::mint_id("", 32);
+        self.sessions.insert(token.clone(), session.clone());
+        (device, session, token)
+    }
+
     /// The connected Devices (issue #79): those with a live Session, sorted by
     /// `device_id` for a stable order, each with its display name, kind and
     /// remote address.

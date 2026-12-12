@@ -11,6 +11,7 @@
 //! face for the window and for tests (see docs/spec.md, "Testing Decisions").
 
 mod api;
+mod companion_devices;
 mod mdns;
 mod password;
 mod path_safety;
@@ -414,6 +415,9 @@ pub struct Host {
     /// The registry shared with the network face: the Approval toggle, the
     /// Device records and the Sessions (issue #77).
     state: api::SharedRegistry,
+    /// The persisted store of known Companion App Devices (issue #92), shared
+    /// with the network face.
+    companion_devices: api::SharedCompanionDevices,
 }
 
 struct RunningServer {
@@ -506,6 +510,11 @@ impl Host {
         // Seed the network face with the persisted Shared Folders (issue #89),
         // so a fresh Host over the same app-data serves the same list.
         api::set_shared_folders(&state, settings.shared_folders.clone());
+        // Load the persisted known Companion Devices (issue #92), so a fresh
+        // Host over the same app-data recognises them and their tokens.
+        let companion_devices = std::sync::Arc::new(std::sync::Mutex::new(
+            companion_devices::CompanionDeviceStore::load(&app_data_dir),
+        ));
         Self {
             runtime,
             server: None,
@@ -514,6 +523,7 @@ impl Host {
             app_data_dir,
             settings,
             state,
+            companion_devices,
         }
     }
 
@@ -896,7 +906,11 @@ impl Host {
             return Ok(server.bound);
         }
 
-        let app = api::router(self.state.clone(), self.peer_address.clone());
+        let app = api::router(
+            self.state.clone(),
+            self.companion_devices.clone(),
+            self.peer_address.clone(),
+        );
         let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
         let task = self.runtime.spawn(async move {
             let listener = match bind_listener(bind).await {

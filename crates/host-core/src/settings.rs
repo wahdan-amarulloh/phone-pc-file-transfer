@@ -121,7 +121,7 @@ impl Settings {
 
 /// A process- and time-unique suffix, so two concurrent saves never share a
 /// temp file.
-fn temp_suffix() -> String {
+pub(crate) fn temp_suffix() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
