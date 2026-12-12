@@ -7,11 +7,16 @@
 //! The shell follows `docs/design/README.md` and the colors in
 //! `docs/design/tokens.json`: a 40 px title bar across the top, a 264 px left
 //! sidebar, and the main area beside it. The sidebar carries the server block
-//! (status pill, URL, Start/Stop button, security summary), the nav list and
-//! the plain-HTTP notice pinned at the bottom. Explorer is the default screen;
-//! the Connection nav item switches the main area to the Connection screen
-//! (adapter picker, port field and address field), and the other items stay
-//! inert.
+//! (status pill, URL, Start/Stop button, security summary with the Approval
+//! Toggle), the nav list and the plain-HTTP notice pinned at the bottom.
+//! Explorer is the default screen; the Connection nav item switches the main
+//! area to the Connection screen (adapter picker, port field and address
+//! field), and the other items stay inert.
+//!
+//! The shell observes the Host's control face from the background runtime —
+//! one poll, one snapshot, one notification path (issue #84): the Approval
+//! state and the pending Pairing requests behind the security summary come
+//! from that snapshot, which the Devices screen (#49) will extend.
 
 pub mod colors;
 pub mod folder_picker;
@@ -28,9 +33,11 @@ use gpui_kit::{
     WindowBounds, WindowOptions,
 };
 use host_core::{
-    default_adapter, BindSpec, BoundAddr, Host, NetworkAdapter, PairingToken, DEFAULT_PORT,
+    default_adapter, BindSpec, BoundAddr, Host, NetworkAdapter, PairingToken,
+    PendingPairingRequest, DEFAULT_PORT,
 };
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use widgets::Tone;
 
@@ -43,9 +50,19 @@ pub type SharedHost = Arc<Mutex<Host>>;
 /// The mono font for URL fields (docs/design/tokens.json, "fonts.mono").
 pub const MONO_FONT: &str = "JetBrains Mono";
 
-/// The concise security summary under the Start/Stop button
-/// (docs/design/README.md, "Approval dialog").
-const SECURITY_SUMMARY: &str = "No password · Approval on";
+/// The concise security summary under the Start/Stop button, reflecting the
+/// observed Approval state (docs/design/README.md, "Approval dialog"; issue
+/// #84): no password is set in this state, so the line carries the Approval
+/// on/off value; the password card (issue #60) covers the set case. The `·`
+/// separator matches the design's Approval-dialog spec verbatim.
+const SECURITY_SUMMARY_ON: &str = "No password · Approval on";
+const SECURITY_SUMMARY_OFF: &str = "No password · Approval off";
+
+/// How often the shell polls the Host's control face to fill the observed
+/// state (issue #84): short enough that a flip is visible within one human
+/// glance, and cheap because each poll reads two in-memory control-face
+/// getters under the existing lock.
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(200);
 
 /// The first-Start explanation of the Windows Firewall prompt (issue #40): the
 /// user should allow access on Private networks, or a phone on the LAN cannot
@@ -224,6 +241,23 @@ fn display_url(bound: &BoundAddr) -> String {
     }
 }
 
+/// What the window last observed from the Host's control face (issue #84): the
+/// Approval state and the pending Pairing requests. One poll on the background
+/// runtime fills one snapshot and notifies the entity only when it changes, so
+/// the Devices screen (#49) extends this same snapshot with connected Devices
+/// instead of adding a second observation mechanism.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObservedState {
+    /// Whether the Host requires Approval for a new Device while no password is
+    /// set, as the control face reports it. A fresh Host run starts with
+    /// Approval on; the value is in-memory only and survives Stop.
+    pub approval_required: bool,
+    /// The pending Pairing requests, in the order the control face reports
+    /// them (issue #78). Empty while the Host is stopped: `Host::stop` clears
+    /// the run's Pairing requests (issue #58).
+    pub pending_pairing_requests: Vec<PendingPairingRequest>,
+}
+
 /// The Host window's shell: a title bar across the top, the sidebar on the
 /// left, and the main area beside it.
 pub struct Shell {
@@ -254,6 +288,9 @@ pub struct Shell {
     /// Whether a password is currently set, read from the control face's
     /// `password_required` (issue #60).
     password_set: bool,
+    /// The control-face state the security summary line and the Approval
+    /// Toggle show, filled by the observation poll (issue #84).
+    observed: ObservedState,
     /// The Pairing Token the QR carries (issue #61), cached from the control
     /// face when the shell loads and on Start, set-password and Regenerate.
     /// `None` while no password is set, after a Stop, or after a password is
@@ -298,6 +335,10 @@ impl Shell {
                     .or_else(|| default_adapter(&adapters).map(|selection| selection.adapter));
                 let url = selected.as_ref().and_then(|adapter| host.url_for(adapter));
                 let password_set = host.password_required();
+                // The observed Approval state, seeded here so the security
+                // summary never renders a stale default; the poll below keeps
+                // the snapshot in step from its first round (issue #84).
+                let approval_required = host.approval_required();
                 // The Pairing Token only exists while a password is set
                 // (issue #58); a fresh run starts without one until it is set
                 // or regenerated (issue #61).
@@ -313,9 +354,18 @@ impl Shell {
                     url,
                     password_set,
                     pairing_token,
+                    approval_required,
                 )
             };
-            let (adapters, selected, preferred_port, url, password_set, pairing_token) = loaded;
+            let (
+                adapters,
+                selected,
+                preferred_port,
+                url,
+                password_set,
+                pairing_token,
+                approval_required,
+            ) = loaded;
             let _ = this.update(cx, |this, cx| {
                 this.adapters = adapters;
                 this.selected_adapter = selected;
@@ -325,9 +375,42 @@ impl Shell {
                 this.preferred_port = preferred_port;
                 this.port_input = preferred_port.to_string();
                 this.password_set = password_set;
+                this.observed.approval_required = approval_required;
                 this.pairing_token = pairing_token;
                 cx.notify();
             });
+        })
+        .detach();
+
+        // One poll, one snapshot, one notification path (issue #84): the loop
+        // reads the control face under the existing lock every
+        // OBSERVATION_INTERVAL and stores the snapshot only when it differs,
+        // so the security summary line and the Approval Toggle follow what the
+        // Host reports rather than an optimistic guess. It runs whether the
+        // Host is running or stopped: while stopped the control face reports
+        // the Approval value and an empty pending list.
+        let observing_host = Arc::clone(&host);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(OBSERVATION_INTERVAL).await;
+            let observed = {
+                let host = observing_host.lock().await;
+                ObservedState {
+                    approval_required: host.approval_required(),
+                    pending_pairing_requests: host.pending_pairing_requests(),
+                }
+            };
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.observed != observed {
+                        this.observed = observed;
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
         })
         .detach();
 
@@ -346,6 +429,7 @@ impl Shell {
             port_error: None,
             port_focus: cx.focus_handle(),
             password_set: false,
+            observed: ObservedState::default(),
             pairing_token: None,
             password_flow: PasswordFlow::Idle,
             password_enter: String::new(),
@@ -370,6 +454,25 @@ impl Shell {
     /// payload and module matrix, or `None` while the Host is stopped.
     pub fn rendered_qr(&self) -> Option<&qr::QrEncoding> {
         self.rendered_qr.as_ref()
+    }
+
+    /// The observed control-face state the security summary line and the
+    /// Approval Toggle show (issue #84): the snapshot the observation poll
+    /// last read from the control face.
+    pub fn observed(&self) -> &ObservedState {
+        &self.observed
+    }
+
+    /// Whether the Host currently requires Approval, as the observation poll
+    /// last read from the control face (issue #84).
+    pub fn approval_required(&self) -> bool {
+        self.observed.approval_required
+    }
+
+    /// The pending Pairing requests the observation poll last read from the
+    /// control face (issue #84): empty while the Host is stopped.
+    pub fn pending_pairing_requests(&self) -> &[PendingPairingRequest] {
+        &self.observed.pending_pairing_requests
     }
 
     /// The adapter the Connection screen currently selects, once the Host's
@@ -484,8 +587,12 @@ impl Shell {
         self.connection_url = None;
         self.firewall_tip_visible = false;
         // Stop clears the run's Pairing Token host-side (issue #58), so the QR
-        // must not keep showing a stale one (issue #61).
+        // must not keep showing a stale one (issue #61), and the run's pending
+        // Pairing requests clear with it (issue #84); the Approval on/off
+        // value is not cleared — the control face keeps it in memory across
+        // runs.
         self.pairing_token = None;
+        self.observed.pending_pairing_requests = Vec::new();
         cx.notify();
 
         let host = Arc::clone(&self.host);
@@ -495,6 +602,7 @@ impl Shell {
                 this.server = ServerState::Stopped;
                 this.connection_url = None;
                 this.pairing_token = None;
+                this.observed.pending_pairing_requests = Vec::new();
                 cx.notify();
             });
         })
@@ -718,13 +826,28 @@ impl Shell {
         .detach();
     }
 
+    /// Flips the Approval requirement through the control face's
+    /// `set_approval_required` (issue #84). Deliberately no optimistic flip:
+    /// the security summary line and the Toggle follow on the next observation
+    /// round-trip, which keeps a single notification path for the observed
+    /// state. In-memory only; persisting the toggle arrives with #7's store.
+    fn toggle_approval(&mut self, cx: &mut Context<Self>) {
+        let host = Arc::clone(&self.host);
+        let required = !self.observed.approval_required;
+        cx.spawn(async move |_this, _cx| {
+            host.lock().await.set_approval_required(required);
+        })
+        .detach();
+    }
+
     /// A dropdown label for `adapter`: its friendly name and IPv4 address.
     fn adapter_label(adapter: &NetworkAdapter) -> SharedString {
         SharedString::from(format!("{} ({})", adapter.name, adapter.ipv4))
     }
 
     /// The sidebar's server block: status pill, URL field, Start/Stop button
-    /// and the security summary (docs/design/README.md).
+    /// and the security summary line with its Approval Toggle (docs/design/README.md),
+    /// reflecting the observed control-face state (issue #84).
     fn render_server_block(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.server.is_running();
         let stopping = matches!(self.server, ServerState::Stopping);
@@ -735,6 +858,11 @@ impl Shell {
             ("Stopped", Tone::Neutral)
         };
         let url = self.server.url().unwrap_or("Not running");
+        let summary = if self.observed.approval_required {
+            SECURITY_SUMMARY_ON
+        } else {
+            SECURITY_SUMMARY_OFF
+        };
 
         let button = if running || stopping {
             Button::new("server-toggle")
@@ -775,9 +903,23 @@ impl Shell {
             )
             .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(rgba(colors::TEXT_MUTED))
-                    .child(SECURITY_SUMMARY),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("security-summary")
+                            .test_support()
+                            .aria_label(SharedString::from(summary))
+                            .text_size(px(12.))
+                            .text_color(rgba(colors::TEXT_MUTED))
+                            .child(SharedString::from(summary)),
+                    )
+                    .child(
+                        widgets::toggle("approval-toggle", self.observed.approval_required)
+                            .test_support()
+                            .on_click(cx.listener(|this, _, _window, cx| this.toggle_approval(cx))),
+                    ),
             )
     }
 
@@ -1545,7 +1687,7 @@ fn stop_host_on_quit(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>, host: 
 mod tests {
     use super::*;
     use gpui_kit::base::Root;
-    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
     use gpui_kit::TestAppContext;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -1632,11 +1774,132 @@ mod tests {
         (shell, host)
     }
 
+    /// Opens the shell around a Host with a fixed adapter list in a temporary
+    /// app-data folder, and also returns the Host so a test can read the
+    /// control face the observation poll fills (issue #84).
+    fn open_shell_window_with_host(cx: &mut TestAppContext) -> (TestShell, SharedHost) {
+        let runtime = Arc::new(test_runtime());
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let adapters = adapters(&[(1, "Ethernet", "192.168.1.5")]);
+        let host: SharedHost = Arc::new(Mutex::new(Host::with_app_data(
+            runtime.handle().clone(),
+            app_data.path(),
+            move || Ok(adapters.clone()),
+        )));
+        let shell = open_shell_window_for(cx, Arc::clone(&host), runtime, Some(app_data));
+        (shell, host)
+    }
+
     /// Reads the Host's `password_required` state (what `GET /api/host` reports)
     /// off its own runtime, for a non-async test thread (issue #60).
     fn password_required(runtime: &tokio::runtime::Runtime, host: &SharedHost) -> bool {
         let host = Arc::clone(host);
         runtime.block_on(async move { host.lock().await.password_required() })
+    }
+
+    /// Reads the Host's `approval_required` state (what `GET /api/host`
+    /// reports) off its own runtime, for a non-async test thread (issue #84).
+    fn approval_required(runtime: &tokio::runtime::Runtime, host: &SharedHost) -> bool {
+        let host = Arc::clone(host);
+        runtime.block_on(async move { host.lock().await.approval_required() })
+    }
+
+    /// Reads `approval_required` the way a Web Client sees it: `GET /api/host`
+    /// against the running Host (docs/host-api.md §4.1), off its own runtime.
+    fn http_approval_required(runtime: &tokio::runtime::Runtime, url: &str) -> bool {
+        let client = reqwest::Client::builder()
+            .build()
+            .expect("an HTTP client should build");
+        runtime.block_on(async {
+            let response = client
+                .get(format!("{url}/api/host"))
+                .send()
+                .await
+                .expect("GET /api/host reaches the Host");
+            response
+                .json::<serde_json::Value>()
+                .await
+                .expect("the response body is JSON (docs/host-api.md)")
+        })["approval_required"]
+            .as_bool()
+            .expect("GET /api/host reports approval_required (docs/host-api.md §4.1)")
+    }
+
+    /// The Web Client's User-Agent, so the Host names the Pairing request's
+    /// browser from the browser family (docs/spec.md, "Device names"); copied
+    /// from the Host core's test harness.
+    const WEB_CLIENT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+         AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    /// The response of a Web Client `POST /api/pair`: the status, the JSON body
+    /// and the `Set-Cookie` header, if any (docs/host-api.md §4.2).
+    struct PairResponse {
+        status: u16,
+        body: serde_json::Value,
+        cookie: Option<String>,
+    }
+
+    /// POSTs a Web Client Pairing request to the running Host, off its own
+    /// runtime (issue #84).
+    fn post_pair(runtime: &tokio::runtime::Runtime, url: &str) -> PairResponse {
+        let client = reqwest::Client::builder()
+            .user_agent(WEB_CLIENT_USER_AGENT)
+            .build()
+            .expect("a Web-Client-shaped HTTP client should build");
+        runtime.block_on(async {
+            let response = client
+                .post(format!("{url}/api/pair"))
+                .json(&serde_json::json!({ "client": "web" }))
+                .send()
+                .await
+                .expect("POST /api/pair reaches the Host");
+            let status = response.status().as_u16();
+            let cookie = response
+                .headers()
+                .get(reqwest::header::SET_COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let body = response
+                .json::<serde_json::Value>()
+                .await
+                .expect("the response body is JSON (docs/host-api.md)");
+            PairResponse {
+                status,
+                body,
+                cookie,
+            }
+        })
+    }
+
+    /// Clicks the sidebar's Approval Toggle through its id (issue #84).
+    fn click_approval_toggle(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("approval-toggle", cx);
+        })
+        .unwrap();
+    }
+
+    /// Clicks the sidebar's Start/Stop button through its id.
+    fn click_server_toggle(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+    }
+
+    /// Lets `rounds` observation polls pass on the GPUI test clock. The
+    /// observation loop's virtual timer only fires when the test clock moves,
+    /// so a "never shows up" assertion advances the clock past poll rounds
+    /// instead of sleeping in real time (issue #84).
+    async fn past_poll_rounds(cx: &mut TestAppContext, rounds: u32) {
+        for _ in 0..rounds {
+            cx.executor()
+                .timer(OBSERVATION_INTERVAL + Duration::from_millis(50))
+                .await;
+            cx.run_until_parked();
+        }
     }
 
     /// A fixed adapter list, in the given (index, name, IPv4) order.
@@ -3870,5 +4133,295 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// The sidebar's security summary line reads the observed Approval state
+    /// (issue #84): a fresh Host starts with Approval on, and a flip moves the
+    /// line and the Toggle together on the next observation round-trip. The
+    /// Toggle's on/off state is assertable headlessly in both states. The
+    /// observation loop runs on the GPUI test clock, so the waits advance the
+    /// clock (`wait_for`) instead of sleeping in real time.
+    #[gpui_kit::test]
+    async fn the_security_summary_shows_the_observed_approval_state(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, _host) = open_shell_window_with_host(cx);
+        let TestShell { window, .. } = shell_under_test;
+
+        // A fresh Host: Approval on, so the line and the Toggle say so.
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.find("security-summary").label() == Some(SECURITY_SUMMARY_ON)
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("approval-toggle").checked(),
+                Some(true),
+                "with Approval on the Toggle shows on"
+            );
+        })
+        .unwrap();
+
+        // One flip: the line and the Toggle follow on the next poll round.
+        click_approval_toggle(cx, window);
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.find("security-summary").label() == Some(SECURITY_SUMMARY_OFF)
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("approval-toggle").checked(),
+                Some(false),
+                "with Approval off the Toggle shows off"
+            );
+        })
+        .unwrap();
+
+        // And back: a second flip restores Approval on.
+        click_approval_toggle(cx, window);
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.find("security-summary").label() == Some(SECURITY_SUMMARY_ON)
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("approval-toggle").checked(),
+                Some(true),
+                "a second flip shows the Toggle on again"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Flipping the Approval Toggle changes `approval_required` on the control
+    /// face, and `GET /api/host` — the Web Client's view of the network face —
+    /// reports the same value; flipping it back restores Approval on on every
+    /// face (issue #84).
+    #[gpui_kit::test]
+    async fn toggling_approval_flips_the_control_face_and_the_http_face_agrees(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, host) = open_shell_window_with_host(cx);
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+            _app_data,
+        } = shell_under_test;
+
+        // Start, so the network face has a URL to answer on.
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| state.is_running());
+        let url = cx.read(|cx| {
+            shell
+                .read(cx)
+                .server_state()
+                .url()
+                .expect("the running Host reports its URL")
+                .to_string()
+        });
+
+        // A fresh Host starts with Approval on: both faces agree.
+        assert!(approval_required(&_runtime, &host));
+        assert!(http_approval_required(&_runtime, &url));
+
+        // One flip: the security summary follows on the next observation
+        // round-trip, and the control face and the HTTP face report it off.
+        click_approval_toggle(cx, window);
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.find("security-summary").label() == Some(SECURITY_SUMMARY_OFF)
+        })
+        .await;
+        assert!(!approval_required(&_runtime, &host));
+        assert!(!http_approval_required(&_runtime, &url));
+
+        // And back: a second flip restores Approval on on every face.
+        click_approval_toggle(cx, window);
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.find("security-summary").label() == Some(SECURITY_SUMMARY_ON)
+        })
+        .await;
+        assert!(approval_required(&_runtime, &host));
+        assert!(http_approval_required(&_runtime, &url));
+    }
+
+    /// With Approval on, a Web Client `POST /api/pair` against the running Host
+    /// is held and observed: the Shell's pending list carries the request's
+    /// browser family, remote address and `asked_ms` — the control face's own
+    /// timestamp, not a window guess (issue #84).
+    #[gpui_kit::test]
+    async fn an_approval_on_pair_request_appears_in_the_observed_pending_list(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, host) = open_shell_window_with_host(cx);
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+            _app_data,
+        } = shell_under_test;
+
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| state.is_running());
+        let url = cx.read(|cx| {
+            shell
+                .read(cx)
+                .server_state()
+                .url()
+                .expect("the running Host reports its URL")
+                .to_string()
+        });
+
+        // The Host holds the request and reports 202 pending_approval with its
+        // id (docs/host-api.md §4.2).
+        let pair = post_pair(&_runtime, &url);
+        assert_eq!(pair.status, 202, "Approval is on, so the pair is held");
+        assert_eq!(pair.body["status"], "pending_approval");
+        let request_id = pair.body["pairing_request_id"]
+            .as_str()
+            .expect("the pending Pairing request carries its id")
+            .to_string();
+
+        // The observation poll carries it into the Shell's pending list within
+        // the poll interval.
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            shell.read(cx).pending_pairing_requests().len() == 1
+        })
+        .await;
+
+        let observed = cx.read(|cx| shell.read(cx).pending_pairing_requests()[0].clone());
+        assert_eq!(observed.pairing_request_id, request_id);
+        assert_eq!(
+            observed.browser, "Chrome",
+            "the Web Client's browser family"
+        );
+        assert!(
+            observed.remote_addr.starts_with("127.0.0.1:"),
+            "the request came from loopback: {}",
+            observed.remote_addr
+        );
+
+        // `asked_ms` is the control face's own timestamp for the held request.
+        let control_asked_ms = {
+            let host = Arc::clone(&host);
+            _runtime
+                .block_on(async move { host.lock().await.pending_pairing_requests()[0].asked_ms })
+        };
+        assert_eq!(observed.asked_ms, control_asked_ms);
+    }
+
+    /// With Approval off, a Pairing request is admitted directly: the Host
+    /// answers 200 approved with a session cookie, and the request never shows
+    /// up in the observed pending list (issue #84).
+    #[gpui_kit::test]
+    async fn with_approval_off_a_pair_is_admitted_and_never_observed_pending(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, host) = open_shell_window_with_host(cx);
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+            _app_data,
+        } = shell_under_test;
+
+        // The first observation lands (Approval defaults on); one flip turns it
+        // off through the window.
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.find("security-summary").label() == Some(SECURITY_SUMMARY_ON)
+        })
+        .await;
+        click_approval_toggle(cx, window);
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.find("security-summary").label() == Some(SECURITY_SUMMARY_OFF)
+        })
+        .await;
+        assert!(!approval_required(&_runtime, &host));
+
+        // Start, then pair as a Web Client: admitted at once.
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| state.is_running());
+        let url = cx.read(|cx| {
+            shell
+                .read(cx)
+                .server_state()
+                .url()
+                .expect("the running Host reports its URL")
+                .to_string()
+        });
+
+        let pair = post_pair(&_runtime, &url);
+        assert_eq!(pair.status, 200, "Approval is off, so the pair is admitted");
+        assert_eq!(pair.body["status"], "approved");
+        assert!(
+            pair.cookie.is_some(),
+            "an admitted pair sets a session cookie"
+        );
+
+        // It never enters the observed pending list, across poll rounds.
+        past_poll_rounds(cx, 3).await;
+        assert!(
+            cx.read(|cx| shell.read(cx).pending_pairing_requests().is_empty()),
+            "an admitted pair must never show up in the observed pending list"
+        );
+    }
+
+    /// After Stop, the observed pending list is empty — immediately, and on the
+    /// poll rounds that keep running against the stopped Host (issue #84).
+    #[gpui_kit::test]
+    async fn stopping_clears_the_observed_pending_list(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, _host) = open_shell_window_with_host(cx);
+        let TestShell {
+            window,
+            shell,
+            _runtime,
+            _app_data,
+        } = shell_under_test;
+
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| state.is_running());
+        let url = cx.read(|cx| {
+            shell
+                .read(cx)
+                .server_state()
+                .url()
+                .expect("the running Host reports its URL")
+                .to_string()
+        });
+
+        // Hold one Pairing request on the Approval path, and observe it.
+        let pair = post_pair(&_runtime, &url);
+        assert_eq!(pair.status, 202, "Approval is on, so the pair is held");
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            !shell.read(cx).pending_pairing_requests().is_empty()
+        })
+        .await;
+
+        // Stop: the run's Pairing requests clear with the Host's run.
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Stopped));
+        assert!(
+            cx.read(|cx| shell.read(cx).pending_pairing_requests().is_empty()),
+            "Stop clears the observed pending list"
+        );
+
+        // And they stay empty while the poll keeps running against the stopped
+        // Host.
+        past_poll_rounds(cx, 2).await;
+        assert!(
+            cx.read(|cx| shell.read(cx).pending_pairing_requests().is_empty()),
+            "the poll must not bring a cleared request back"
+        );
     }
 }

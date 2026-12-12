@@ -1,6 +1,6 @@
 //! Sidebar and Connection atoms from the design's component inventory, drawn
 //! with the color tokens in `docs/design/tokens.json`: `StatusPill`, `NavItem`,
-//! `InlineBanner`, `TextField` and `Dropdown`.
+//! `InlineBanner`, `TextField`, `Dropdown` and `Toggle`.
 //!
 //! These are small, dependency-free building blocks for the shell, not a theme
 //! system. Each takes an id and an accessible label so headless tests can find
@@ -10,7 +10,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     div, px, rgba, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Toggled,
 };
 
 use crate::colors;
@@ -166,6 +166,42 @@ pub fn dropdown_option(id: SharedString, label: SharedString, selected: bool) ->
     } else {
         option
     }
+}
+
+/// A `Toggle` (docs/design/README.md, component inventory: "state: on, off"):
+/// a pill-shaped track with a knob, accent-filled when on and raised/muted
+/// when off, per the design tokens. `on` is exposed as the accessible label
+/// ("Approval on"/"Approval off") and as `aria-toggled`, so a headless test
+/// asserts the state through the snapshot's `checked()`. The owner adds
+/// `.test_support()` and a click handler; this atom stays presentational.
+pub fn toggle(id: &'static str, on: bool) -> Stateful<Div> {
+    let (track, knob, border) = if on {
+        (colors::ACCENT, colors::TEXT_PRIMARY, colors::ACCENT)
+    } else {
+        (colors::RAISED, colors::TEXT_MUTED, colors::BORDER)
+    };
+    div()
+        .id(id)
+        .aria_label(if on { "Approval on" } else { "Approval off" })
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .w(px(34.))
+        .h(px(18.))
+        .px(px(2.))
+        .rounded_full()
+        .bg(rgba(track))
+        .border_1()
+        .border_color(rgba(border))
+        .child(
+            div()
+                .w(px(14.))
+                .h(px(14.))
+                .rounded_full()
+                .bg(rgba(knob))
+                .ml(if on { px(16.) } else { px(0.) }),
+        )
 }
 
 /// A warning `InlineBanner`, used for the plain-HTTP notice pinned to the

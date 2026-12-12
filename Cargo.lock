@@ -3536,7 +3536,9 @@ dependencies = [
  "gpui-kit",
  "host-core",
  "qrcode",
+ "reqwest",
  "rfd",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
