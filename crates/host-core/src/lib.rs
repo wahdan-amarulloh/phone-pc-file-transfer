@@ -157,7 +157,10 @@ pub enum DeviceActionError {
     /// The `device_id` does not match a Device the Host knows.
     NotFound,
     /// The Device was found, but persisting the change to the Companion
-    /// Device store failed; nothing was saved (issue #95).
+    /// Device store failed; NOTHING changed — disk-first (issue #95), the
+    /// registry and the store file are both exactly as they were, so the
+    /// Device stays connected (or named as before) and its Device Token still
+    /// admits. The caller retries the same action.
     StoreSave,
 }
 

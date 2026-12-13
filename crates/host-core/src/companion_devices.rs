@@ -121,8 +121,10 @@ impl CompanionDeviceStore {
     /// Deletes the record with `device_id` and persists the set atomically
     /// BEFORE the deletion lands in memory (issue #95, docs/host-api.md §3
     /// "Revocation"): a failed write leaves both the file and the in-memory
-    /// set untouched, so a revoked Device Token stays valid until the Host
-    /// actually saved its deletion. Returns whether a record was removed.
+    /// set untouched, and the caller — disk-first in `api::revoke_device` —
+    /// answers `StoreSave` without mutating the registry either, so the
+    /// Device and its token stay fully intact until the Host actually saved
+    /// the deletion. Returns whether a record was removed.
     pub(crate) fn remove(&mut self, device_id: &str) -> std::io::Result<bool> {
         if !self
             .devices
@@ -149,7 +151,10 @@ impl CompanionDeviceStore {
     /// rename rule): the reported `identity` and the `token_hash` are kept, so
     /// a later pair with the same identity still matches and the stored token
     /// survives. A failed write leaves both the file and the in-memory set
-    /// untouched. Returns whether a record was renamed.
+    /// untouched, and the caller — disk-first in `api::rename_device` —
+    /// answers `StoreSave` without mutating the registry either, so the old
+    /// display name stands everywhere until the Host actually saved. Returns
+    /// whether a record was renamed.
     pub(crate) fn rename(&mut self, device_id: &str, display_name: &str) -> std::io::Result<bool> {
         let Some(index) = self
             .devices

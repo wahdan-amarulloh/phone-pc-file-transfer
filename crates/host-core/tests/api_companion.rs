@@ -2078,6 +2078,142 @@ async fn revoking_keeps_the_error_surface_and_an_approval_off_repair_mints_fresh
     host.stop().await;
 }
 
+/// A failed store save on revoke leaves everything untouched (issue #95): the
+/// control face answers `DeviceActionError::StoreSave` with the Device and its
+/// Session still present, and the old Device Token STILL opens a Session —
+/// 200, not 401 — because nothing half-applied: the registry keeps the Device
+/// and the store file keeps the token's hash, so a Start cannot resurrect a
+/// "revoked" Device. Mirrors the pairing path's squat test above.
+#[tokio::test]
+async fn a_failed_store_save_on_revoke_leaves_the_device_and_its_token_intact() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_approval_required(false);
+
+    let paired = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let token = paired["device_token"]
+        .as_str()
+        .expect("the pair mints a Device Token")
+        .to_string();
+    let device_id = paired["device"]["device_id"]
+        .as_str()
+        .expect("the pair carries a device_id")
+        .to_string();
+
+    // Squat a directory on the store's path: the pair already wrote the file,
+    // so replace it, and the atomic save's rename over the target then fails
+    // on every OS, deterministically. The store's in-memory set is untouched
+    // by the squat, so the token's hash is still known in this run.
+    std::fs::remove_file(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the store file can be removed for the squat");
+    std::fs::create_dir(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the store path can be squatted with a directory");
+
+    assert_eq!(
+        host.revoke_device(&device_id),
+        Err(DeviceActionError::StoreSave),
+        "a failed store save is StoreSave, not success"
+    );
+    assert!(
+        host.connected_devices()
+            .iter()
+            .any(|device| device.device_id == device_id),
+        "the Device is still connected after the failed save"
+    );
+
+    // The old token STILL admits: nothing half-applied.
+    let response = sign_in(&host, host.client(), companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the token stays valid while the revoke is not saved"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["device"]["device_id"], device_id, "{body}");
+
+    // Undo the squat so the TempDir can be cleaned up.
+    std::fs::remove_dir(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the squatted directory can be removed");
+
+    host.stop().await;
+}
+
+/// A failed store save on rename leaves everything untouched (issue #95): the
+/// control face answers `DeviceActionError::StoreSave`, the registry keeps the
+/// old display name, and the store file keeps the old one too — the token
+/// still signs in under the old name, so nothing half-applied.
+#[tokio::test]
+async fn a_failed_store_save_on_rename_leaves_the_device_and_its_name_intact() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_approval_required(false);
+
+    let paired = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let token = paired["device_token"]
+        .as_str()
+        .expect("the pair mints a Device Token")
+        .to_string();
+    let device_id = paired["device"]["device_id"]
+        .as_str()
+        .expect("the pair carries a device_id")
+        .to_string();
+
+    // Squat a directory on the store's path: the pair already wrote the file,
+    // so replace it, and the atomic save's rename over the target then fails
+    // on every OS, deterministically. The store's in-memory set is untouched
+    // by the squat, so the token's hash is still known in this run.
+    std::fs::remove_file(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the store file can be removed for the squat");
+    std::fs::create_dir(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the store path can be squatted with a directory");
+
+    assert_eq!(
+        host.rename_device(&device_id, "Study phone"),
+        Err(DeviceActionError::StoreSave),
+        "a failed store save is StoreSave, not success"
+    );
+    assert_eq!(
+        host.connected_devices()[0].display_name,
+        "Pixel 6a",
+        "the registry keeps the old display name after the failed save"
+    );
+
+    // The token still signs in, still under the old name.
+    let response = sign_in(&host, host.client(), companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the token stays valid while the rename is not saved"
+    );
+    let body = body_json(response).await;
+    assert_eq!(
+        body["device"]["display_name"], "Pixel 6a",
+        "the sign-in reports the old name after the failed save: {body}"
+    );
+
+    // Undo the squat so the TempDir can be cleaned up.
+    std::fs::remove_dir(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the squatted directory can be removed");
+
+    host.stop().await;
+}
+
 /// Renaming a Companion Device updates the persisted store record and saves it
 /// (issue #95, §4.2's rename rule), keeping the reported `identity` and
 /// `token_hash` untouched. The new `display_name` is what a later

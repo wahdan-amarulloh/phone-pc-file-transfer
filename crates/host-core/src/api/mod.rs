@@ -182,24 +182,36 @@ pub(crate) fn transfers(state: &SharedRegistry) -> Vec<TransferRecord> {
 /// A Companion Device's persisted store record is renamed with it (issue #95,
 /// §4.2's rename rule), keeping the reported `identity` and `token_hash`
 /// untouched; a save failure is `DeviceActionError::StoreSave`.
+///
+/// Disk-first, mirroring the Pairing path: the store is persisted BEFORE the
+/// registry is mutated, so a failed save leaves both the registry and the
+/// store file exactly as they were — the Device and its name unchanged, and
+/// the token still admitting. Nothing is half-applied.
 pub(crate) fn rename_device(
     state: &SharedRegistry,
     companion_devices: &SharedCompanionDevices,
     device_id: &str,
     display_name: &str,
 ) -> Result<(), DeviceActionError> {
-    registry::lock(state).rename_device(device_id, display_name)?;
-    // The store is the rename's durable half (issue #95): the registry holds
-    // only the run's records. A Companion Device record is renamed on disk
-    // too; a Web Client Device has no store record (the spec persists known
-    // Companion App Devices only), so no record renamed is the normal path.
+    // Read-only existence check: `NotFound` for an unknown or already-revoked
+    // id, exactly as #79 pinned it — no registry mutation yet.
+    if registry::lock(state).device(device_id).is_none() {
+        return Err(DeviceActionError::NotFound);
+    }
+    // Persist first (the store is the rename's durable half, issue #95): the
+    // registry holds only the run's records. A Companion Device record is
+    // renamed on disk too; a Web Client Device has no store record (the spec
+    // persists known Companion App Devices only), so no record renamed is the
+    // normal path. A failed save leaves the store file untouched and the
+    // registry un-mutated below.
     companion_devices::lock(companion_devices)
         .rename(device_id, display_name)
-        .map(|_renamed| ())
         .map_err(|error| {
             eprintln!("saving the Companion Device store failed: {error}");
             DeviceActionError::StoreSave
-        })
+        })?;
+    // The save succeeded: only now does the registry change.
+    registry::lock(state).rename_device(device_id, display_name)
 }
 
 /// Revokes a Device by id (issue #79): ends its Session and drops the record.
@@ -207,23 +219,35 @@ pub(crate) fn rename_device(
 /// hash — is deleted and the store saved atomically (issue #95, docs/host-api.md
 /// §3 "Revocation"), so the Device Token stops admitting on the next Start as
 /// well; a save failure is `DeviceActionError::StoreSave`.
+///
+/// Disk-first, mirroring the Pairing path: the store is persisted BEFORE the
+/// registry is mutated, so a failed save leaves the registry and the store
+/// exactly as they were — the Device stays, the Session lives on, and the
+/// token still admits. Re-seeding on Start can never resurrect a "revoked"
+/// Device because a revoke is only reported after its deletion was saved.
 pub(crate) fn revoke_device(
     state: &SharedRegistry,
     companion_devices: &SharedCompanionDevices,
     device_id: &str,
 ) -> Result<(), DeviceActionError> {
-    registry::lock(state).revoke_device(device_id)?;
-    // The store is the token's source of truth (issue #94): only deleting the
-    // persisted record kills the token for good. `false` here is a Web Client
-    // Device or a Companion Device never persisted — nothing to delete, which
-    // is success.
+    // Read-only existence check: `NotFound` for an unknown or already-revoked
+    // id, exactly as #79 pinned it — no registry mutation yet.
+    if registry::lock(state).device(device_id).is_none() {
+        return Err(DeviceActionError::NotFound);
+    }
+    // Persist first (issue #94: only deleting the persisted record kills the
+    // token for good). `false` here is a Web Client Device or a Companion
+    // Device never persisted — nothing to delete, which is success. A genuine
+    // save failure answers `StoreSave` with the registry un-mutated below.
     companion_devices::lock(companion_devices)
         .remove(device_id)
-        .map(|_removed| ())
         .map_err(|error| {
             eprintln!("saving the Companion Device store failed: {error}");
             DeviceActionError::StoreSave
-        })
+        })?;
+    // The save succeeded (or there was nothing to delete): only now does the
+    // registry change — the Session ends and the Device record drops.
+    registry::lock(state).revoke_device(device_id)
 }
 
 /// The Web Client page served at `GET /` (issue #47).
