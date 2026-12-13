@@ -11,6 +11,7 @@ Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, 
 - Resume uses one rule in both directions: the receiver reports bytes held, the sender continues. A Transfer succeeds only on a size match.
 - Canonicalize every path. Refuse anything that resolves outside a Shared Folder, including through symlinks or junctions.
 - Pin GPUI-related dependencies to exact versions and commit `Cargo.lock`.
+- GPUI API lookups: read `docs/gpui-api-notes.md` before grepping the cargo registry; it caches verified builder and test-harness facts with source paths.
 
 ## Testing
 
@@ -22,6 +23,7 @@ Read `CONTEXT.md` first and use its terms exactly (Host, Device, Companion App, 
 ## Guardrails
 
 - `just check` runs fmt, clippy and tests. The pre-commit hook and CI (`.github/workflows/ci.yml`) both run it; enable the hook once per clone with `git config core.hooksPath .githooks`. Without `just` the hook runs the same cargo checks directly.
+- A concurrent process (automation or a sibling session) can commit or revert this repo mid-run: before committing, re-verify your edits are still in the worktree (`git status --porcelain` on your paths); if a hook failure reports "no changes added" after its checks passed, they were reverted — re-check before re-staging.
 
 ## Not decided yet
 
