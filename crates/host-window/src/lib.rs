@@ -609,17 +609,16 @@ impl Shell {
                             observed.connection_url = connection_url;
                         }
                         if this.observed != observed {
-                            // The two fields' texts are the user's drafts:
-                            // re-seed each only when the value it edits actually
-                            // changed, so a draft below 1 (the error case)
-                            // survives the other snapshot changes (issue #102).
+                            // The concurrency field's text is the user's draft:
+                            // re-seed it only when the value it edits actually
+                            // changed, so an invalid draft survives the other
+                            // snapshot changes (issue #102). The port draft
+                            // guards the same way inside `seed_port`.
                             if this.observed.concurrency != observed.concurrency {
                                 this.concurrency_input = observed.concurrency.to_string();
                                 this.concurrency_error = None;
                             }
-                            if this.observed.preferred_port != observed.preferred_port {
-                                this.connection.seed_port(observed.preferred_port);
-                            }
+                            this.connection.seed_port(observed.preferred_port);
                             this.observed = observed;
                             cx.notify();
                         }
@@ -712,7 +711,7 @@ impl Shell {
 
         let host = Arc::clone(&self.host);
         let selected = self.observed.selected_adapter.clone();
-        let preferred_port = self.preferred_port_for_start();
+        let preferred_port = self.connection.pending_port(self.observed.preferred_port);
         cx.spawn(async move |this, cx| {
             let (started, show_firewall_tip) = {
                 let mut host = host.lock().await;
@@ -751,6 +750,17 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Asks the observation loop to re-read the adapter values (`adapters`,
+    /// `selected_adapter`, `connection_url`) on its next round instead of
+    /// waiting out [`ADAPTER_OBSERVATION_ROUNDS`] (issue #102): the events
+    /// that can change them call this, so the Connection card never shows a
+    /// stale list, port or URL after the user acts. The loop clears the flag
+    /// when it honours it.
+    fn request_adapter_refresh(&self) {
+        self.adapter_refresh_requested
+            .store(true, Ordering::Relaxed);
     }
 
     /// Records the outcome of `Host::start`: the bound address becomes the
@@ -2111,7 +2121,6 @@ mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::screens::connection::QR_EXPIRY_NOTE;
     use crate::test_support::*;
     use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
     use gpui_kit::TestAppContext;
@@ -3098,232 +3107,6 @@ mod tests {
             assert!(
                 window.find("password-set-action").visible(),
                 "the relaunched card offers Set password"
-            );
-        })
-        .unwrap();
-    }
-
-    /// The Connection screen's QR payload: the address plus the control face's
-    /// current Pairing Token when a password is set, and the address alone when
-    /// no password is set (issue #61). Regenerate swaps the token, so the drawn
-    /// QR re-renders with the new value and the old one dies host-side.
-    #[gpui_kit::test]
-    fn a_password_set_qr_carries_the_pairing_token_and_regenerate_swaps_it(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(gpui_kit::init);
-        cx.executor().allow_parking();
-        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
-        let (shell_under_test, host) = open_shell_window_with_password_store(cx, app_data.path());
-        let TestShell {
-            window,
-            shell,
-            runtime,
-            ..
-        } = shell_under_test;
-
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("nav-connection", cx);
-        })
-        .unwrap();
-        wait_for_connection_loaded(cx, window);
-
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("server-toggle", cx);
-        })
-        .unwrap();
-        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
-        wait_for_window(cx, window, |window, _| {
-            window
-                .try_find("connection-url")
-                .and_then(|url| url.label().map(str::to_string))
-                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
-        });
-
-        // No password yet: the QR is the bare URL, and the token controls are
-        // absent (acceptance: "With no password set ... no Regenerate control
-        // or expiry note shown").
-        let bare_url = cx
-            .update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window
-                    .find("connection-url")
-                    .label()
-                    .expect("the address is shown")
-                    .to_string()
-            })
-            .unwrap();
-        let bare = cx
-            .read(|cx| shell.read(cx).rendered_qr().cloned())
-            .expect("the running Connection screen rendered a QR");
-        assert_eq!(
-            bare.payload(),
-            bare_url,
-            "without a password the QR stays the bare URL"
-        );
-        assert!(
-            !bare.payload().contains("pair_token="),
-            "no token is appended without a password"
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window.try_find("qr-regenerate").is_none(),
-                "no Regenerate control without a password"
-            );
-            assert!(
-                window.try_find("qr-expiry-note").is_none(),
-                "no single-use expiry note without a password"
-            );
-        })
-        .unwrap();
-
-        // Setting a password mints the Pairing Token the QR must carry.
-        set_password_through_the_card(cx, window);
-        let first = runtime_pairing_token(&runtime, &host);
-
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-        })
-        .unwrap();
-        let shown_url = cx
-            .update_window(window, |_, window, _| {
-                window
-                    .find("connection-url")
-                    .label()
-                    .expect("the address is shown")
-                    .to_string()
-            })
-            .unwrap();
-        let password_payload = cx
-            .read(|cx| shell.read(cx).rendered_qr().cloned())
-            .expect("the QR is drawn");
-        assert_eq!(
-            password_payload.payload(),
-            format!("{shown_url}?pair_token={}", first.token),
-            "the QR encodes the address plus the control face's current token"
-        );
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window.find("qr-regenerate").visible(),
-                "a password shows the Regenerate control"
-            );
-            assert_eq!(
-                window.find("qr-expiry-note").label(),
-                Some(QR_EXPIRY_NOTE),
-                "a password shows the single-use expiry note"
-            );
-        })
-        .unwrap();
-
-        let old_payload = password_payload.payload().to_string();
-
-        // Regenerate: the control face mints a new token, invalidating the old
-        // one, and the QR re-renders with it.
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("qr-regenerate", cx);
-        })
-        .unwrap();
-        let probe = shell.clone();
-        let waiting_for = old_payload.clone();
-        wait_for_window(cx, window, move |window, cx| {
-            window.render_frame(cx);
-            probe
-                .read(cx)
-                .rendered_qr()
-                .map(|qr| qr.payload().to_string())
-                != Some(waiting_for.clone())
-        });
-
-        let second = runtime_pairing_token(&runtime, &host);
-        assert_ne!(
-            first.token, second.token,
-            "Regenerate replaces the Pairing Token"
-        );
-        let regenerated = cx
-            .read(|cx| shell.read(cx).rendered_qr().cloned())
-            .expect("Regenerate re-rendered the QR");
-        assert_eq!(
-            regenerated.payload(),
-            format!("{shown_url}?pair_token={}", second.token),
-            "the QR carries the newly regenerated token"
-        );
-        assert_ne!(
-            regenerated.payload(),
-            old_payload,
-            "the old token is no longer in the QR"
-        );
-    }
-
-    /// Without a password the QR stays the bare URL and the token-only controls
-    /// (Regenerate and the single-use expiry note) are not shown (issue #61).
-    #[gpui_kit::test]
-    fn without_a_password_the_qr_stays_bare_and_shows_no_token_controls(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.executor().allow_parking();
-        let TestShell {
-            window,
-            shell,
-            runtime: _runtime,
-            _app_data,
-        } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
-
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("nav-connection", cx);
-        })
-        .unwrap();
-        wait_for_connection_loaded(cx, window);
-
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            window.click("server-toggle", cx);
-        })
-        .unwrap();
-        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
-        wait_for_window(cx, window, |window, _| {
-            window
-                .try_find("connection-url")
-                .and_then(|url| url.label().map(str::to_string))
-                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
-        });
-
-        let shown_url = cx
-            .update_window(window, |_, window, cx| {
-                window.render_frame(cx);
-                window
-                    .find("connection-url")
-                    .label()
-                    .expect("the address is shown")
-                    .to_string()
-            })
-            .unwrap();
-        let rendered = cx
-            .read(|cx| shell.read(cx).rendered_qr().cloned())
-            .expect("the running Connection screen rendered a QR");
-        assert_eq!(
-            rendered.payload(),
-            shown_url,
-            "without a password the QR is the bare URL"
-        );
-        assert!(
-            !rendered.payload().contains("pair_token="),
-            "without a password no token is appended"
-        );
-
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window.try_find("qr-regenerate").is_none(),
-                "no Regenerate control without a password"
-            );
-            assert!(
-                window.try_find("qr-expiry-note").is_none(),
-                "no single-use expiry note without a password"
             );
         })
         .unwrap();

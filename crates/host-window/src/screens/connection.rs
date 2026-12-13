@@ -4,10 +4,11 @@
 //!
 //! The screen owns what it shows and how it validates input. It renders from
 //! the window's snapshot ([`crate::ObservedState`], issue #102) and persists
-//! through the control face; only the port draft (the text the user is typing)
-//! and the error under it live here, re-seeded whenever the observed preferred
-//! port changes. No snapshot value is copied into the screen as a lasting
-//! mirror.
+//! through the control face. The state the user's own actions drive lives
+//! here — the adapter menu's open flag, the port draft (the text the user is
+//! typing), its error and focus, and the QR the last render drew — with the
+//! port draft re-seeded whenever the observed preferred port changes. No
+//! snapshot value is copied into the screen as a lasting mirror.
 
 use crate::colors;
 use crate::qr;
@@ -20,7 +21,6 @@ use gpui_kit::{
     KeyDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// The port field's maximum length, enough for `65535`.
@@ -48,8 +48,7 @@ const QR_NOTE: &str = "Scan with a phone camera to open the address.";
 /// (docs/design/README.md, "Connection": "a QR card with Regenerate and a
 /// single-use expiry note"). It states the Pairing Token's rules from
 /// docs/host-api.md §3 and what Regenerate does (issue #61).
-pub(crate) const QR_EXPIRY_NOTE: &str =
-    "Single-use code. It expires after 2 minutes; Regenerate replaces it.";
+const QR_EXPIRY_NOTE: &str = "Single-use code. It expires after 2 minutes; Regenerate replaces it.";
 
 /// The Regenerate control's label (docs/design/README.md, "Connection").
 const QR_REGENERATE: &str = "Regenerate";
@@ -67,6 +66,9 @@ pub(crate) struct ConnectionScreen {
     /// The port field's text (issue #45): the draft the user is editing,
     /// re-seeded from the observed preferred port whenever that port changes.
     port_input: String,
+    /// The preferred port the draft was last seeded from, so `seed_port`
+    /// re-seeds only when the observed port actually changed (issue #102).
+    seeded_port: u16,
     /// The validation error under the port field, if the draft is not a port.
     port_error: Option<&'static str>,
     /// The port field's focus handle, so its keystrokes land on the draft.
@@ -80,13 +82,14 @@ pub(crate) struct ConnectionScreen {
 }
 
 impl ConnectionScreen {
-    /// Builds the screen with an empty port draft seeded to the default port
+    /// Builds the screen with the port draft seeded to the default port
     /// (issue #45): the observation loop re-seeds it from the control face on
     /// its first round, so the poll is the only refresh path.
     pub(crate) fn new(cx: &mut Context<Shell>) -> Self {
         Self {
             adapter_menu_open: false,
             port_input: DEFAULT_PORT.to_string(),
+            seeded_port: DEFAULT_PORT,
             port_error: None,
             port_focus: cx.focus_handle(),
             rendered_qr: None,
@@ -104,8 +107,71 @@ impl ConnectionScreen {
     /// edits actually changed, so an invalid draft below 1 (the error case)
     /// survives the other snapshot changes.
     pub(crate) fn seed_port(&mut self, preferred_port: u16) {
+        if preferred_port == self.seeded_port {
+            return;
+        }
+        self.seeded_port = preferred_port;
         self.port_input = preferred_port.to_string();
         self.port_error = None;
+    }
+
+    /// The port the draft currently names, if it is a valid one: a `u16`
+    /// above zero. The draft's whole validation rule, shared by the keystroke
+    /// transition, the persistence step and the next Start's bind (issue #45).
+    fn parsed_port(&self) -> Option<u16> {
+        self.port_input.parse::<u16>().ok().filter(|port| *port > 0)
+    }
+
+    /// Applies one keystroke to the port draft: a backspace removes the last
+    /// digit, a digit is appended while the draft is under
+    /// [`PORT_INPUT_MAX_LEN`], and anything else leaves the draft alone — so
+    /// a non-digit never lands in the field and the cap holds at five digits,
+    /// enough for `65535` (issue #45). The error under the field follows the
+    /// edited draft at once: a draft that is not a valid port shows
+    /// [`PORT_ERROR`], a valid one clears it. Returns whether the draft
+    /// changed, so the caller persists and repaints only then.
+    pub(crate) fn edit_port(&mut self, key: &str, key_char: Option<&str>) -> bool {
+        let edited = match (key, key_char) {
+            ("backspace", _) => {
+                self.port_input.pop();
+                true
+            }
+            (_, Some(character))
+                if self.port_input.len() < PORT_INPUT_MAX_LEN
+                    && character
+                        .chars()
+                        .all(|character| character.is_ascii_digit()) =>
+            {
+                self.port_input.push_str(character);
+                true
+            }
+            _ => false,
+        };
+        if edited {
+            self.port_error = if self.parsed_port().is_some() {
+                None
+            } else {
+                Some(PORT_ERROR)
+            };
+        }
+        edited
+    }
+
+    /// The port the next Start binds (issue #45): the draft's port when it is
+    /// a valid one — the click may land before the draft's own persistence
+    /// and observation round — and `fallback`, the snapshot's preferred port,
+    /// otherwise (issue #102).
+    pub(crate) fn pending_port(&self, fallback: u16) -> u16 {
+        self.parsed_port().unwrap_or(fallback)
+    }
+
+    /// Reconciles the draft to the port the control face actually reports
+    /// after a failed save and shows [`PORT_SAVE_ERROR`] (issue #102): the
+    /// field never claims a port the Host does not hold.
+    pub(crate) fn reconcile_port_save(&mut self, preferred_port: u16) {
+        self.seeded_port = preferred_port;
+        self.port_input = preferred_port.to_string();
+        self.port_error = Some(PORT_SAVE_ERROR);
     }
 }
 
@@ -120,17 +186,6 @@ impl Shell {
         }
         self.connection.adapter_menu_open = !self.connection.adapter_menu_open;
         cx.notify();
-    }
-
-    /// Asks the observation loop to re-read the adapter values (`adapters`,
-    /// `selected_adapter`, `connection_url`) on its next round instead of
-    /// waiting out [`ADAPTER_OBSERVATION_ROUNDS`] (issue #102): the events
-    /// that can change them call this, so the Connection card never shows a
-    /// stale list, port or URL after the user acts. The loop clears the flag
-    /// when it honours it.
-    pub(crate) fn request_adapter_refresh(&self) {
-        self.adapter_refresh_requested
-            .store(true, Ordering::Relaxed);
     }
 
     /// Selects an adapter in the picker: it is persisted by the adapter's IPv4
@@ -157,44 +212,28 @@ impl Shell {
         cx.notify();
     }
 
-    /// Applies the port field's text to the preferred port when it is a valid
-    /// port, persisting it through the control face's `set_preferred_port`; an
-    /// invalid draft keeps the last valid port and shows the error. When the
-    /// save fails the draft re-seeds from the port the control face actually
+    /// Persists the port draft through the control face's `set_preferred_port`
+    /// when it names a valid port (issue #45); an invalid draft keeps the last
+    /// valid port and the error the keystroke transition already set. When the
+    /// save fails the screen reconciles to the port the control face actually
     /// reports, so the field never claims a port the Host does not hold
     /// (issue #102).
-    fn apply_port_input(&mut self, cx: &mut Context<Self>) {
-        match self.connection.port_input.parse::<u16>() {
-            Ok(port) if port > 0 => {
-                self.connection.port_error = None;
-                let host = Arc::clone(&self.host);
-                cx.spawn(async move |this, cx| {
-                    let result = host.lock().await.set_preferred_port(Some(port));
-                    if result.is_err() {
-                        let _ = this.update(cx, |this, cx| {
-                            this.connection.seed_port(this.observed.preferred_port);
-                            this.connection.port_error = Some(PORT_SAVE_ERROR);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
+    fn persist_port(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = self.connection.parsed_port() else {
+            return;
+        };
+        let host = Arc::clone(&self.host);
+        cx.spawn(async move |this, cx| {
+            let result = host.lock().await.set_preferred_port(Some(port));
+            if result.is_err() {
+                let _ = this.update(cx, |this, cx| {
+                    this.connection
+                        .reconcile_port_save(this.observed.preferred_port);
+                    cx.notify();
+                });
             }
-            _ => self.connection.port_error = Some(PORT_ERROR),
-        }
-        cx.notify();
-    }
-
-    /// The port Start binds: the draft when it is a valid port (the click may
-    /// land before the draft's own persistence and observation round), the
-    /// snapshot's preferred port otherwise (issue #102).
-    pub(crate) fn preferred_port_for_start(&self) -> u16 {
-        self.connection
-            .port_input
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port > 0)
-            .unwrap_or(self.observed.preferred_port)
+        })
+        .detach();
     }
 
     /// The Connection screen's address text: the selected adapter's URL on the
@@ -296,24 +335,13 @@ impl Shell {
                             if !this.connection.port_focus.is_focused(window) {
                                 return;
                             }
-                            let key = event.keystroke.key.as_str();
-                            if key == "backspace" {
-                                this.connection.port_input.pop();
-                            } else if let Some(character) = event.keystroke.key_char.as_ref() {
-                                if this.connection.port_input.len() < PORT_INPUT_MAX_LEN
-                                    && character
-                                        .chars()
-                                        .all(|character| character.is_ascii_digit())
-                                {
-                                    this.connection.port_input.push_str(character);
-                                } else {
-                                    return;
-                                }
-                            } else {
-                                return;
+                            if this.connection.edit_port(
+                                event.keystroke.key.as_str(),
+                                event.keystroke.key_char.as_deref(),
+                            ) {
+                                this.persist_port(cx);
+                                cx.notify();
                             }
-                            this.apply_port_input(cx);
-                            cx.notify();
                         },
                     )),
             );
@@ -578,6 +606,7 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, TestAppContext};
     use host_core::Host;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use tempfile::TempDir;
     use tokio::sync::Mutex;
@@ -1579,6 +1608,232 @@ mod tests {
                 window.find("adapter-picker").label(),
                 Some("Ethernet (192.168.1.5)"),
                 "deleting the store restores the private-LAN default adapter"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The Connection screen's QR payload: the address plus the control face's
+    /// current Pairing Token when a password is set, and the address alone when
+    /// no password is set (issue #61). Regenerate swaps the token, so the drawn
+    /// QR re-renders with the new value and the old one dies host-side.
+    #[gpui_kit::test]
+    fn a_password_set_qr_carries_the_pairing_token_and_regenerate_swaps_it(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let (shell_under_test, host) = open_shell_window_with_password_store(cx, app_data.path());
+        let TestShell {
+            window,
+            shell,
+            runtime,
+            ..
+        } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_connection_loaded(cx, window);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+
+        // No password yet: the QR is the bare URL, and the token controls are
+        // absent (acceptance: "With no password set ... no Regenerate control
+        // or expiry note shown").
+        let bare_url = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+        let bare = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("the running Connection screen rendered a QR");
+        assert_eq!(
+            bare.payload(),
+            bare_url,
+            "without a password the QR stays the bare URL"
+        );
+        assert!(
+            !bare.payload().contains("pair_token="),
+            "no token is appended without a password"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("qr-regenerate").is_none(),
+                "no Regenerate control without a password"
+            );
+            assert!(
+                window.try_find("qr-expiry-note").is_none(),
+                "no single-use expiry note without a password"
+            );
+        })
+        .unwrap();
+
+        // Setting a password mints the Pairing Token the QR must carry.
+        set_password_through_the_card(cx, window);
+        let first = runtime_pairing_token(&runtime, &host);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let shown_url = cx
+            .update_window(window, |_, window, _| {
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+        let password_payload = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("the QR is drawn");
+        assert_eq!(
+            password_payload.payload(),
+            format!("{shown_url}?pair_token={}", first.token),
+            "the QR encodes the address plus the control face's current token"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find("qr-regenerate").visible(),
+                "a password shows the Regenerate control"
+            );
+            assert_eq!(
+                window.find("qr-expiry-note").label(),
+                Some(QR_EXPIRY_NOTE),
+                "a password shows the single-use expiry note"
+            );
+        })
+        .unwrap();
+
+        let old_payload = password_payload.payload().to_string();
+
+        // Regenerate: the control face mints a new token, invalidating the old
+        // one, and the QR re-renders with it.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("qr-regenerate", cx);
+        })
+        .unwrap();
+        let probe = shell.clone();
+        let waiting_for = old_payload.clone();
+        wait_for_window(cx, window, move |window, cx| {
+            window.render_frame(cx);
+            probe
+                .read(cx)
+                .rendered_qr()
+                .map(|qr| qr.payload().to_string())
+                != Some(waiting_for.clone())
+        });
+
+        let second = runtime_pairing_token(&runtime, &host);
+        assert_ne!(
+            first.token, second.token,
+            "Regenerate replaces the Pairing Token"
+        );
+        let regenerated = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("Regenerate re-rendered the QR");
+        assert_eq!(
+            regenerated.payload(),
+            format!("{shown_url}?pair_token={}", second.token),
+            "the QR carries the newly regenerated token"
+        );
+        assert_ne!(
+            regenerated.payload(),
+            old_payload,
+            "the old token is no longer in the QR"
+        );
+    }
+
+    /// Without a password the QR stays the bare URL and the token-only controls
+    /// (Regenerate and the single-use expiry note) are not shown (issue #61).
+    #[gpui_kit::test]
+    fn without_a_password_the_qr_stays_bare_and_shows_no_token_controls(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let TestShell {
+            window,
+            shell,
+            runtime: _runtime,
+            _app_data,
+        } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_connection_loaded(cx, window);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("server-toggle", cx);
+        })
+        .unwrap();
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+        wait_for_window(cx, window, |window, _| {
+            window
+                .try_find("connection-url")
+                .and_then(|url| url.label().map(str::to_string))
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+
+        let shown_url = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+        let rendered = cx
+            .read(|cx| shell.read(cx).rendered_qr().cloned())
+            .expect("the running Connection screen rendered a QR");
+        assert_eq!(
+            rendered.payload(),
+            shown_url,
+            "without a password the QR is the bare URL"
+        );
+        assert!(
+            !rendered.payload().contains("pair_token="),
+            "without a password no token is appended"
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("qr-regenerate").is_none(),
+                "no Regenerate control without a password"
+            );
+            assert!(
+                window.try_find("qr-expiry-note").is_none(),
+                "no single-use expiry note without a password"
             );
         })
         .unwrap();
