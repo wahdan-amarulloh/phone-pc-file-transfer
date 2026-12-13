@@ -1209,6 +1209,7 @@ impl Shell {
                         .bg(rgba(colors::SURFACE))
                         .border_1()
                         .border_color(rgba(colors::BORDER))
+                        .overflow_hidden()
                         .child(
                             div()
                                 .id("approval-phone-badge")
@@ -5452,6 +5453,56 @@ mod tests {
                 "the warning InlineBanner carries the design's warning"
             );
             assert_eq!(dialog.bounds().size.width, px(APPROVAL_DIALOG_WIDTH));
+        })
+        .unwrap();
+    }
+
+    /// The warning InlineBanner shares the details card's edges: it spans the
+    /// dialog's content width instead of sizing to its message and crossing
+    /// the dialog's border (docs/design/README.md, "Approval dialog").
+    #[gpui_kit::test]
+    async fn the_approval_warning_banner_spans_the_dialog_content_width(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, _host) = open_shell_window_with_host(cx);
+        let TestShell {
+            window,
+            shell,
+            runtime,
+            _app_data,
+        } = shell_under_test;
+
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| state.is_running());
+        let url = cx.read(|cx| {
+            shell
+                .read(cx)
+                .server_state()
+                .url()
+                .expect("the running Host reports its URL")
+                .to_string()
+        });
+
+        post_pair(&runtime, &url);
+        wait_for_approval_dialog(cx, window).await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let dialog = window.find("approval-dialog").bounds();
+            let details = window.find("approval-details").bounds();
+            let warning = window.find("approval-warning").bounds();
+            assert_eq!(
+                warning.origin.x, details.origin.x,
+                "the warning starts at the details card's left edge"
+            );
+            assert_eq!(
+                warning.origin.x + warning.size.width,
+                details.origin.x + details.size.width,
+                "the warning spans the details card's width"
+            );
+            assert!(
+                warning.origin.x + warning.size.width <= dialog.origin.x + dialog.size.width,
+                "the warning stays inside the dialog's right edge"
+            );
         })
         .unwrap();
     }
