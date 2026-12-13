@@ -1,7 +1,7 @@
 ---
 description: Implements one GitHub Issue ticket test-first and commits
 mode: subagent
-model: omniroute/pecut
+model: pecut/glm-5.3-flash
 temperature: 0.2
 ---
 Implement exactly the given ticket (a GitHub Issue number) and nothing else.

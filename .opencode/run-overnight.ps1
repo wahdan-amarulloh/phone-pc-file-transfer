@@ -56,7 +56,7 @@ function Get-FrontierSnapshot {
 }
 
 function Invoke-Orchestrator([string]$RunPrompt, [bool]$UseContinue, [string]$LogPath) {
-  $opencodeArgs = @("run", "--agent", "orchestrator", "--auto", "--model", "omniroute/pecut")
+  $opencodeArgs = @("run", "--agent", "orchestrator", "--auto", "--model", "pecut/glm-5.3-flash")
   if ($UseContinue) { $opencodeArgs += "--continue" }
   $opencodeArgs += $RunPrompt
   $ansi = [regex]'\x1b\[[0-?]*[ -/]*[@-~]'

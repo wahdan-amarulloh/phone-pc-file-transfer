@@ -40,6 +40,14 @@ _Avoid_: Inbox, upload folder, downloads
 The Device owner's switch that lets the Host rename, delete or overwrite existing files in Device Storage. Off by default; adding files and folders is always allowed.
 _Avoid_: Write access, edit mode, admin mode
 
+**Settings**:
+The Host user's own choices, kept for later launches: the Shared Folders, the Receive Folder, the password, the Transfer limit, the preferred port and adapter, and whether the Host starts on launch.
+_Avoid_: Config, preferences, options
+
+**Run State**:
+What belongs to the Host's current run and ends when it stops: the Devices, their Sessions, the held Pairing requests, the Pairing Token and the Transfers. Settings outlive it.
+_Avoid_: Runtime, live state, cache
+
 **Session**:
 A Device's authenticated presence on the Host, lasting until it ends or is revoked.
 _Avoid_: Login, connection
