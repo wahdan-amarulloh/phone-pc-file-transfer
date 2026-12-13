@@ -399,8 +399,9 @@ pub(crate) fn runtime_pairing_token(
         .expect("a set password exposes a Pairing Token")
 }
 
-/// Sets a password through the Connection screen's inline form, which mints
-/// a Pairing Token on the control face (issues #60, #58, #61).
+/// Sets a password through the Password card's inline form (a card of the
+/// Connection view), which mints a Pairing Token on the control face
+/// (issues #60, #58, #61).
 pub(crate) fn set_password_through_the_card(
     cx: &mut TestAppContext,
     window: gpui_kit::AnyWindowHandle,

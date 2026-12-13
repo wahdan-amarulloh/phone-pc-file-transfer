@@ -30,7 +30,8 @@ const PASSWORD_TITLE: &str = "Password";
 /// The password card's status pill while no password is set.
 const PASSWORD_UNSET_PILL: &str = "No password";
 
-/// The password card's status pill while a password is set.
+/// The password card's status pill while a password is set. `pub(crate)`
+/// because the test harness's set-password helper waits for this exact label.
 pub(crate) const PASSWORD_SET_PILL: &str = "Password set";
 
 /// The password card's body while no password is set. Mirrors the Approval
@@ -78,8 +79,8 @@ const PASSWORD_SAVE_ERROR: &str = "The password could not be saved.";
 /// The inline flow the password card shows on top of its set/unset state
 /// (issue #60). Both flows are small inline panels, so the card needs no modal
 /// dependency.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PasswordFlow {
+#[derive(Default)]
+enum PasswordFlow {
     /// No inline panel; the card shows its current state and one action.
     #[default]
     Idle,
@@ -91,8 +92,8 @@ pub(crate) enum PasswordFlow {
 
 /// Which of the two drafts the set form is editing (issue #60), so one key
 /// handler serves both fields.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PasswordField {
+#[derive(Clone, Copy)]
+enum PasswordField {
     /// The "New password" field.
     Enter,
     /// The "Confirm password" field.
@@ -132,36 +133,36 @@ impl PasswordCard {
 
     /// Opens the inline set-password form, clearing any prior drafts so a
     /// reopened form never echoes a prior plaintext (issue #60).
-    pub(crate) fn open_set(&mut self) {
+    fn open_set(&mut self) {
         self.flow = PasswordFlow::Set;
         self.clear_drafts();
-        self.error = None;
     }
 
-    /// Opens the inline remove-password confirmation.
-    pub(crate) fn open_remove(&mut self) {
+    /// Opens the inline remove-password confirmation, clearing any prior
+    /// drafts and error so it opens from the same empty state as the set form.
+    fn open_remove(&mut self) {
         self.flow = PasswordFlow::Remove;
-        self.error = None;
+        self.clear_drafts();
     }
 
     /// Closes either inline flow and clears the set form's drafts.
-    pub(crate) fn cancel(&mut self) {
+    fn cancel(&mut self) {
         self.flow = PasswordFlow::Idle;
         self.clear_drafts();
-        self.error = None;
     }
 
     /// Applies one keystroke to the set form's `field`, clearing any stale
-    /// validation error. Backspace drops the last character; any other
-    /// character with a `key_char` appends it.
-    pub(crate) fn edit(&mut self, field: PasswordField, event: &KeyDownEvent) {
+    /// validation error while keeping the drafts the user is still editing.
+    /// Backspace drops the last character; any other character with a
+    /// `key_char` appends it.
+    fn edit(&mut self, field: PasswordField, key: &str, key_char: Option<&str>) {
         let target = match field {
             PasswordField::Enter => &mut self.enter,
             PasswordField::Confirm => &mut self.confirm,
         };
-        if event.keystroke.key.as_str() == "backspace" {
+        if key == "backspace" {
             target.pop();
-        } else if let Some(character) = event.keystroke.key_char.as_ref() {
+        } else if let Some(character) = key_char {
             target.push_str(character);
         }
         self.error = None;
@@ -184,45 +185,45 @@ impl PasswordCard {
             return None;
         }
         // The plaintext leaves the input fields here, handed to the caller by
-        // value for the Host task; the drafts are cleared so the fields show
-        // nothing while the call runs.
+        // value for the Host task; the drafts and the error are cleared
+        // through the helper so the fields show nothing while the call runs.
         let password = std::mem::take(&mut self.enter);
-        self.confirm.clear();
-        self.error = None;
+        self.clear_drafts();
         Some(password)
     }
 
-    /// Finishes the set transition with the control face's answer (issue
-    /// #60): a stored password returns the card to its idle action, with both
-    /// drafts cleared so no plaintext lingers; a refused one reopens the form
-    /// with its save error so the user can retry. The card's set state and
-    /// the minted Pairing Token follow the snapshot on the next observation
-    /// round (issues #60, #102).
-    pub(crate) fn finish_set(&mut self, stored: bool) {
-        if stored {
-            self.flow = PasswordFlow::Idle;
-            self.clear_drafts();
-            self.error = None;
-        } else {
-            self.flow = PasswordFlow::Set;
-            self.error = Some(PASSWORD_SAVE_ERROR);
-        }
+    /// Closes a stored set (issue #60): the card returns to its idle action
+    /// with both drafts cleared so no plaintext lingers. The card's set state
+    /// and the minted Pairing Token follow the snapshot on the next
+    /// observation round (issues #60, #102).
+    fn set_succeeded(&mut self) {
+        self.flow = PasswordFlow::Idle;
+        self.clear_drafts();
     }
 
-    /// Finishes the confirm-remove transition with the control face's answer
-    /// (issue #56): a removed password returns the card to its idle action,
-    /// and the card's unset state follows the snapshot on the next observation
-    /// round (issue #102), which also sees the discarded Pairing Token
-    /// (issue #58). A refused removal leaves the confirmation open, as before.
-    pub(crate) fn finish_remove(&mut self, removed: bool) {
-        if removed {
-            self.flow = PasswordFlow::Idle;
-        }
+    /// Reopens the form after a refused set (issue #60), with the save error
+    /// showing so the user can retry. The drafts are already empty — `submit`
+    /// cleared them before the call — so the reopened form starts blank.
+    fn set_failed(&mut self) {
+        self.flow = PasswordFlow::Set;
+        self.error = Some(PASSWORD_SAVE_ERROR);
+    }
+
+    /// Closes a removed password (issue #56): the card returns to its idle
+    /// action, and the card's unset state follows the snapshot on the next
+    /// observation round (issue #102), which also sees the discarded Pairing
+    /// Token (issue #58). The caller invokes this only after the control face
+    /// accepted the removal; a refused one leaves the confirmation open, as
+    /// before.
+    fn finish_remove(&mut self) {
+        self.flow = PasswordFlow::Idle;
     }
 
     /// Writes the no-lingering-plaintext invariant in one place: both drafts
-    /// and any error move together, so no write site can clear one draft and
-    /// leave the other (issue #60).
+    /// and any error are cleared together, so no write site can clear one
+    /// draft and leave the other (issue #60). `edit` is the one deliberate
+    /// error-write outside this helper: it clears a stale error while the
+    /// user is still typing in the drafts.
     fn clear_drafts(&mut self) {
         self.enter.clear();
         self.confirm.clear();
@@ -251,9 +252,10 @@ impl Shell {
 
     /// Applies one keystroke to the set form's `field`: the keystroke
     /// listener in the card's render checks the field's focus and then calls
-    /// this handler, which forwards the keystroke to [`PasswordCard::edit`].
-    fn handle_password_key(&mut self, field: PasswordField, event: &KeyDownEvent) {
-        self.password.edit(field, event);
+    /// this handler, which forwards the keystroke's key and character to
+    /// [`PasswordCard::edit`].
+    fn handle_password_key(&mut self, field: PasswordField, key: &str, key_char: Option<&str>) {
+        self.password.edit(field, key, key_char);
     }
 
     /// Validates the set form's drafts through the card and, on a match,
@@ -271,7 +273,11 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = host.lock().await.set_password(&password);
             let _ = this.update(cx, |this, cx| {
-                this.password.finish_set(result.is_ok());
+                if result.is_ok() {
+                    this.password.set_succeeded();
+                } else {
+                    this.password.set_failed();
+                }
                 cx.notify();
             });
         })
@@ -279,17 +285,20 @@ impl Shell {
     }
 
     /// Removes the password through the control face's `clear_password`
-    /// (issue #56); the card returns to its unset state on the next
-    /// observation round (issue #102), which also sees the discarded Pairing
-    /// Token (issue #58).
+    /// (issue #56); on success the card returns to its idle state (a refused
+    /// removal leaves the confirmation open), and the card's unset state
+    /// follows on the next observation round (issue #102), which also sees
+    /// the discarded Pairing Token (issue #58).
     fn confirm_remove_password(&mut self, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.host);
         cx.spawn(async move |this, cx| {
-            let result = host.lock().await.clear_password();
-            let _ = this.update(cx, |this, cx| {
-                this.password.finish_remove(result.is_ok());
-                cx.notify();
-            });
+            let removed = host.lock().await.clear_password();
+            if removed.is_ok() {
+                let _ = this.update(cx, |this, cx| {
+                    this.password.finish_remove();
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -343,7 +352,11 @@ impl PasswordCard {
                         if !focus.is_focused(window) {
                             return;
                         }
-                        this.handle_password_key(field, event);
+                        this.handle_password_key(
+                            field,
+                            event.keystroke.key.as_str(),
+                            event.keystroke.key_char.as_deref(),
+                        );
                         cx.notify();
                     })
                 })
