@@ -4,6 +4,7 @@
 //! test itself without reaching into mod tests in lib.rs.
 
 use super::*;
+use crate::screens::password::PASSWORD_SET_PILL;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::TestAppContext;
