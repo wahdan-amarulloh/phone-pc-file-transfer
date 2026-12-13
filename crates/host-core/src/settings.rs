@@ -20,7 +20,7 @@ const SETTINGS_FILE: &str = "settings.json";
 pub(crate) const RECEIVE_SUBFOLDER: &str = "Received";
 
 /// The default concurrency limit: up to 3 Transfers at once (docs/spec.md).
-const DEFAULT_CONCURRENCY: u32 = 3;
+pub const DEFAULT_CONCURRENCY: u32 = 3;
 
 /// The environment variable that overrides the app-data folder. Tests inject a
 /// path instead; the variable is the escape hatch for unusual deployments.

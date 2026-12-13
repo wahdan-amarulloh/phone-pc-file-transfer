@@ -37,7 +37,7 @@ use gpui_kit::{
 };
 use host_core::{
     default_adapter, BindSpec, BoundAddr, Host, NetworkAdapter, PairingToken,
-    PendingPairingRequest, DEFAULT_PORT,
+    PendingPairingRequest, DEFAULT_CONCURRENCY, DEFAULT_PORT,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -98,6 +98,11 @@ const CONCURRENCY_INPUT_MAX_LEN: usize = 2;
 /// The error shown under the port field when its text is not a valid port.
 const PORT_ERROR: &str = "Port must be a number between 1 and 65535.";
 
+/// The error under the port field when the preferred port could not be
+/// persisted (issue #102): the draft reconciles to the port the control face
+/// actually reports.
+const PORT_SAVE_ERROR: &str = "The port could not be saved.";
+
 /// The helper note under the port field.
 const PORT_NOTE: &str = "Applies on the next Start.";
 
@@ -144,6 +149,11 @@ const CONCURRENCY_NOTE: &str = "How many Transfers run at once.";
 /// The error shown under the concurrency field when its text is not a
 /// limit of at least 1.
 const CONCURRENCY_ERROR: &str = "The limit must be at least 1.";
+
+/// The error under the concurrency field when the limit could not be
+/// persisted (issue #102): the draft reconciles to the limit the control
+/// face actually reports.
+const CONCURRENCY_SAVE_ERROR: &str = "The limit could not be saved.";
 
 /// The Shared Folders card's section label (docs/design/README.md, "Settings").
 const SHARED_FOLDERS_TITLE: &str = "Shared Folders";
@@ -329,8 +339,9 @@ fn display_url(bound: &BoundAddr) -> String {
 /// #102 which grew it to the whole window): the Approval state, the pending
 /// Pairing requests, and the control-face values the cards mirror. One poll on
 /// the background runtime fills one snapshot and notifies the entity only when
-/// it changes, so nothing else copies a control-face value into the shell: the
-/// Devices screen (#49) extends this same snapshot with connected Devices.
+/// it changes, so the values this snapshot carries are never copied into the
+/// shell as lasting mirrors — every card reads them from here; the Devices
+/// screen (#49) extends this same snapshot with connected Devices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ObservedState {
     /// Whether the Host requires Approval for a new Device while no password is
@@ -345,8 +356,11 @@ pub struct ObservedState {
     /// list the Settings card renders rows from. Settings outlive the run, so
     /// the list keeps showing while the Host is stopped.
     pub shared_folders: Vec<PathBuf>,
-    /// The Receive Folder as the control face reports it (issue #82), `None`
-    /// while no choice is stored. `None` renders the card's unset state.
+    /// The Receive Folder as the control face reports it (issue #82): the
+    /// explicitly chosen folder, or the control face's default
+    /// `<first Shared Folder>\Received` while no choice is stored. `None` only
+    /// when there is also no Shared Folder, and that renders the card's unset
+    /// state.
     pub receive_folder: Option<PathBuf>,
     /// The concurrency limit as the control face reports it (issue #82).
     pub concurrency: u32,
@@ -358,11 +372,23 @@ pub struct ObservedState {
     /// run. The window never expires it itself: a spent or expired token
     /// simply stops admitting host-side until Regenerate mints a fresh one.
     pub pairing_token: Option<PairingToken>,
+    /// The Connection card's adapter list as the control face reports it
+    /// (issue #45), empty before the first poll.
+    pub adapters: Vec<NetworkAdapter>,
+    /// The adapter the picker shows (issue #45): the control face's stored
+    /// selection re-resolved against `adapters` by its IPv4 identity, falling
+    /// back to the private-LAN default while no stored selection matches.
+    /// `None` when `adapters` is empty.
+    pub selected_adapter: Option<NetworkAdapter>,
+    /// The preferred port applied on the next Start (issue #45), as the
+    /// control face reports it: the stored port, or [`DEFAULT_PORT`] while
+    /// none is stored.
+    pub preferred_port: u16,
+    /// The selected adapter's URL on the running Host (`url_for`, #41), `None`
+    /// while the Host is stopped or no adapter is selected. Composed by the
+    /// poll from the control face, never stored by the shell.
+    pub connection_url: Option<String>,
 }
-
-/// The concurrency limit a fresh Host starts with, matching the Host core's
-/// settings default and the concurrency field's initial draft.
-const DEFAULT_CONCURRENCY: u32 = 3;
 
 impl Default for ObservedState {
     /// The snapshot before the first poll: everything unset, with the
@@ -377,6 +403,10 @@ impl Default for ObservedState {
             concurrency: DEFAULT_CONCURRENCY,
             password_set: false,
             pairing_token: None,
+            adapters: Vec::new(),
+            selected_adapter: None,
+            preferred_port: DEFAULT_PORT,
+            connection_url: None,
         }
     }
 }
@@ -387,13 +417,6 @@ pub struct Shell {
     host: SharedHost,
     server: ServerState,
     screen: Screen,
-    /// The adapter list from the Host's control face, and the selection the
-    /// Connection screen's dropdown shows.
-    adapters: Vec<NetworkAdapter>,
-    selected_adapter: Option<NetworkAdapter>,
-    /// The composed URL for the selected adapter on the running Host, `None`
-    /// while stopped (the field then reads "Not running").
-    connection_url: Option<String>,
     /// The QR the Connection screen last rendered: the payload and matrix the
     /// card drew, re-encoded from the QR payload (the composed URL plus any
     /// Pairing Token) on every render so it always matches what the card shows.
@@ -403,15 +426,16 @@ pub struct Shell {
     /// Whether to show the first-Start Windows Firewall explanation, set on the
     /// first successful Start while the persisted flag was unseen (issue #40).
     firewall_tip_visible: bool,
-    /// The preferred port applied on the next Start, plus the field's text.
-    preferred_port: u16,
+    /// The port field's text (issue #45): the draft the user is editing,
+    /// re-seeded from the observed preferred port whenever that port changes.
     port_input: String,
     port_error: Option<&'static str>,
     port_focus: FocusHandle,
     /// The control-face state the whole window renders from, filled by the
     /// observation poll (issues #84, #102): the Approval state, the pending
     /// Pairing requests, the Shared Folders, the Receive Folder, the Transfer
-    /// limit, the password state and the Pairing Token.
+    /// limit, the password state, the Pairing Token and the Connection card's
+    /// adapter, port and URL values.
     observed: ObservedState,
     /// The password card's inline flow (set form / remove confirmation).
     password_flow: PasswordFlow,
@@ -452,41 +476,6 @@ impl Shell {
         host: SharedHost,
         folder_picker: Box<dyn folder_picker::FolderPicker>,
     ) -> Self {
-        let loading_host = Arc::clone(&host);
-        cx.spawn(async move |this, cx| {
-            let loaded = {
-                let host = loading_host.lock().await;
-                let adapters = host.list_adapters().unwrap_or_default();
-                let preferred_port = host
-                    .preferred_port()
-                    .filter(|port| *port > 0)
-                    .unwrap_or(DEFAULT_PORT);
-                let selected = host
-                    .selected_adapter()
-                    .and_then(|ipv4| {
-                        adapters
-                            .iter()
-                            .find(|adapter| adapter.ipv4 == ipv4)
-                            .cloned()
-                    })
-                    .or_else(|| default_adapter(&adapters).map(|selection| selection.adapter));
-                let url = selected.as_ref().and_then(|adapter| host.url_for(adapter));
-                (adapters, selected, preferred_port, url)
-            };
-            let (adapters, selected, preferred_port, url) = loaded;
-            let _ = this.update(cx, |this, cx| {
-                this.adapters = adapters;
-                this.selected_adapter = selected;
-                if this.server.is_running() {
-                    this.connection_url = url;
-                }
-                this.preferred_port = preferred_port;
-                this.port_input = preferred_port.to_string();
-                cx.notify();
-            });
-        })
-        .detach();
-
         // One poll, one snapshot, one notification path (issue #84): the loop
         // reads the control face under the existing lock, waits
         // OBSERVATION_INTERVAL between rounds, and stores the snapshot only
@@ -500,10 +489,30 @@ impl Shell {
             // The first round reads at once, so the window's first frame
             // renders what the control face already reports instead of the
             // defaults; later rounds wait OBSERVATION_INTERVAL. This replaces
-            // the load-time seeds: the loop is the only refresh path
+            // every load-time seed: the loop is the only refresh path
             // (issues #84, #102).
             let observed = {
                 let host = observing_host.lock().await;
+                let adapters = host.list_adapters().unwrap_or_default();
+                // The stored selection re-resolves by IPv4 identity so a
+                // re-ordered adapter list keeps the selection (issue #45);
+                // with none stored the private-LAN default applies.
+                let selected_adapter = host
+                    .selected_adapter()
+                    .and_then(|ipv4| {
+                        adapters
+                            .iter()
+                            .find(|adapter| adapter.ipv4 == ipv4)
+                            .cloned()
+                    })
+                    .or_else(|| default_adapter(&adapters).map(|selection| selection.adapter));
+                let connection_url = selected_adapter
+                    .as_ref()
+                    .and_then(|adapter| host.url_for(adapter));
+                let preferred_port = host
+                    .preferred_port()
+                    .filter(|port| *port > 0)
+                    .unwrap_or(DEFAULT_PORT);
                 ObservedState {
                     approval_required: host.approval_required(),
                     pending_pairing_requests: host.pending_pairing_requests(),
@@ -512,18 +521,26 @@ impl Shell {
                     concurrency: host.concurrency(),
                     password_set: host.password_required(),
                     pairing_token: host.pairing_token(),
+                    adapters,
+                    selected_adapter,
+                    preferred_port,
+                    connection_url,
                 }
             };
             let alive = this
                 .update(cx, |this, cx| {
                     if this.observed != observed {
-                        // The concurrency field's text is the user's draft:
-                        // re-seed it only when the limit itself changed, so a
-                        // draft below 1 (the error case) survives the other
-                        // snapshot changes.
+                        // The two fields' texts are the user's drafts:
+                        // re-seed each only when the value it edits actually
+                        // changed, so a draft below 1 (the error case)
+                        // survives the other snapshot changes (issue #102).
                         if this.observed.concurrency != observed.concurrency {
                             this.concurrency_input = observed.concurrency.to_string();
                             this.concurrency_error = None;
+                        }
+                        if this.observed.preferred_port != observed.preferred_port {
+                            this.port_input = observed.preferred_port.to_string();
+                            this.port_error = None;
                         }
                         this.observed = observed;
                         cx.notify();
@@ -542,13 +559,9 @@ impl Shell {
             host,
             server: ServerState::Stopped,
             screen: Screen::Explorer,
-            adapters: Vec::new(),
-            selected_adapter: None,
-            connection_url: None,
             rendered_qr: None,
             adapter_menu_open: false,
             firewall_tip_visible: false,
-            preferred_port: DEFAULT_PORT,
             port_input: DEFAULT_PORT.to_string(),
             port_error: None,
             port_focus: cx.focus_handle(),
@@ -584,14 +597,16 @@ impl Shell {
     }
 
     /// The adapter the Connection screen currently selects, once the Host's
-    /// adapter list has loaded.
+    /// adapter list has loaded: the snapshot's selection, refreshed by the
+    /// observation poll (issue #102).
     pub fn selected_adapter(&self) -> Option<&NetworkAdapter> {
-        self.selected_adapter.as_ref()
+        self.observed.selected_adapter.as_ref()
     }
 
-    /// The preferred port applied on the next Start.
+    /// The preferred port applied on the next Start: the snapshot's value,
+    /// refreshed by the observation poll (issue #102).
     pub fn preferred_port(&self) -> u16 {
-        self.preferred_port
+        self.observed.preferred_port
     }
 
     /// The sidebar's Start/Stop button: Start while stopped, Stop while
@@ -609,17 +624,18 @@ impl Shell {
     /// Starts the Host on its own runtime and moves to Running when it reports
     /// its bound address.
     ///
-    /// The bind uses the preferred port from the Connection screen, so a changed
-    /// port applies on the next Start and a running Host is never rebound live.
-    /// While the Host is still locked for the start, the selected adapter's URL
-    /// is composed through the control face's `url_for`.
+    /// The bind uses the port draft when it is a valid port, and the snapshot's
+    /// preferred port otherwise, so a changed port applies on the next Start
+    /// and a running Host is never rebound live. The selected adapter's URL is
+    /// not composed here: the observation loop reads it from the control face
+    /// once the Host reports running (issue #102).
     fn start_server(&mut self, cx: &mut Context<Self>) {
         self.server = ServerState::Starting;
         cx.notify();
 
         let host = Arc::clone(&self.host);
-        let selected = self.selected_adapter.clone();
-        let preferred_port = self.preferred_port;
+        let selected = self.observed.selected_adapter.clone();
+        let preferred_port = self.preferred_port_for_start();
         cx.spawn(async move |this, cx| {
             let (started, show_firewall_tip) = {
                 let mut host = host.lock().await;
@@ -637,10 +653,6 @@ impl Shell {
                 // asks the window to show the explanation.
                 let unseen = !host.firewall_explanation_seen();
                 let started = host.start(BindSpec::AllInterfaces { preferred_port }).await;
-                let started = started.map(|bound| {
-                    let url = selected.as_ref().and_then(|adapter| host.url_for(adapter));
-                    (bound, url)
-                });
                 let show_firewall_tip = unseen && started.is_ok();
                 if show_firewall_tip {
                     // Best-effort: a failed write must not undo the Start.
@@ -648,13 +660,12 @@ impl Shell {
                 }
                 // While running with a password set, the QR carries a Pairing
                 // Token (issue #61). A Start after a fresh launch has none
-                // (Stop clears it, #58), so mint one here; a token set while
-                // stopped is kept rather than needlessly invalidated. The
-                // observation loop picks it up on its next round (issue #102).
-                if started.is_ok() && host.password_required() {
-                    let _ = host
-                        .pairing_token()
-                        .or_else(|| host.regenerate_pairing_token());
+                // (Stop clears it, #58), so mint one only if the run has none;
+                // a token set while stopped is kept rather than needlessly
+                // invalidated. The observation loop picks it up on its next
+                // round (issue #102).
+                if started.is_ok() && host.password_required() && host.pairing_token().is_none() {
+                    let _ = host.regenerate_pairing_token();
                 }
                 (started, show_firewall_tip)
             };
@@ -667,20 +678,18 @@ impl Shell {
 
     /// Records the outcome of `Host::start`: the bound address becomes the
     /// sidebar's display URL, or the block returns to Stopped. `show_firewall_tip`
-    /// raises the first-Start explanation exactly once (issue #40). The Pairing
-    /// Token the QR carries follows on the next observation round (issue #102).
+    /// raises the first-Start explanation exactly once (issue #40). The
+    /// Connection card's URL and the Pairing Token the QR carries follow on the
+    /// next observation round (issue #102).
     fn finish_start(
         &mut self,
-        started: std::io::Result<(BoundAddr, Option<String>)>,
+        started: std::io::Result<BoundAddr>,
         show_firewall_tip: bool,
         cx: &mut Context<Self>,
     ) {
         self.firewall_tip_visible = show_firewall_tip;
         self.server = match started {
-            Ok((bound, url)) => {
-                self.connection_url = url;
-                ServerState::Running(display_url(&bound))
-            }
+            Ok(bound) => ServerState::Running(display_url(&bound)),
             Err(_) => ServerState::Stopped,
         };
         cx.notify();
@@ -689,12 +698,11 @@ impl Shell {
     /// Stops the Host and returns the server block to Stopped.
     ///
     /// Stop clears the run's Pairing Token and pending Pairing requests
-    /// host-side (issues #58, #84); the observation loop drops them from the
-    /// snapshot on its next round, exactly as it picks up any other
-    /// control-face change (issue #102).
+    /// host-side (issues #58, #84); the observation loop drops them and the
+    /// Connection card's URL from the snapshot on its next round, exactly as it
+    /// picks up any other control-face change (issue #102).
     fn stop_server(&mut self, cx: &mut Context<Self>) {
         self.server = ServerState::Stopping;
-        self.connection_url = None;
         self.firewall_tip_visible = false;
         cx.notify();
 
@@ -703,7 +711,6 @@ impl Shell {
             host.lock().await.stop().await;
             let _ = this.update(cx, |this, cx| {
                 this.server = ServerState::Stopped;
-                this.connection_url = None;
                 cx.notify();
             });
         })
@@ -781,16 +788,27 @@ impl Shell {
     /// Applies the concurrency field's text to the limit when it is at least
     /// 1, persisting it through the control face's `set_concurrency`; a
     /// smaller draft keeps the last valid limit and shows the error, so a
-    /// value below 1 never reaches the control face (which refuses zero). The
-    /// field re-seeds from the observed limit on its next change (issue #102).
+    /// value below 1 never reaches the control face (which refuses zero). When
+    /// the save fails the draft re-seeds from the limit the control face
+    /// actually reports and the card shows why, so the field never claims a
+    /// limit the Host does not hold (issue #102).
     fn apply_concurrency_input(&mut self, cx: &mut Context<Self>) {
         match self.concurrency_input.parse::<u32>() {
             Ok(limit) if limit >= 1 => {
                 self.concurrency_error = None;
                 let host = Arc::clone(&self.host);
-                cx.spawn(async move |_this, _cx| {
-                    // Best-effort: a failed write keeps the previous value.
-                    let _ = host.lock().await.set_concurrency(limit);
+                cx.spawn(async move |this, cx| {
+                    let result = host.lock().await.set_concurrency(limit);
+                    if result.is_err() {
+                        // The save failed, so the control face still reports
+                        // the last valid limit: reconcile the draft to it
+                        // instead of leaving the typed value in the field.
+                        let _ = this.update(cx, |this, cx| {
+                            this.concurrency_input = this.observed.concurrency.to_string();
+                            this.concurrency_error = Some(CONCURRENCY_SAVE_ERROR);
+                            cx.notify();
+                        });
+                    }
                 })
                 .detach();
             }
@@ -799,50 +817,69 @@ impl Shell {
         cx.notify();
     }
 
-    /// Selects an adapter in the picker. Changing the selection only recomposes
-    /// the URL for the running Host; the bind never changes. The selection is
-    /// persisted by the adapter's IPv4 identity so a relaunch re-selects it
-    /// even if the adapter order changed (issue #45). `url_for` runs on the
-    /// control face while the Host is locked.
+    /// Selects an adapter in the picker: it is persisted by the adapter's IPv4
+    /// identity so a relaunch re-selects it even if the adapter order changed
+    /// (issue #45). Deliberately no optimistic selection or URL rewrite: the
+    /// picker's shown selection and the composed URL follow the control face on
+    /// the next observation round (issue #102). Changing the selection only
+    /// recomposes the URL for the running Host; the bind never changes.
     fn select_adapter(&mut self, adapter: NetworkAdapter, cx: &mut Context<Self>) {
-        self.selected_adapter = Some(adapter.clone());
         self.adapter_menu_open = false;
-        if !self.server.is_running() {
-            self.connection_url = None;
-        }
         let host = Arc::clone(&self.host);
         let ipv4 = adapter.ipv4;
-        cx.spawn(async move |this, cx| {
-            let mut host = host.lock().await;
-            // Best-effort: the selection persists; a failed write must not undo
-            // the in-memory selection or the composed URL.
-            let _ = host.set_selected_adapter(Some(ipv4));
-            let url = host.url_for(&adapter);
-            let _ = this.update(cx, |this, cx| {
-                this.connection_url = url;
-                cx.notify();
-            });
+        cx.spawn(async move |_this, _cx| {
+            // Best-effort: the selection persists; a failed write leaves the
+            // previous selection in place, and the next observation round
+            // reconciles the picker either way.
+            let _ = host.lock().await.set_selected_adapter(Some(ipv4));
         })
         .detach();
         cx.notify();
     }
 
     /// Applies the port field's text to the preferred port when it is a valid
-    /// port; an invalid draft keeps the last valid port and shows the error.
-    fn apply_port_input(&mut self) {
+    /// port, persisting it through the control face's `set_preferred_port`; an
+    /// invalid draft keeps the last valid port and shows the error. When the
+    /// save fails the draft re-seeds from the port the control face actually
+    /// reports, so the field never claims a port the Host does not hold
+    /// (issue #102).
+    fn apply_port_input(&mut self, cx: &mut Context<Self>) {
         match self.port_input.parse::<u16>() {
             Ok(port) if port > 0 => {
-                self.preferred_port = port;
                 self.port_error = None;
+                let host = Arc::clone(&self.host);
+                cx.spawn(async move |this, cx| {
+                    let result = host.lock().await.set_preferred_port(Some(port));
+                    if result.is_err() {
+                        let _ = this.update(cx, |this, cx| {
+                            this.port_input = this.observed.preferred_port.to_string();
+                            this.port_error = Some(PORT_SAVE_ERROR);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             _ => self.port_error = Some(PORT_ERROR),
         }
+        cx.notify();
+    }
+
+    /// The port Start binds: the draft when it is a valid port (the click may
+    /// land before the draft's own persistence and observation round), the
+    /// snapshot's preferred port otherwise (issue #102).
+    fn preferred_port_for_start(&self) -> u16 {
+        self.port_input
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .unwrap_or(self.observed.preferred_port)
     }
 
     /// The Connection screen's address text: the selected adapter's URL on the
     /// running Host, or "Not running" while stopped.
     fn connection_address(&self) -> String {
-        match &self.connection_url {
+        match &self.observed.connection_url {
             Some(url) => url.clone(),
             None if self.server.is_running() => "No adapter".to_string(),
             None => "Not running".to_string(),
@@ -852,12 +889,14 @@ impl Shell {
     /// The text the QR encodes (issue #61): the composed URL plus the observed
     /// Pairing Token (`?pair_token=…`) while a password is set, and the bare
     /// URL otherwise (docs/host-api.md §3). The token is whatever the
-    /// observation poll last read from the control face (issue #102); the
-    /// window does not re-read or expire it at render, so a spent or expired
-    /// token keeps showing until Regenerate replaces it. `None` while stopped,
+    /// observation poll last read from the control face, and the loop re-reads
+    /// `pairing_token()` every round (issue #102): once the token is spent or
+    /// expired the control face reports `None` and the QR drops back to the
+    /// bare URL on the next round — unlike the #61 behaviour, where the window
+    /// held a cached token until Regenerate replaced it. `None` while stopped,
     /// when there is no URL to encode.
     fn qr_payload(&self) -> Option<String> {
-        let url = self.connection_url.as_deref()?;
+        let url = self.observed.connection_url.as_deref()?;
         match &self.observed.pairing_token {
             Some(token) if self.observed.password_set => {
                 Some(format!("{url}?pair_token={}", token.token))
@@ -1366,14 +1405,15 @@ impl Shell {
     /// The Approval card is a later ticket; the password card is #60 and the
     /// pairing-token QR is #61.
     fn render_connection(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        // Re-encode the QR payload on every render, so the QR tracks the adapter
-        // and port (#44) and the cached Pairing Token (#61): the address plus
-        // `?pair_token=…` while a password is set and a token is cached, the
-        // bare URL otherwise. The window never re-reads the control face or
-        // expires the token here, so an expired or spent token keeps showing
-        // until Regenerate (or a reload, Start, or set-password) replaces it.
-        // `None` while stopped hides the code. Stored for the headless test to
-        // compare against a freshly encoded payload.
+        // Re-encode the QR payload on every render, so the QR tracks the
+        // adapter and port (#44) and the observed Pairing Token: the address
+        // plus `?pair_token=…` while a password is set and the snapshot holds
+        // a token, the bare URL otherwise. The observation loop re-reads
+        // `pairing_token()` each round, so once the token is spent or expires
+        // the next round's snapshot has `None` and the QR falls back to the
+        // bare URL (issue #102); it no longer keeps a cached token until
+        // Regenerate, as #61 did. `None` while stopped hides the code. Stored
+        // for the headless test to compare against a freshly encoded payload.
         let qr = self
             .qr_payload()
             .as_deref()
@@ -1384,12 +1424,13 @@ impl Shell {
         let port_error = self.port_error;
         let address = self.connection_address();
         let picker_value = self
+            .observed
             .selected_adapter
             .as_ref()
             .map(Self::adapter_label)
             .unwrap_or_else(|| SharedString::from("No adapter"));
         let open = self.adapter_menu_open;
-        let selected_ipv4 = self.selected_adapter.as_ref().map(|a| a.ipv4);
+        let selected_ipv4 = self.observed.selected_adapter.as_ref().map(|a| a.ipv4);
 
         let port_field = div()
             .id("port-field-row")
@@ -1427,7 +1468,7 @@ impl Shell {
                             } else {
                                 return;
                             }
-                            this.apply_port_input();
+                            this.apply_port_input(cx);
                             cx.notify();
                         },
                     )),
@@ -1458,7 +1499,8 @@ impl Shell {
         };
 
         let options = open.then(|| {
-            self.adapters
+            self.observed
+                .adapters
                 .iter()
                 .map(|adapter| {
                     let adapter = adapter.clone();
@@ -3325,6 +3367,11 @@ mod tests {
             );
         })
         .unwrap();
+        // The typed port persists through the control face and the observation
+        // poll reports it back before any Start can read it (issue #102).
+        wait_for_window(cx, window, |_, app| {
+            shell.read(app).preferred_port() == 8080
+        });
         assert_eq!(
             cx.read(|cx| shell.read(cx).preferred_port()),
             8080,
@@ -3482,6 +3529,9 @@ mod tests {
         })
         .unwrap();
         wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Stopped));
+        // The observation loop drops the URL from the snapshot, so the QR
+        // encoding is gone once the next round has run (issue #102).
+        wait_for_window(cx, window, |_, app| shell.read(app).rendered_qr().is_none());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert_eq!(window.find("connection-url").label(), Some("Not running"));
@@ -6130,6 +6180,63 @@ mod tests {
             runtime_concurrency(&runtime, &host),
             7,
             "the valid limit reaches the control face"
+        );
+    }
+
+    /// A failed concurrency save must not leave the field claiming a limit the
+    /// Host does not hold (issue #102): the control face keeps its last valid
+    /// limit, so the draft reconciles to that value and the card explains the
+    /// failure instead of showing the typed limit.
+    #[gpui_kit::test]
+    async fn a_failed_concurrency_save_reconciles_the_field_to_the_control_face(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let (shell_under_test, host) = open_shell_window_with_host(cx);
+        let TestShell {
+            window,
+            runtime,
+            _app_data,
+            ..
+        } = shell_under_test;
+        // Make every settings save fail: a directory occupies the settings
+        // file's path, so the atomic rename cannot land.
+        let app_data = _app_data.expect("the helper owns the app-data folder");
+        std::fs::create_dir(app_data.path().join("settings.json"))
+            .expect("the placeholder directory should be created");
+
+        // Type a valid limit; the save below fails.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.render_frame(cx);
+            window.click("concurrency-field", cx);
+            window.press("backspace", cx);
+            window.input("7", cx);
+        })
+        .unwrap();
+
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("concurrency-error")
+                .and_then(|error| error.label().map(str::to_string))
+                == Some(CONCURRENCY_SAVE_ERROR.to_string())
+        })
+        .await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("concurrency-field").label(),
+                Some("3"),
+                "a failed save reconciles the field to the limit the control face reports"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            runtime_concurrency(&runtime, &host),
+            3,
+            "the failed save leaves the control face's limit untouched"
         );
     }
 

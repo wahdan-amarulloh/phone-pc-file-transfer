@@ -19,7 +19,7 @@ mod settings;
 
 pub use mdns::{machine_name, Advertisement, AdvertisementStatus};
 pub use mdns::{SERVICE_TYPE, TXT_HOST, TXT_PROTO};
-pub use settings::{default_app_data_dir, APP_DATA_ENV};
+pub use settings::{default_app_data_dir, APP_DATA_ENV, DEFAULT_CONCURRENCY};
 
 use mdns::Advertiser;
 use settings::Settings;
