@@ -270,10 +270,10 @@ impl Shell {
 
     /// The Shared Folders the Settings card last rendered from (a small test
     /// seam, like `rendered_qr`): the list the observation poll last read from
-    /// the control face (issues #81, #102). `pub(crate)` because only this
-    /// module's tests read it — nothing outside the crate calls it.
+    /// the control face (issues #81, #102). Exists only for this module's
+    /// tests, which read the private `observed` state.
     #[cfg(test)]
-    pub(crate) fn shared_folders(&self) -> &[PathBuf] {
+    fn shared_folders(&self) -> &[PathBuf] {
         &self.observed.shared_folders
     }
 
@@ -295,7 +295,7 @@ impl SettingsScreen {
     /// Folders, then Receive Folder, then Transfers (docs/design/README.md,
     /// "Settings"). The cards render from the snapshot pieces the window
     /// passes in; the screen's own state is the concurrency draft.
-    pub(crate) fn render(
+    fn render(
         &self,
         shared_folders: &[PathBuf],
         receive_folder: Option<&Path>,
