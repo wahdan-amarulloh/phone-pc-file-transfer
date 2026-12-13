@@ -15,9 +15,11 @@
 //! Devices stays inert until #49.
 //!
 //! The shell observes the Host's control face from the background runtime —
-//! one poll, one snapshot, one notification path (issue #84): the Approval
-//! state and the pending Pairing requests behind the security summary come
-//! from that snapshot, which the Devices screen (#49) will extend.
+//! one poll, one snapshot, one notification path (issues #84, #102): the
+//! Approval state, the pending Pairing requests, the Shared Folders, the
+//! Receive Folder, the Transfer limit, the password state and the Pairing
+//! Token all come from that snapshot, which the Devices screen (#49) will
+//! extend with connected Devices.
 
 pub mod colors;
 pub mod folder_picker;
@@ -323,12 +325,13 @@ fn display_url(bound: &BoundAddr) -> String {
     }
 }
 
-/// What the window last observed from the Host's control face (issue #84): the
-/// Approval state and the pending Pairing requests. One poll on the background
-/// runtime fills one snapshot and notifies the entity only when it changes, so
-/// the Devices screen (#49) extends this same snapshot with connected Devices
-/// instead of adding a second observation mechanism.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// What the window last observed from the Host's control face (issue #84, and
+/// #102 which grew it to the whole window): the Approval state, the pending
+/// Pairing requests, and the control-face values the cards mirror. One poll on
+/// the background runtime fills one snapshot and notifies the entity only when
+/// it changes, so nothing else copies a control-face value into the shell: the
+/// Devices screen (#49) extends this same snapshot with connected Devices.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ObservedState {
     /// Whether the Host requires Approval for a new Device while no password is
     /// set, as the control face reports it. A fresh Host run starts with
@@ -338,6 +341,44 @@ pub struct ObservedState {
     /// them (issue #78). Empty while the Host is stopped: `Host::stop` clears
     /// the run's Pairing requests (issue #58).
     pub pending_pairing_requests: Vec<PendingPairingRequest>,
+    /// The Shared Folders as the control face reports them (issue #81), the
+    /// list the Settings card renders rows from. Settings outlive the run, so
+    /// the list keeps showing while the Host is stopped.
+    pub shared_folders: Vec<PathBuf>,
+    /// The Receive Folder as the control face reports it (issue #82), `None`
+    /// while no choice is stored. `None` renders the card's unset state.
+    pub receive_folder: Option<PathBuf>,
+    /// The concurrency limit as the control face reports it (issue #82).
+    pub concurrency: u32,
+    /// Whether a password is currently set, from the control face's
+    /// `password_required` (issue #60).
+    pub password_set: bool,
+    /// The current Pairing Token (issue #61), `None` while no password is
+    /// set, after the token is spent or expired, or after a Stop cleared the
+    /// run. The window never expires it itself: a spent or expired token
+    /// simply stops admitting host-side until Regenerate mints a fresh one.
+    pub pairing_token: Option<PairingToken>,
+}
+
+/// The concurrency limit a fresh Host starts with, matching the Host core's
+/// settings default and the concurrency field's initial draft.
+const DEFAULT_CONCURRENCY: u32 = 3;
+
+impl Default for ObservedState {
+    /// The snapshot before the first poll: everything unset, with the
+    /// concurrency at the limit a fresh Host reports, so the field's first
+    /// frame shows the same default the control face will.
+    fn default() -> Self {
+        Self {
+            approval_required: false,
+            pending_pairing_requests: Vec::new(),
+            shared_folders: Vec::new(),
+            receive_folder: None,
+            concurrency: DEFAULT_CONCURRENCY,
+            password_set: false,
+            pairing_token: None,
+        }
+    }
 }
 
 /// The Host window's shell: a title bar across the top, the sidebar on the
@@ -367,18 +408,11 @@ pub struct Shell {
     port_input: String,
     port_error: Option<&'static str>,
     port_focus: FocusHandle,
-    /// Whether a password is currently set, read from the control face's
-    /// `password_required` (issue #60).
-    password_set: bool,
-    /// The control-face state the security summary line and the Approval
-    /// Toggle show, filled by the observation poll (issue #84).
+    /// The control-face state the whole window renders from, filled by the
+    /// observation poll (issues #84, #102): the Approval state, the pending
+    /// Pairing requests, the Shared Folders, the Receive Folder, the Transfer
+    /// limit, the password state and the Pairing Token.
     observed: ObservedState,
-    /// The Pairing Token the QR carries (issue #61), cached from the control
-    /// face when the shell loads and on Start, set-password and Regenerate.
-    /// `None` while no password is set, after a Stop, or after a password is
-    /// removed. The window never expires it itself: a spent or expired token
-    /// simply stops admitting host-side until Regenerate mints a fresh one.
-    pairing_token: Option<PairingToken>,
     /// The password card's inline flow (set form / remove confirmation).
     password_flow: PasswordFlow,
     /// The set form's two drafts. Cleared on submit or cancel so no plaintext
@@ -389,17 +423,8 @@ pub struct Shell {
     password_error: Option<&'static str>,
     password_enter_focus: FocusHandle,
     password_confirm_focus: FocusHandle,
-    /// The Shared Folders as the control face reports them, loaded by the
-    /// async load and kept in step by the card's actions (issue #81). The
-    /// window renders rows from this list; the control face stays the owner.
-    shared_folders: Vec<PathBuf>,
-    /// The Receive Folder as the control face reports it, loaded by the async
-    /// load and kept in step by the card's Browse… action and by every Shared
-    /// Folder change (which can change the default, issue #82). `None` renders
-    /// the card's unset state; the control face stays the owner.
-    receive_folder: Option<PathBuf>,
-    /// The concurrency field's text (issue #82); the limit itself lives on the
-    /// control face, whose read-back seeds and re-checks the text.
+    /// The concurrency field's text (issue #82): the draft the user is
+    /// editing, re-seeded from the observed limit whenever that limit changes.
     concurrency_input: String,
     concurrency_error: Option<&'static str>,
     concurrency_focus: FocusHandle,
@@ -446,53 +471,9 @@ impl Shell {
                     })
                     .or_else(|| default_adapter(&adapters).map(|selection| selection.adapter));
                 let url = selected.as_ref().and_then(|adapter| host.url_for(adapter));
-                let password_set = host.password_required();
-                // The observed Approval state, seeded here so the security
-                // summary never renders a stale default; the poll below keeps
-                // the snapshot in step from its first round (issue #84).
-                let approval_required = host.approval_required();
-                // The Shared Folders load with everything else, so the
-                // Settings screen opens on the persisted list (issue #81).
-                let shared_folders = host.shared_folders();
-                // The Receive Folder and the concurrency limit load with
-                // everything else, so the Settings screen opens on the
-                // persisted values (issue #82). The port field's own pattern
-                // seeds its input text from the loaded value.
-                let receive_folder = host.receive_folder();
-                let concurrency = host.concurrency();
-                // The Pairing Token only exists while a password is set
-                // (issue #58); a fresh run starts without one until it is set
-                // or regenerated (issue #61).
-                let pairing_token = if password_set {
-                    host.pairing_token()
-                } else {
-                    None
-                };
-                (
-                    adapters,
-                    selected,
-                    preferred_port,
-                    url,
-                    password_set,
-                    pairing_token,
-                    approval_required,
-                    shared_folders,
-                    receive_folder,
-                    concurrency,
-                )
+                (adapters, selected, preferred_port, url)
             };
-            let (
-                adapters,
-                selected,
-                preferred_port,
-                url,
-                password_set,
-                pairing_token,
-                approval_required,
-                shared_folders,
-                receive_folder,
-                concurrency,
-            ) = loaded;
+            let (adapters, selected, preferred_port, url) = loaded;
             let _ = this.update(cx, |this, cx| {
                 this.adapters = adapters;
                 this.selected_adapter = selected;
@@ -501,37 +482,49 @@ impl Shell {
                 }
                 this.preferred_port = preferred_port;
                 this.port_input = preferred_port.to_string();
-                this.password_set = password_set;
-                this.observed.approval_required = approval_required;
-                this.pairing_token = pairing_token;
-                this.shared_folders = shared_folders;
-                this.receive_folder = receive_folder;
-                this.concurrency_input = concurrency.to_string();
                 cx.notify();
             });
         })
         .detach();
 
         // One poll, one snapshot, one notification path (issue #84): the loop
-        // reads the control face under the existing lock every
-        // OBSERVATION_INTERVAL and stores the snapshot only when it differs,
-        // so the security summary line and the Approval Toggle follow what the
-        // Host reports rather than an optimistic guess. It runs whether the
-        // Host is running or stopped: while stopped the control face reports
-        // the Approval value and an empty pending list.
+        // reads the control face under the existing lock, waits
+        // OBSERVATION_INTERVAL between rounds, and stores the snapshot only
+        // when it differs, so every mirrored value follows what the Host
+        // reports rather than an optimistic guess (issue #102). It runs
+        // whether the Host is running or stopped: while stopped the control
+        // face reports the Approval value, the settings' Shared Folders and
+        // Receive Folder, and no pending Pairing requests.
         let observing_host = Arc::clone(&host);
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(OBSERVATION_INTERVAL).await;
+            // The first round reads at once, so the window's first frame
+            // renders what the control face already reports instead of the
+            // defaults; later rounds wait OBSERVATION_INTERVAL. This replaces
+            // the load-time seeds: the loop is the only refresh path
+            // (issues #84, #102).
             let observed = {
                 let host = observing_host.lock().await;
                 ObservedState {
                     approval_required: host.approval_required(),
                     pending_pairing_requests: host.pending_pairing_requests(),
+                    shared_folders: host.shared_folders(),
+                    receive_folder: host.receive_folder(),
+                    concurrency: host.concurrency(),
+                    password_set: host.password_required(),
+                    pairing_token: host.pairing_token(),
                 }
             };
             let alive = this
                 .update(cx, |this, cx| {
                     if this.observed != observed {
+                        // The concurrency field's text is the user's draft:
+                        // re-seed it only when the limit itself changed, so a
+                        // draft below 1 (the error case) survives the other
+                        // snapshot changes.
+                        if this.observed.concurrency != observed.concurrency {
+                            this.concurrency_input = observed.concurrency.to_string();
+                            this.concurrency_error = None;
+                        }
                         this.observed = observed;
                         cx.notify();
                     }
@@ -541,6 +534,7 @@ impl Shell {
             if !alive {
                 break;
             }
+            cx.background_executor().timer(OBSERVATION_INTERVAL).await;
         })
         .detach();
 
@@ -558,18 +552,14 @@ impl Shell {
             port_input: DEFAULT_PORT.to_string(),
             port_error: None,
             port_focus: cx.focus_handle(),
-            password_set: false,
             observed: ObservedState::default(),
-            pairing_token: None,
             password_flow: PasswordFlow::Idle,
             password_enter: String::new(),
             password_confirm: String::new(),
             password_error: None,
             password_enter_focus: cx.focus_handle(),
             password_confirm_focus: cx.focus_handle(),
-            shared_folders: Vec::new(),
-            receive_folder: None,
-            concurrency_input: "3".to_string(),
+            concurrency_input: DEFAULT_CONCURRENCY.to_string(),
             concurrency_error: None,
             concurrency_focus: cx.focus_handle(),
             folder_picker,
@@ -581,28 +571,10 @@ impl Shell {
         &self.server
     }
 
-    /// The screen the main area currently shows.
-    pub fn screen(&self) -> Screen {
-        self.screen
-    }
-
     /// The QR code the Connection screen last rendered (a small test seam): its
     /// payload and module matrix, or `None` while the Host is stopped.
     pub fn rendered_qr(&self) -> Option<&qr::QrEncoding> {
         self.rendered_qr.as_ref()
-    }
-
-    /// The observed control-face state the security summary line and the
-    /// Approval Toggle show (issue #84): the snapshot the observation poll
-    /// last read from the control face.
-    pub fn observed(&self) -> &ObservedState {
-        &self.observed
-    }
-
-    /// Whether the Host currently requires Approval, as the observation poll
-    /// last read from the control face (issue #84).
-    pub fn approval_required(&self) -> bool {
-        self.observed.approval_required
     }
 
     /// The pending Pairing requests the observation poll last read from the
@@ -649,7 +621,7 @@ impl Shell {
         let selected = self.selected_adapter.clone();
         let preferred_port = self.preferred_port;
         cx.spawn(async move |this, cx| {
-            let (started, show_firewall_tip, pairing_token) = {
+            let (started, show_firewall_tip) = {
                 let mut host = host.lock().await;
                 // Persist the preferred port and the shown adapter (issue #45),
                 // best-effort: a failed write must not block Start. The bind
@@ -677,17 +649,17 @@ impl Shell {
                 // While running with a password set, the QR carries a Pairing
                 // Token (issue #61). A Start after a fresh launch has none
                 // (Stop clears it, #58), so mint one here; a token set while
-                // stopped is kept rather than needlessly invalidated.
-                let pairing_token = if started.is_ok() && host.password_required() {
-                    host.pairing_token()
-                        .or_else(|| host.regenerate_pairing_token())
-                } else {
-                    None
-                };
-                (started, show_firewall_tip, pairing_token)
+                // stopped is kept rather than needlessly invalidated. The
+                // observation loop picks it up on its next round (issue #102).
+                if started.is_ok() && host.password_required() {
+                    let _ = host
+                        .pairing_token()
+                        .or_else(|| host.regenerate_pairing_token());
+                }
+                (started, show_firewall_tip)
             };
             let _ = this.update(cx, |this, cx| {
-                this.finish_start(started, show_firewall_tip, pairing_token, cx)
+                this.finish_start(started, show_firewall_tip, cx);
             });
         })
         .detach();
@@ -695,18 +667,15 @@ impl Shell {
 
     /// Records the outcome of `Host::start`: the bound address becomes the
     /// sidebar's display URL, or the block returns to Stopped. `show_firewall_tip`
-    /// raises the first-Start explanation exactly once (issue #40), and
-    /// `pairing_token` is the token the QR carries while running with a password
-    /// (issue #61).
+    /// raises the first-Start explanation exactly once (issue #40). The Pairing
+    /// Token the QR carries follows on the next observation round (issue #102).
     fn finish_start(
         &mut self,
         started: std::io::Result<(BoundAddr, Option<String>)>,
         show_firewall_tip: bool,
-        pairing_token: Option<PairingToken>,
         cx: &mut Context<Self>,
     ) {
         self.firewall_tip_visible = show_firewall_tip;
-        self.pairing_token = pairing_token;
         self.server = match started {
             Ok((bound, url)) => {
                 self.connection_url = url;
@@ -718,17 +687,15 @@ impl Shell {
     }
 
     /// Stops the Host and returns the server block to Stopped.
+    ///
+    /// Stop clears the run's Pairing Token and pending Pairing requests
+    /// host-side (issues #58, #84); the observation loop drops them from the
+    /// snapshot on its next round, exactly as it picks up any other
+    /// control-face change (issue #102).
     fn stop_server(&mut self, cx: &mut Context<Self>) {
         self.server = ServerState::Stopping;
         self.connection_url = None;
         self.firewall_tip_visible = false;
-        // Stop clears the run's Pairing Token host-side (issue #58), so the QR
-        // must not keep showing a stale one (issue #61), and the run's pending
-        // Pairing requests clear with it (issue #84); the Approval on/off
-        // value is not cleared — the control face keeps it in memory across
-        // runs.
-        self.pairing_token = None;
-        self.observed.pending_pairing_requests = Vec::new();
         cx.notify();
 
         let host = Arc::clone(&self.host);
@@ -737,8 +704,6 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 this.server = ServerState::Stopped;
                 this.connection_url = None;
-                this.pairing_token = None;
-                this.observed.pending_pairing_requests = Vec::new();
                 cx.notify();
             });
         })
@@ -754,10 +719,10 @@ impl Shell {
     }
 
     /// The Shared Folders the Settings card last rendered from (a small test
-    /// seam, like `rendered_qr`): the list the async load filled and the card's
-    /// actions keep in step with the control face (issue #81).
+    /// seam, like `rendered_qr`): the list the observation poll last read from
+    /// the control face (issues #81, #102).
     pub fn shared_folders(&self) -> &[PathBuf] {
-        &self.shared_folders
+        &self.observed.shared_folders
     }
 
     /// Runs the injected folder picker (issue #80) and, for a picked folder,
@@ -765,55 +730,29 @@ impl Shell {
     /// on the UI thread like every other GPUI interaction; only the Host call
     /// crosses to the runtime. A duplicate pick is a control-face no-op
     /// (`add_shared_folder` already refuses to add the same canonical path
-    /// twice), and a cancelled pick changes nothing.
+    /// twice), and a cancelled pick changes nothing. The cards follow on the
+    /// next observation round, which also picks up the default Receive Folder
+    /// a first add gives (issues #82, #102).
     fn pick_and_add_shared_folder(&mut self, cx: &mut Context<Self>) {
         let Some(picked) = self.folder_picker.pick_folder() else {
             return;
         };
         let host = Arc::clone(&self.host);
-        cx.spawn(async move |this, cx| {
-            let (result, folders, receive_folder) = {
-                let mut host = host.lock().await;
-                let result = host.add_shared_folder(&picked);
-                // Read the list and the Receive Folder back so the cards
-                // render what the control face stores, whatever the pick
-                // spelled and however the add changed the default (issue #82).
-                let folders = host.shared_folders();
-                let receive_folder = host.receive_folder();
-                (result, folders, receive_folder)
-            };
-            let _ = this.update(cx, |this, cx| {
-                if result.is_ok() {
-                    this.shared_folders = folders;
-                    this.receive_folder = receive_folder;
-                }
-                cx.notify();
-            });
+        cx.spawn(async move |_this, _cx| {
+            let _ = host.lock().await.add_shared_folder(&picked);
         })
         .detach();
     }
 
     /// Removes one Shared Folder through the control face's
-    /// `remove_shared_folder` and re-renders the cards from the list and the
-    /// Receive Folder the control face then reports: removing the last folder
-    /// drops the Receive Folder's default with it (issue #82). A removal that
-    /// races another window is already a no-op there, so the error stays
-    /// unactionable.
+    /// `remove_shared_folder`: removing the last folder drops the Receive
+    /// Folder's default with it (issue #82), and both cards follow on the next
+    /// observation round (issue #102). A removal that races another window is
+    /// already a no-op there, so the error stays unactionable.
     fn remove_shared_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.host);
-        cx.spawn(async move |this, cx| {
-            let (folders, receive_folder) = {
-                let mut host = host.lock().await;
-                let _ = host.remove_shared_folder(&folder);
-                let folders = host.shared_folders();
-                let receive_folder = host.receive_folder();
-                (folders, receive_folder)
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.shared_folders = folders;
-                this.receive_folder = receive_folder;
-                cx.notify();
-            });
+        cx.spawn(async move |_this, _cx| {
+            let _ = host.lock().await.remove_shared_folder(&folder);
         })
         .detach();
     }
@@ -826,25 +765,15 @@ impl Shell {
 
     /// Runs the injected folder picker (issue #80) and, for a picked folder,
     /// sets the Receive Folder through the control face's
-    /// `set_receive_folder(Some)` and re-renders the field from the value the
-    /// control face stores. A cancelled pick changes nothing.
+    /// `set_receive_folder(Some)`. A cancelled pick changes nothing; the field
+    /// follows the control face on the next observation round (issue #102).
     fn pick_and_set_receive_folder(&mut self, cx: &mut Context<Self>) {
         let Some(picked) = self.folder_picker.pick_folder() else {
             return;
         };
         let host = Arc::clone(&self.host);
-        cx.spawn(async move |this, cx| {
-            let folder = {
-                let mut host = host.lock().await;
-                // Best-effort: a failed write keeps the previous value; the
-                // read-back below shows whatever the control face stores.
-                let _ = host.set_receive_folder(Some(&picked));
-                host.receive_folder()
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.receive_folder = folder;
-                cx.notify();
-            });
+        cx.spawn(async move |_this, _cx| {
+            let _ = host.lock().await.set_receive_folder(Some(&picked));
         })
         .detach();
     }
@@ -852,25 +781,16 @@ impl Shell {
     /// Applies the concurrency field's text to the limit when it is at least
     /// 1, persisting it through the control face's `set_concurrency`; a
     /// smaller draft keeps the last valid limit and shows the error, so a
-    /// value below 1 never reaches the control face (which refuses zero).
+    /// value below 1 never reaches the control face (which refuses zero). The
+    /// field re-seeds from the observed limit on its next change (issue #102).
     fn apply_concurrency_input(&mut self, cx: &mut Context<Self>) {
         match self.concurrency_input.parse::<u32>() {
             Ok(limit) if limit >= 1 => {
                 self.concurrency_error = None;
                 let host = Arc::clone(&self.host);
-                cx.spawn(async move |this, cx| {
-                    let persisted = {
-                        let mut host = host.lock().await;
-                        // Best-effort: a failed write keeps the previous value;
-                        // the read-back below shows whatever the control face
-                        // stores.
-                        let _ = host.set_concurrency(limit);
-                        host.concurrency()
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        this.concurrency_input = persisted.to_string();
-                        cx.notify();
-                    });
+                cx.spawn(async move |_this, _cx| {
+                    // Best-effort: a failed write keeps the previous value.
+                    let _ = host.lock().await.set_concurrency(limit);
                 })
                 .detach();
             }
@@ -929,35 +849,32 @@ impl Shell {
         }
     }
 
-    /// The text the QR encodes (issue #61): the composed URL plus the cached
-    /// Pairing Token (`?pair_token=…`) while a password is set, and the bare URL
-    /// otherwise (docs/host-api.md §3). The token is whatever the control face
-    /// last reported; the window does not re-read or expire it at render, so a
-    /// spent or expired token keeps showing until Regenerate replaces it.
-    /// `None` while stopped, when there is no URL to encode.
+    /// The text the QR encodes (issue #61): the composed URL plus the observed
+    /// Pairing Token (`?pair_token=…`) while a password is set, and the bare
+    /// URL otherwise (docs/host-api.md §3). The token is whatever the
+    /// observation poll last read from the control face (issue #102); the
+    /// window does not re-read or expire it at render, so a spent or expired
+    /// token keeps showing until Regenerate replaces it. `None` while stopped,
+    /// when there is no URL to encode.
     fn qr_payload(&self) -> Option<String> {
         let url = self.connection_url.as_deref()?;
-        match &self.pairing_token {
-            Some(token) if self.password_set => Some(format!("{url}?pair_token={}", token.token)),
+        match &self.observed.pairing_token {
+            Some(token) if self.observed.password_set => {
+                Some(format!("{url}?pair_token={}", token.token))
+            }
             _ => Some(url.to_string()),
         }
     }
 
     /// Replaces the QR's Pairing Token through the control face's
     /// `regenerate_pairing_token` (issue #58), which invalidates the previous
-    /// value host-side immediately, and re-renders the QR with the new one
-    /// (issue #61). The old scan stops working; the fresh scan joins.
+    /// value host-side immediately. The QR re-renders with the fresh token on
+    /// the next observation round (issues #61, #102). The old scan stops
+    /// working; the fresh scan joins.
     fn regenerate_qr_token(&mut self, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.host);
-        cx.spawn(async move |this, cx| {
-            let token = {
-                let host = host.lock().await;
-                host.regenerate_pairing_token()
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.pairing_token = token;
-                cx.notify();
-            });
+        cx.spawn(async move |_this, _cx| {
+            let _ = host.lock().await.regenerate_pairing_token();
         })
         .detach();
     }
@@ -1008,7 +925,9 @@ impl Shell {
     /// password through the control face's `set_password` (issue #56). The
     /// plaintext leaves the input fields only for that synchronous
     /// hashing-and-persist call; the drafts are cleared before the await, so no
-    /// copy lingers in a field once the call returns.
+    /// copy lingers in a field once the call returns. The card's set state and
+    /// the minted Pairing Token follow on the next observation round
+    /// (issues #60, #102).
     fn submit_password(&mut self, cx: &mut Context<Self>) {
         if self.password_enter.is_empty() {
             self.password_error = Some(PASSWORD_EMPTY_ERROR);
@@ -1028,20 +947,10 @@ impl Shell {
         self.password_confirm.clear();
         self.password_error = None;
         cx.spawn(async move |this, cx| {
-            let (result, pairing_token) = {
-                let mut host = host.lock().await;
-                let result = host.set_password(&password);
-                // Setting a password mints a fresh Pairing Token on the control
-                // face (issue #58); read it back so the QR shows it at once
-                // (issue #61).
-                let pairing_token = result.as_ref().ok().and_then(|_| host.pairing_token());
-                (result, pairing_token)
-            };
+            let result = host.lock().await.set_password(&password);
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        this.password_set = true;
-                        this.pairing_token = pairing_token;
                         this.password_flow = PasswordFlow::Idle;
                         this.password_enter.clear();
                         this.password_confirm.clear();
@@ -1059,21 +968,15 @@ impl Shell {
     }
 
     /// Removes the password through the control face's `clear_password`
-    /// (issue #56), flipping the card back to its unset state.
+    /// (issue #56); the card returns to its unset state on the next
+    /// observation round (issue #102), which also sees the discarded Pairing
+    /// Token (issue #58).
     fn confirm_remove_password(&mut self, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.host);
         cx.spawn(async move |this, cx| {
-            let result = {
-                let mut host = host.lock().await;
-                host.clear_password()
-            };
+            let result = host.lock().await.clear_password();
             let _ = this.update(cx, |this, cx| {
                 if result.is_ok() {
-                    this.password_set = false;
-                    // Removing the password discards the Pairing Token host-side
-                    // (issue #58), so the QR must not keep carrying one (issue
-                    // #61).
-                    this.pairing_token = None;
                     this.password_flow = PasswordFlow::Idle;
                 }
                 cx.notify();
@@ -1721,10 +1624,12 @@ impl Shell {
     }
 
     /// The Receive Folder card (docs/design/README.md, "Settings"; issue #82):
-    /// a mono TextField showing the control face's Receive Folder — the
-    /// `<first Shared Folder>\Received` default while no choice is stored —
-    /// or the coherent unset state while there is no Shared Folder and no
+    /// a mono TextField showing the observation snapshot's Receive Folder —
+    /// the `<first Shared Folder>\Received` default while no choice is stored
+    /// — or the coherent unset state while there is no Shared Folder and no
     /// choice either, plus the Browse… action behind the #80 picker seam.
+    /// The value follows the control face on the next observation round
+    /// (issue #102).
     fn render_receive_folder_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut card = div()
             .id("receive-folder-card")
@@ -1746,7 +1651,7 @@ impl Shell {
                     .text_color(rgba(colors::TEXT_SECONDARY))
                     .child(RECEIVE_FOLDER_TITLE),
             );
-        card = match &self.receive_folder {
+        card = match &self.observed.receive_folder {
             Some(folder) => card.child(
                 div()
                     .id("receive-folder-row")
@@ -1783,9 +1688,11 @@ impl Shell {
 
     /// The Transfers card (docs/design/README.md, "Settings"; issue #82):
     /// the card title follows the design's Settings section name; its
-    /// concurrency field applies the limit the control face reports, editable
-    /// with the port field's text-input pattern (focus, digits, validation); a
-    /// draft below 1 shows the error and keeps the last valid limit.
+    /// concurrency field applies the limit the control face reports —
+    /// re-seeded from the observation snapshot on every limit change
+    /// (issue #102) — editable with the port field's text-input pattern
+    /// (focus, digits, validation); a draft below 1 shows the error and keeps
+    /// the last valid limit.
     fn render_concurrency_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let concurrency_input = self.concurrency_input.clone();
         let concurrency_error = self.concurrency_error;
@@ -1877,10 +1784,10 @@ impl Shell {
     /// The Shared Folders card (docs/design/README.md, "Settings"; issue #81):
     /// one row per Shared Folder showing its canonical path with a Remove
     /// action, an empty state when none exist, and the "Add folder…" action
-    /// behind the #80 picker seam. The list is the control face's, kept in
-    /// step by this card's own actions.
+    /// behind the #80 picker seam. The list is the observation snapshot's
+    /// (issue #102), so it stays the control face's.
     fn render_shared_folders_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.shared_folders.is_empty();
+        let empty = self.observed.shared_folders.is_empty();
         let mut card = div()
             .id("shared-folders-card")
             .test_support()
@@ -1913,6 +1820,7 @@ impl Shell {
             );
         } else {
             let rows = self
+                .observed
                 .shared_folders
                 .iter()
                 .enumerate()
@@ -1977,16 +1885,16 @@ impl Shell {
     }
 
     /// The password card (docs/design/README.md, "Connection"): its set/unset
-    /// state read from the control face, plus the inline set form or remove
-    /// confirmation (issue #60). Sits below the adapter/port/address card in the
-    /// same settings column.
+    /// state read from the observation snapshot (issue #102), plus the inline
+    /// set form or remove confirmation (issue #60). Sits below the
+    /// adapter/port/address card in the same settings column.
     fn render_password_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (pill, tone) = if self.password_set {
+        let (pill, tone) = if self.observed.password_set {
             (PASSWORD_SET_PILL, Tone::Success)
         } else {
             (PASSWORD_UNSET_PILL, Tone::Neutral)
         };
-        let body = if self.password_set {
+        let body = if self.observed.password_set {
             PASSWORD_SET_BODY
         } else {
             PASSWORD_UNSET_BODY
@@ -2024,7 +1932,7 @@ impl Shell {
 
         let action: AnyElement = match self.password_flow {
             PasswordFlow::Idle => {
-                if self.password_set {
+                if self.observed.password_set {
                     Button::new("password-remove-action")
                         .danger()
                         .label(PASSWORD_REMOVE_ACTION)
@@ -2233,7 +2141,7 @@ impl Shell {
         // The token-only controls appear exactly while a password is set: the
         // expiry note states the Pairing Token's rules and Regenerate swaps the
         // token the QR carries (issue #61).
-        let token_controls = self.password_set.then(|| {
+        let token_controls = self.observed.password_set.then(|| {
             div()
                 .id("qr-token-controls")
                 .test_support()
@@ -4839,8 +4747,9 @@ mod tests {
         );
     }
 
-    /// After Stop, the observed pending list is empty — immediately, and on the
-    /// poll rounds that keep running against the stopped Host (issue #84).
+    /// After Stop, the observed pending list is empty on the observation round
+    /// that follows the Stop, and on the poll rounds that keep running against
+    /// the stopped Host (issues #84, #102).
     #[gpui_kit::test]
     async fn stopping_clears_the_observed_pending_list(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -4872,13 +4781,14 @@ mod tests {
         })
         .await;
 
-        // Stop: the run's Pairing requests clear with the Host's run.
+        // Stop: the run's Pairing requests clear with the Host's run, and the
+        // window follows on the next observation round (issue #102).
         click_server_toggle(cx, window);
         wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Stopped));
-        assert!(
-            cx.read(|cx| shell.read(cx).pending_pairing_requests().is_empty()),
-            "Stop clears the observed pending list"
-        );
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            shell.read(cx).pending_pairing_requests().is_empty()
+        })
+        .await;
 
         // And they stay empty while the poll keeps running against the stopped
         // Host.

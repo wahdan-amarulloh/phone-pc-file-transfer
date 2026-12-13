@@ -344,7 +344,8 @@ pub(crate) fn wait_for_server_state(
 
 /// Renders frames until the window satisfies `ready`, so asynchronous
 /// updates (the adapter list, a composed URL) can be observed through the
-/// UI rather than the entity.
+/// UI rather than the entity. The loop advances the test clock, so the
+/// observation poll's timers fire between rounds.
 pub(crate) fn wait_for_window(
     cx: &mut TestAppContext,
     window: gpui_kit::AnyWindowHandle,
@@ -352,6 +353,7 @@ pub(crate) fn wait_for_window(
 ) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        cx.executor().advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         let is_ready = cx
             .update_window(window, |_, window, cx| {
