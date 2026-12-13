@@ -836,14 +836,15 @@ impl Host {
 
     /// Approves a pending Pairing request by `pairing_request_id` (issue #78):
     /// creates the Device and its Session, and moves the request to approved,
-    /// so the next poll sets the cookie. No `device_token` is ever minted
-    /// (#64 owns that). An unknown or already-resolved id is an error, never
-    /// a panic.
+    /// so the next poll sets the cookie — and mints that Device Token
+    /// (issue #93). A Companion App request is admitted through the Companion
+    /// Device store, reusing a known Device's record by identity (§4.2).
+    /// An unknown or already-resolved id is an error, never a panic.
     pub fn approve_pairing_request(
         &self,
         pairing_request_id: &str,
     ) -> Result<(), PairingActionError> {
-        api::approve_pairing_request(&self.state, pairing_request_id)
+        api::approve_pairing_request(&self.state, &self.companion_devices, pairing_request_id)
     }
 
     /// Denies a pending Pairing request by `pairing_request_id` (issue #78):

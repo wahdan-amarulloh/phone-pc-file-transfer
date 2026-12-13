@@ -19,7 +19,8 @@ use std::sync::MutexGuard;
 use serde::Serialize;
 
 use crate::{
-    ConnectedDevice, DeviceActionError, PairingActionError, PendingPairingRequest, TransferRecord,
+    companion_devices, ConnectedDevice, DeviceActionError, PairingActionError,
+    PendingPairingRequest, TransferRecord,
 };
 
 /// A Device known to the Host for this run.
@@ -84,6 +85,11 @@ pub(crate) struct PairingRequest {
     pub(crate) display_name: String,
     /// `"web"` or `"companion"`, carried to the Device creation on approval.
     pub(crate) kind: &'static str,
+    /// The reported identity the request will admit (issue #93): for a
+    /// Companion App request, `device_name` else `model`, the same string the
+    /// store keys its records on, so the approval can reuse a known Device's
+    /// record as §4.2 does. Empty for a Web Client request.
+    pub(crate) identity: String,
     /// When the request was held, in milliseconds since the Unix epoch.
     pub(crate) asked_ms: u64,
     pub(crate) state: PairingState,
@@ -91,8 +97,11 @@ pub(crate) struct PairingRequest {
     pub(crate) device: Option<Device>,
     /// The opaque cookie token of the Session created on approval.
     pub(crate) session_token: Option<String>,
-    /// Whether the approved poll already set the cookie (single mint, §4.3).
+    /// Whether the approved poll already set the cookie (single mint, §4.3),
+    /// and, for a Companion App request, whether the Device Token was already
+    /// minted and delivered (issue #93: exactly once).
     pub(crate) cookie_delivered: bool,
+    pub(crate) token_delivered: bool,
 }
 
 /// The state of a Transfer row (issue #88): `running` while the Host writes the
@@ -723,14 +732,17 @@ impl Registry {
     }
 
     /// Marks the approved poll's cookie as delivered, so a second poll does
-    /// not re-mint one (docs/host-api.md §4.3).
-    pub(crate) fn mark_cookie_delivered(&mut self, pairing_request_id: &str) {
+    /// not re-mint one (docs/host-api.md §4.3), and, for a Companion App
+    /// request, the Device Token as delivered, so it is never minted twice
+    /// (issue #93).
+    pub(crate) fn mark_delivered(&mut self, pairing_request_id: &str, token_delivered: bool) {
         if let Some(request) = self
             .pairing_requests
             .iter_mut()
             .find(|request| request.pairing_request_id == pairing_request_id)
         {
             request.cookie_delivered = true;
+            request.token_delivered = token_delivered;
         }
     }
 
@@ -756,10 +768,16 @@ impl Registry {
     /// Approves a pending Pairing request (issue #78): creates the Device and
     /// its Session, and moves the request to `approved`, so the next poll sets
     /// the cookie. An already-known Web Client Device is reused and its Session
-    /// replaced (issue #79's re-pair identity). An unknown or already-resolved
-    /// id is an error, never a panic.
+    /// replaced (issue #79's re-pair identity); a Companion App request reuses
+    /// a known Companion Device's record by its reported identity as §4.2 does
+    /// (issue #93). The Device Token is minted by the poll, never here
+    /// (issue #93), and the approval persists nothing: if the Host stops
+    /// before the first poll, the Device pairs again from scratch — the Host
+    /// never stores a token the app was never shown. An unknown or
+    /// already-resolved id is an error, never a panic.
     pub(crate) fn approve_pairing_request(
         &mut self,
+        companion_devices: &mut companion_devices::CompanionDeviceStore,
         pairing_request_id: &str,
         now_ms: u64,
     ) -> Result<(), PairingActionError> {
@@ -777,14 +795,44 @@ impl Registry {
         let remote_ip = self.pairing_requests[index].remote_ip.clone();
         let display_name = self.pairing_requests[index].display_name.clone();
         let kind = self.pairing_requests[index].kind;
-        let (device, _session, token) =
-            self.admit_or_repair(browser, remote_ip, display_name, kind);
+        let identity = self.pairing_requests[index].identity.clone();
+
+        // The Device and its Session are created here; the Device Token is
+        // not (issue #93): the approved poll mints it, shows it, and only
+        // then persists its hash. Nothing about the token is stored before
+        // the app has been shown it.
+        let (device, _session, token) = if kind == "companion" {
+            // A known Companion Device re-pairs into its store record — its
+            // `device_id`, and the display name as the Host user's rename
+            // left it (§4.2); its poll mints no token. An unknown identity
+            // pairs as a new Device whose record is still only in memory;
+            // the poll persists it with the token's hash before handing the
+            // token over (issue #93).
+            let record = companion_devices.find(&identity);
+            let (device_id, display_name) = match &record {
+                Some(record) => {
+                    let display_name = self
+                        .devices
+                        .get(&record.device_id)
+                        .map(|known| known.display_name.clone())
+                        .unwrap_or_else(|| record.display_name.clone());
+                    (record.device_id.clone(), display_name)
+                }
+                None => (super::mint_id("dev_", 6), display_name.clone()),
+            };
+            let (device, session, token) =
+                self.admit_companion(&device_id, display_name, browser, remote_ip);
+            (device, session, token)
+        } else {
+            self.admit_or_repair(browser, remote_ip, display_name, kind)
+        };
 
         let request = &mut self.pairing_requests[index];
         request.state = PairingState::Approved;
         request.device = Some(device);
         request.session_token = Some(token);
         request.cookie_delivered = false;
+        request.token_delivered = false;
         Ok(())
     }
 

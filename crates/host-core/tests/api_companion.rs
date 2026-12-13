@@ -849,3 +849,406 @@ async fn companion_pair_with_a_password_set_keeps_the_password_branch() {
 
     host.stop().await;
 }
+
+/// Polls a Pairing request and returns the response (docs/host-api.md §4.3).
+async fn poll(
+    host: &TestHost,
+    client: &reqwest::Client,
+    pairing_request_id: &str,
+) -> reqwest::Response {
+    client
+        .get(format!("{}/api/pair/{}", host.url(), pairing_request_id))
+        .send()
+        .await
+        .expect("GET /api/pair/{id} reaches the Host")
+}
+
+/// The `pairing_request_id` from a 202 pending response body.
+async fn pending_request_id(response: reqwest::Response) -> String {
+    let body = body_json(response).await;
+    body["pairing_request_id"]
+        .as_str()
+        .expect("the pending shape carries a pairing_request_id")
+        .to_string()
+}
+
+/// With Approval on, a Companion App pair is still held: 202
+/// `pending_approval` with a `pairing_request_id`, a poll before approval
+/// answers `pending`, and no Device exists yet (issue #93, docs/host-api.md
+/// §4.2–§4.3).
+#[tokio::test]
+async fn approval_on_holds_a_companion_pair_and_the_poll_answers_pending() {
+    let mut host = TestHost::new();
+    host.start().await;
+    assert!(
+        host.approval_required(),
+        "Approval is on by default on the control face"
+    );
+
+    let response = pair(
+        &host,
+        host.client(),
+        companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "the Companion App pair is held for Approval"
+    );
+    assert!(
+        set_cookie(&response).is_none(),
+        "a held pair sets no cookie"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "pending_approval", "{body}");
+    assert_eq!(body["poll_after_ms"], 2000, "{body}");
+    let pairing_request_id = body["pairing_request_id"]
+        .as_str()
+        .expect("the pending shape carries a pairing_request_id")
+        .to_string();
+
+    // The held request is listed for the Host user with the identity the
+    // Companion App reported (issue #93: the held request records what it
+    // will admit).
+    let pending = host.pending_pairing_requests();
+    assert_eq!(pending.len(), 1, "the held request is offered for approval");
+    assert_eq!(
+        pending[0].pairing_request_id, pairing_request_id,
+        "the listed request is the one just minted"
+    );
+    assert_eq!(
+        pending[0].display_name, "Pixel 6a",
+        "the held request carries the Companion App's reported name: {pending:?}"
+    );
+
+    // A poll before approval answers pending: no Device, no cookie.
+    let poll = poll(&host, host.client(), &pairing_request_id).await;
+    assert_eq!(poll.status(), StatusCode::OK, "a known id polls 200");
+    assert!(set_cookie(&poll).is_none(), "a pending poll sets no cookie");
+    let body = body_json(poll).await;
+    assert_eq!(body["status"], "pending", "{body}");
+    assert!(
+        body.get("device").is_none() && body.get("device_token").is_none(),
+        "a pending poll carries no Device and no token: {body}"
+    );
+    assert!(
+        host.connected_devices().is_empty(),
+        "no Device exists before the approval"
+    );
+
+    host.stop().await;
+}
+
+/// The first approved poll mints the Device Token, persists only its hash,
+/// and answers 200 with `status: "approved"`, the Device and a
+/// `device_token`, setting the Session cookie exactly as today. A second
+/// poll answers the same status and Device with no `device_token` and no
+/// `Set-Cookie` (issue #93, docs/host-api.md §4.3).
+#[tokio::test]
+async fn the_first_approved_poll_mints_a_device_token_exactly_once() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_approval_required(false);
+    host.set_approval_required(true);
+
+    let pairing_request_id = pending_request_id(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+
+    host.approve_pairing_request(&pairing_request_id)
+        .expect("approving a pending request succeeds");
+
+    let first = poll(&host, host.client(), &pairing_request_id).await;
+    assert_eq!(
+        first.status(),
+        StatusCode::OK,
+        "the first approved poll answers 200"
+    );
+    let cookie = set_cookie(&first).expect("the first approved poll sets the session cookie");
+    assert!(
+        cookie.starts_with("host_session="),
+        "the Session cookie exactly as today: {cookie}"
+    );
+    let body = body_json(first).await;
+    assert_eq!(body["status"], "approved", "{body}");
+    assert_eq!(body["device"]["kind"], "companion", "{body}");
+    assert_eq!(body["device"]["display_name"], "Pixel 6a", "{body}");
+    let token = body["device_token"]
+        .as_str()
+        .expect("the first approved poll carries a device_token")
+        .to_string();
+    assert!(
+        token.starts_with("dt_") && token.len() > "dt_".len(),
+        "the Device Token carries the reader-only dt_ prefix: {token}"
+    );
+
+    // The plaintext token never reaches the disk: only its hash is stored.
+    assert_no_app_data_bytes_contain(&host, &token);
+
+    // The second poll: same status, same Device, no token, no cookie.
+    let second = poll(&host, host.client(), &pairing_request_id).await;
+    assert_eq!(second.status(), StatusCode::OK, "still approved");
+    assert!(
+        set_cookie(&second).is_none(),
+        "a second approved poll re-mints no cookie"
+    );
+    let body = body_json(second).await;
+    assert_eq!(body["status"], "approved", "{body}");
+    assert_eq!(
+        body["device"]["kind"], "companion",
+        "the same Device is reported: {body}"
+    );
+    assert!(
+        body.get("device_token").is_none(),
+        "the token is delivered exactly once: {body}"
+    );
+
+    // The cookie the first poll minted admits a Session naming that Device.
+    let session = host
+        .client()
+        .get(format!("{}/api/session", host.url()))
+        .send()
+        .await
+        .expect("GET /api/session reaches the Host");
+    assert_eq!(
+        session.status(),
+        StatusCode::OK,
+        "the approved poll's cookie admits the Session"
+    );
+    let session = body_json(session).await;
+    assert_eq!(
+        session["device"]["display_name"], "Pixel 6a",
+        "the Session names the Device the poll reported: {session}"
+    );
+
+    host.stop().await;
+}
+
+/// A held request denied through the control face never mints or persists a
+/// token: the poll answers `denied` with no token, no cookie, and no store
+/// file at all (issue #93, docs/host-api.md §4.3).
+#[tokio::test]
+async fn a_denied_companion_request_polls_denied_with_no_token_and_no_cookie() {
+    let mut host = TestHost::new();
+    host.start().await;
+
+    let pairing_request_id = pending_request_id(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+
+    host.deny_pairing_request(&pairing_request_id)
+        .expect("denying a pending request succeeds");
+
+    let response = poll(&host, host.client(), &pairing_request_id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        set_cookie(&response).is_none(),
+        "a denied poll sets no cookie"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "denied", "{body}");
+    assert!(
+        body.get("device_token").is_none() && body.get("device").is_none(),
+        "a denied poll carries no token and no Device: {body}"
+    );
+    assert!(
+        !host.app_data().join(COMPANION_DEVICES_FILE).is_file(),
+        "a denied request never mints or persists a token"
+    );
+
+    host.stop().await;
+}
+
+/// A held request left to expire never mints or persists a token: the poll
+/// answers `expired` with no token, no cookie, and no store file (issue #93,
+/// docs/host-api.md §4.3).
+#[tokio::test]
+async fn an_expired_companion_request_polls_expired_with_no_token_and_no_cookie() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_pairing_expiry_ms(150);
+
+    let pairing_request_id = pending_request_id(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let response = poll(&host, host.client(), &pairing_request_id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        set_cookie(&response).is_none(),
+        "an expired poll sets no cookie"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "expired", "{body}");
+    assert!(
+        body.get("device_token").is_none() && body.get("device").is_none(),
+        "an expired poll carries no token and no Device: {body}"
+    );
+    assert!(
+        !host.app_data().join(COMPANION_DEVICES_FILE).is_file(),
+        "an expired request never mints or persists a token"
+    );
+
+    host.stop().await;
+}
+
+/// A known Companion Device pairing again while Approval is on is held like
+/// any other; after the approval its poll reuses the Device record — the same
+/// `device_id` — sets the cookie, and carries **no** `device_token`
+/// (issue #93, docs/host-api.md §4.2's re-pair rule through §4.3).
+#[tokio::test]
+async fn a_known_device_pairing_again_under_approval_gets_no_token_on_the_approved_poll() {
+    let mut host = TestHost::new();
+    host.start().await;
+
+    // First Pairing while Approval is off: the Device is minted and known.
+    host.set_approval_required(false);
+    let first = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let device_id = first["device"]["device_id"]
+        .as_str()
+        .expect("the first pair carries a device_id")
+        .to_string();
+
+    // The known Device pairs again while Approval is on: held.
+    host.set_approval_required(true);
+    let held = pair(
+        &host,
+        host.client(),
+        companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+    )
+    .await;
+    assert_eq!(
+        held.status(),
+        StatusCode::ACCEPTED,
+        "a known Device is still held while Approval is on"
+    );
+    let pairing_request_id = pending_request_id(held).await;
+
+    host.approve_pairing_request(&pairing_request_id)
+        .expect("approving the held request succeeds");
+
+    let response = poll(&host, host.client(), &pairing_request_id).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        set_cookie(&response).is_some(),
+        "the approved poll sets the session cookie as usual"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "approved", "{body}");
+    assert_eq!(
+        body["device"]["device_id"], device_id,
+        "the poll reuses the known Device record: {body}"
+    );
+    assert!(
+        body.get("device_token").is_none(),
+        "no device_token for a Device the Host already knows: {body}"
+    );
+
+    host.stop().await;
+}
+
+/// If the Host stops between the approval and the first poll, no token was
+/// minted or stored: the Device can pair again and receive one. The approved
+/// request's poll after the Stop is 404, the store carries no token, and the
+/// re-pair is minted a fresh token (issue #93).
+#[tokio::test]
+async fn a_stop_before_the_first_poll_leaves_no_token_and_the_device_pairs_again() {
+    let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+    let mut host = TestHost::over_app_data(app_data.path());
+    host.start().await;
+
+    let pairing_request_id = pending_request_id(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+
+    host.approve_pairing_request(&pairing_request_id)
+        .expect("the approval succeeds");
+
+    // Stop before any poll: no token was ever minted or stored.
+    host.stop().await;
+
+    assert!(
+        !app_data.path().join(COMPANION_DEVICES_FILE).is_file(),
+        "the Host must never persist a token the app was never shown"
+    );
+
+    // The fresh Host over the same app-data does not know the request, and
+    // the same identity pairs again as a new Companion App Device, minted a
+    // token it is actually shown this time.
+    let mut second_host = TestHost::over_app_data(app_data.path());
+    second_host.start().await;
+    second_host.set_approval_required(false);
+
+    let poll = second_host
+        .client()
+        .get(format!(
+            "{}/api/pair/{}",
+            second_host.url(),
+            pairing_request_id
+        ))
+        .send()
+        .await
+        .expect("GET /api/pair/{id} reaches the Host");
+    assert_eq!(
+        poll.status(),
+        StatusCode::NOT_FOUND,
+        "the old request id died with the Stop"
+    );
+
+    let re_pair = body_json(
+        pair(
+            &second_host,
+            second_host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(re_pair["status"], "approved", "{re_pair}");
+    let token = re_pair["device_token"]
+        .as_str()
+        .expect("the re-pair is minted a token the app is shown")
+        .to_string();
+    assert!(
+        token.starts_with("dt_"),
+        "the fresh token carries the reader-only dt_ prefix: {token}"
+    );
+    assert_no_app_data_bytes_contain(&second_host, &token);
+
+    second_host.stop().await;
+}

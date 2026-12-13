@@ -129,12 +129,20 @@ pub(crate) fn pending_pairing_requests(state: &SharedRegistry) -> Vec<PendingPai
 }
 
 /// Approves a pending Pairing request (issue #78): creates the Device and its
-/// Session, so the next poll sets the cookie.
+/// Session, so the next poll sets the cookie — and mints that Device Token
+/// (issue #93). A Companion App request is admitted through the Companion
+/// Device store, reusing a known Device's record by its reported identity
+/// (issue #93, §4.2). No token is minted here; the approved poll mints it.
 pub(crate) fn approve_pairing_request(
     state: &SharedRegistry,
+    companion_devices: &SharedCompanionDevices,
     pairing_request_id: &str,
 ) -> Result<(), PairingActionError> {
-    registry::lock(state).approve_pairing_request(pairing_request_id, now_ms())
+    registry::lock(state).approve_pairing_request(
+        &mut companion_devices::lock(companion_devices),
+        pairing_request_id,
+        now_ms(),
+    )
 }
 
 /// Denies a pending Pairing request (issue #78): the client's poll returns
@@ -442,15 +450,25 @@ async fn pair(
         registry.add_pairing_request(registry::PairingRequest {
             browser: user_agent::browser_family(user_agent).to_string(),
             remote_addr: remote.to_string(),
-            remote_ip,
+            remote_ip: remote_ip.clone(),
             display_name,
             kind,
+            // The identity the request will admit (issue #93): a Companion
+            // App request carries its reported identity so the approval
+            // reuses a known Device's record as §4.2 does; a Web Client
+            // request needs none.
+            identity: if kind == "companion" {
+                companion_identity(&request, user_agent, &remote_ip)
+            } else {
+                String::new()
+            },
             asked_ms: now_ms(),
             pairing_request_id: pairing_request_id.clone(),
             state: registry::PairingState::Pending,
             device: None,
             session_token: None,
             cookie_delivered: false,
+            token_delivered: false,
         });
         drop(registry);
         return json(
@@ -547,6 +565,17 @@ async fn pair(
 /// minting the Session on the first approved poll only — a second poll
 /// re-mints no cookie), `denied`, or `expired` (no cookie ever). An unknown id
 /// is 404 `not_found` in the error envelope.
+///
+/// The Device Token (issue #93, docs/host-api.md §4.3): the first approved
+/// poll of a Companion App request mints it (64-b's minting and hashing),
+/// persists only its hash — the save must succeed before the token leaves the
+/// Host, so a failed write answers 500 `server_error` and no token or cookie
+/// exists anywhere — and delivers it exactly once, alongside the cookie. A
+/// second poll answers the same status and Device with no token and no
+/// cookie: a lost token means pairing again. A denied or expired request
+/// never reaches here with a token, and a Web Client request is never minted
+/// one. A known Companion Device's poll reuses its record and carries no
+/// token (§4.2's re-pair rule).
 async fn poll_pair(
     State(state): State<NetworkState>,
     Path(pairing_request_id): Path<String>,
@@ -567,33 +596,74 @@ async fn poll_pair(
                 .device
                 .clone()
                 .expect("an approved request carries its Device");
+            let is_companion = device.kind == "companion";
+            let minted = request.token_delivered;
             if request.cookie_delivered {
                 drop(registry);
-                json(
+                return json(
                     StatusCode::OK,
                     &PairApproved {
                         status: "approved",
                         device,
                         device_token: None,
                     },
-                )
-            } else {
-                let token = request
-                    .session_token
-                    .clone()
-                    .expect("an approved request carries its Session token");
-                registry.mark_cookie_delivered(&pairing_request_id);
-                drop(registry);
-                json_with_cookie(
-                    StatusCode::OK,
-                    &PairApproved {
-                        status: "approved",
-                        device,
-                        device_token: None,
-                    },
-                    cookies::session_cookie(&token),
-                )
+                );
             }
+            let token = request
+                .session_token
+                .clone()
+                .expect("an approved request carries its Session token");
+
+            // The first approved poll of a Companion App request mints the
+            // Device Token and persists its hash BEFORE anything is answered
+            // (issue #93): a failed save means no token was minted, no hash
+            // was stored, and the app pairs again — the Host never persists a
+            // token the app was never shown, and never shows one it would
+            // forget. A known Companion Device's identity is already in the
+            // store, so its poll mints no token (§4.2's re-pair rule); a new
+            // Device's identity is not, so its poll mints exactly one and
+            // records it keyed by the Device created at the approval.
+            let device_token = if is_companion && !minted {
+                let identity = request.identity.clone();
+                let known = companion_devices::lock(&state.companion_devices).find(&identity);
+                match known {
+                    // Known Device: no token on the approved poll.
+                    Some(_) => None,
+                    None => {
+                        let device_token = mint_id("dt_", 32);
+                        let record = companion_devices::CompanionDeviceRecord {
+                            device_id: device.device_id.clone(),
+                            identity,
+                            display_name: device.display_name.clone(),
+                            token_hash: companion_devices::token_hash(&device_token),
+                        };
+                        // Persist before returning (issue #92's rule, on the
+                        // poll path): a failed write hands out nothing.
+                        let persisted =
+                            companion_devices::lock(&state.companion_devices).admit(record);
+                        if let Err(error) = persisted {
+                            drop(registry);
+                            eprintln!("saving the Companion Device store failed: {error}");
+                            return server_error("Pairing could not be recorded; try again.");
+                        }
+                        Some(device_token)
+                    }
+                }
+            } else {
+                None
+            };
+
+            registry.mark_delivered(&pairing_request_id, device_token.is_some());
+            drop(registry);
+            json_with_cookie(
+                StatusCode::OK,
+                &PairApproved {
+                    status: "approved",
+                    device,
+                    device_token,
+                },
+                cookies::session_cookie(&token),
+            )
         }
         registry::PairingState::Denied => {
             drop(registry);
