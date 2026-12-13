@@ -143,17 +143,29 @@ pub struct TransferRecord {
 }
 
 /// An error from renaming or revoking a Device by id (issue #79): the id is
-/// unknown, or the Device was already revoked.
+/// unknown, the Device was already revoked, or the persisted Companion Device
+/// store could not be saved.
+///
+/// A store-save failure is its own variant (issue #95), not a `NotFound`
+/// fallback: the network face answers 500 `server_error` when a save fails, so
+/// the control face must not report a save failure as "no such Device" — the
+/// window would otherwise tell the Host user the Device was revoked (or
+/// renamed) when it was not. `NotFound` stays the only signal an unknown or
+/// already-revoked id gives, exactly as #79's tests pin it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceActionError {
     /// The `device_id` does not match a Device the Host knows.
     NotFound,
+    /// The Device was found, but persisting the change to the Companion
+    /// Device store failed; nothing was saved (issue #95).
+    StoreSave,
 }
 
 impl std::fmt::Display for DeviceActionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => f.write_str("the device id is unknown"),
+            Self::StoreSave => f.write_str("the Companion Device store could not be saved"),
         }
     }
 }
@@ -884,23 +896,37 @@ impl Host {
 
     /// Renames a Device by `device_id` (issue #79): the new `display_name` is
     /// kept on the Device record, so a later Session for the same browser
-    /// family and remote address reports the new name. An unknown or
-    /// already-revoked id is an error, never a panic.
+    /// family and remote address reports the new name. For a Companion Device
+    /// the persisted store record is renamed with it (issue #95, §4.2's rename
+    /// rule), keeping the reported identity and the stored token hash — so the
+    /// same Device Token still signs in, reporting the new name. An unknown or
+    /// already-revoked id is an error, never a panic; a store-save failure is
+    /// [`DeviceActionError::StoreSave`].
     pub fn rename_device(
         &self,
         device_id: &str,
         display_name: &str,
     ) -> Result<(), DeviceActionError> {
-        api::rename_device(&self.state, device_id, display_name)
+        api::rename_device(
+            &self.state,
+            &self.companion_devices,
+            device_id,
+            display_name,
+        )
     }
 
     /// Revokes a Device by `device_id` (issue #79): ends its Session and drops
     /// its Device record, so its cookie's next authenticated request is 401
-    /// `session_required` and it leaves the connected list. The same browser
-    /// family and address may pair again through the normal flow. An unknown or
-    /// already-revoked id is an error, never a panic.
+    /// `session_required` and it leaves the connected list. A Companion
+    /// Device's persisted store entry — its Device Token's hash — is deleted
+    /// and the store saved atomically (issue #95, docs/host-api.md §3
+    /// "Revocation"), so the token stops admitting in the same run, after a
+    /// Stop → Start, and on a fresh Host over the same app-data folder; the
+    /// Device pairs again only as a fresh Pairing. An unknown or
+    /// already-revoked id is an error, never a panic; a store-save failure is
+    /// [`DeviceActionError::StoreSave`].
     pub fn revoke_device(&self, device_id: &str) -> Result<(), DeviceActionError> {
-        api::revoke_device(&self.state, device_id)
+        api::revoke_device(&self.state, &self.companion_devices, device_id)
     }
 
     /// Persists `next` and only then adopts it, so a failed save leaves both the

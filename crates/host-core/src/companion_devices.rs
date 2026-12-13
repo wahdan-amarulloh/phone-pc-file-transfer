@@ -117,6 +117,55 @@ impl CompanionDeviceStore {
         self.devices = next.devices;
         Ok(())
     }
+
+    /// Deletes the record with `device_id` and persists the set atomically
+    /// BEFORE the deletion lands in memory (issue #95, docs/host-api.md §3
+    /// "Revocation"): a failed write leaves both the file and the in-memory
+    /// set untouched, so a revoked Device Token stays valid until the Host
+    /// actually saved its deletion. Returns whether a record was removed.
+    pub(crate) fn remove(&mut self, device_id: &str) -> std::io::Result<bool> {
+        if !self
+            .devices
+            .iter()
+            .any(|record| record.device_id == device_id)
+        {
+            return Ok(false);
+        }
+        let next = StoredDevices {
+            devices: self
+                .devices
+                .iter()
+                .filter(|record| record.device_id != device_id)
+                .cloned()
+                .collect(),
+        };
+        save(&next, &self.app_data)?;
+        self.devices = next.devices;
+        Ok(true)
+    }
+
+    /// Renames the record with `device_id` to `display_name` and persists the
+    /// set atomically BEFORE the rename lands in memory (issue #95, §4.2's
+    /// rename rule): the reported `identity` and the `token_hash` are kept, so
+    /// a later pair with the same identity still matches and the stored token
+    /// survives. A failed write leaves both the file and the in-memory set
+    /// untouched. Returns whether a record was renamed.
+    pub(crate) fn rename(&mut self, device_id: &str, display_name: &str) -> std::io::Result<bool> {
+        let Some(index) = self
+            .devices
+            .iter()
+            .position(|record| record.device_id == device_id)
+        else {
+            return Ok(false);
+        };
+        let mut next = StoredDevices {
+            devices: self.devices.clone(),
+        };
+        next.devices[index].display_name = display_name.to_string();
+        save(&next, &self.app_data)?;
+        self.devices = next.devices;
+        Ok(true)
+    }
 }
 
 /// Atomically writes the store to `app_data`, mirroring `settings.rs`: a

@@ -178,21 +178,52 @@ pub(crate) fn transfers(state: &SharedRegistry) -> Vec<TransferRecord> {
     registry::lock(state).transfer_records()
 }
 
-/// Renames a Device by id (issue #79); an unknown or revoked id is an error.
+/// Renames a Device by id (issue #79): an unknown or revoked id is an error.
+/// A Companion Device's persisted store record is renamed with it (issue #95,
+/// §4.2's rename rule), keeping the reported `identity` and `token_hash`
+/// untouched; a save failure is `DeviceActionError::StoreSave`.
 pub(crate) fn rename_device(
     state: &SharedRegistry,
+    companion_devices: &SharedCompanionDevices,
     device_id: &str,
     display_name: &str,
 ) -> Result<(), DeviceActionError> {
-    registry::lock(state).rename_device(device_id, display_name)
+    registry::lock(state).rename_device(device_id, display_name)?;
+    // The store is the rename's durable half (issue #95): the registry holds
+    // only the run's records. A Companion Device record is renamed on disk
+    // too; a Web Client Device has no store record (the spec persists known
+    // Companion App Devices only), so no record renamed is the normal path.
+    companion_devices::lock(companion_devices)
+        .rename(device_id, display_name)
+        .map(|_renamed| ())
+        .map_err(|error| {
+            eprintln!("saving the Companion Device store failed: {error}");
+            DeviceActionError::StoreSave
+        })
 }
 
 /// Revokes a Device by id (issue #79): ends its Session and drops the record.
+/// A Companion Device's persisted store entry — the record carrying its token
+/// hash — is deleted and the store saved atomically (issue #95, docs/host-api.md
+/// §3 "Revocation"), so the Device Token stops admitting on the next Start as
+/// well; a save failure is `DeviceActionError::StoreSave`.
 pub(crate) fn revoke_device(
     state: &SharedRegistry,
+    companion_devices: &SharedCompanionDevices,
     device_id: &str,
 ) -> Result<(), DeviceActionError> {
-    registry::lock(state).revoke_device(device_id)
+    registry::lock(state).revoke_device(device_id)?;
+    // The store is the token's source of truth (issue #94): only deleting the
+    // persisted record kills the token for good. `false` here is a Web Client
+    // Device or a Companion Device never persisted — nothing to delete, which
+    // is success.
+    companion_devices::lock(companion_devices)
+        .remove(device_id)
+        .map(|_removed| ())
+        .map_err(|error| {
+            eprintln!("saving the Companion Device store failed: {error}");
+            DeviceActionError::StoreSave
+        })
 }
 
 /// The Web Client page served at `GET /` (issue #47).

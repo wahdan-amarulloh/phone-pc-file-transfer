@@ -13,7 +13,7 @@ mod harness;
 use std::path::{Path, PathBuf};
 
 use harness::TestHost;
-use host_core::PROTOCOL_VERSION;
+use host_core::{DeviceActionError, PROTOCOL_VERSION};
 use reqwest::header::{CACHE_CONTROL, SET_COOKIE};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -1252,6 +1252,20 @@ async fn a_stop_before_the_first_poll_leaves_no_token_and_the_device_pairs_again
     second_host.stop().await;
 }
 
+/// The store record of the Companion Device named `identity`, read from the
+/// store file on disk (issue #92).
+fn stored_record_by_identity(app_data: &Path, identity: &str) -> Option<Value> {
+    let text = std::fs::read_to_string(app_data.join(COMPANION_DEVICES_FILE))
+        .expect("the Companion Device store file exists on disk");
+    let store: Value = serde_json::from_str(&text).expect("the store file is valid JSON");
+    store["devices"]
+        .as_array()
+        .expect("the store carries a devices array")
+        .iter()
+        .find(|record| record["identity"] == json!(identity))
+        .cloned()
+}
+
 /// A Companion App sign-in request body: `client: "companion"`,
 /// `protocol_version` and an optional `device_token` (docs/host-api.md §4.4).
 fn companion_session_body(device_token: Option<&str>) -> Value {
@@ -1780,6 +1794,434 @@ async fn a_fresh_host_over_the_same_app_data_admits_the_saved_token() {
     assert_eq!(
         record["device_id"], device_id,
         "the store record survived the fresh Host unchanged: {record}"
+    );
+
+    fresh.stop().await;
+}
+
+/// Revoking a Companion Device deletes its persisted store entry (the token's
+/// hash) and saves the store atomically (issue #95, docs/host-api.md §3
+/// "Revocation"): the old Device Token is dead — 401 `invalid_credential` in
+/// the same run, after a Stop → Start, and on a fresh Host over the same
+/// app-data folder; the Start's re-seeding never resurrects it. Re-pairing is
+/// a fresh Pairing: with Approval on it answers 202 `pending_approval` and,
+/// once approved, the poll delivers a **fresh** `device_token` exactly once.
+#[tokio::test]
+async fn revoking_a_companion_device_deletes_the_stored_token_and_a_repair_starts_fresh() {
+    let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+    let mut host = TestHost::over_app_data(app_data.path());
+    host.start().await;
+    host.set_approval_required(false);
+
+    // First Pairing: the token is minted, stored hashed, and alive.
+    let paired = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let token = paired["device_token"]
+        .as_str()
+        .expect("the first pair mints a Device Token")
+        .to_string();
+    let device_id = paired["device"]["device_id"]
+        .as_str()
+        .expect("the first pair carries a device_id")
+        .to_string();
+    let record = stored_record_by_identity(host.app_data(), "Pixel 6a")
+        .expect("the Companion Device's record is persisted");
+    assert_eq!(record["device_id"], json!(device_id), "{record}");
+    assert_eq!(record["token_hash"], json!(sha256_hex(&token)), "{record}");
+
+    // Revoke through the control face.
+    host.revoke_device(&device_id)
+        .expect("revoking a known Companion Device succeeds");
+
+    // The persisted entry is gone from the store file on disk.
+    assert!(
+        stored_record_by_identity(host.app_data(), "Pixel 6a").is_none(),
+        "the revoked Device's store entry is deleted"
+    );
+    let store_text = std::fs::read_to_string(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the store file still exists after the revoke");
+    let store: Value = serde_json::from_str(&store_text).expect("the store file is valid JSON");
+    assert!(
+        store["devices"]
+            .as_array()
+            .expect("the store carries a devices array")
+            .iter()
+            .all(|record| record["token_hash"] != json!(sha256_hex(&token))),
+        "no record carries the revoked token's hash: {store}"
+    );
+    assert_no_app_data_bytes_contain(&host, &token);
+
+    // Same run: the old token is 401 invalid_credential, and no Pairing
+    // request is held (the token route is no Pairing).
+    let response = sign_in(&host, host.client(), companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the revoked token no longer opens a Session in the same run"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_credential", "{body}");
+    assert!(
+        host.pending_pairing_requests().is_empty(),
+        "a rejected token is not held for Approval"
+    );
+
+    // Re-pairing with the same identity is a fresh Pairing: with Approval on
+    // it is held, and the approved poll delivers a fresh token exactly once.
+    host.set_approval_required(true);
+    let held = pair(
+        &host,
+        host.client(),
+        companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+    )
+    .await;
+    let pairing_request_id = pending_request_id(held).await;
+    host.approve_pairing_request(&pairing_request_id)
+        .expect("the fresh Pairing is approved");
+    let approved = body_json(poll(&host, host.client(), &pairing_request_id).await).await;
+    assert_eq!(approved["status"], "approved", "{approved}");
+    let fresh_token = approved["device_token"]
+        .as_str()
+        .expect("the approved poll of the re-pair delivers a fresh token")
+        .to_string();
+    assert_ne!(
+        fresh_token, token,
+        "the re-pair mints a fresh token, not the revoked one"
+    );
+    assert!(
+        fresh_token.starts_with("dt_"),
+        "the fresh token carries the reader-only dt_ prefix: {fresh_token}"
+    );
+    let fresh_device_id = approved["device"]["device_id"]
+        .as_str()
+        .expect("the approved poll carries a device_id")
+        .to_string();
+    assert_ne!(
+        fresh_device_id, device_id,
+        "a revoked Device re-pairs as a fresh Device, not its old record"
+    );
+    assert!(
+        set_cookie(&poll(&host, host.client(), &pairing_request_id).await).is_none(),
+        "a second poll re-mints no cookie; the token was delivered once"
+    );
+    assert_no_app_data_bytes_contain(&host, &fresh_token);
+    let fresh_record = stored_record_by_identity(host.app_data(), "Pixel 6a")
+        .expect("the fresh record is persisted");
+    assert_eq!(
+        fresh_record["token_hash"],
+        json!(sha256_hex(&fresh_token)),
+        "{fresh_record}"
+    );
+
+    // Stop → Start: re-seeding from the store must not resurrect the revoked
+    // token, and the fresh one must survive.
+    host.stop().await;
+    host.start().await;
+    let response = sign_in(&host, host.client(), companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the revoked token is still dead after Stop → Start"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_credential", "{body}");
+    let response = sign_in(
+        &host,
+        host.client(),
+        companion_session_body(Some(&fresh_token)),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the fresh token opens a Session after the restart"
+    );
+
+    // A fresh Host over the same app-data folder: the same holds.
+    host.stop().await;
+    drop(host);
+    let mut second_host = TestHost::over_app_data(app_data.path());
+    second_host.start().await;
+    let response = sign_in(
+        &second_host,
+        second_host.client(),
+        companion_session_body(Some(&token)),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the revoked token is dead on a fresh Host over the same app-data"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_credential", "{body}");
+    let response = sign_in(
+        &second_host,
+        second_host.client(),
+        companion_session_body(Some(&fresh_token)),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the fresh token survives the fresh Host"
+    );
+    let body = body_json(response).await;
+    assert_eq!(
+        body["device"]["device_id"], fresh_device_id,
+        "the fresh Host names the re-paired Device: {body}"
+    );
+
+    second_host.stop().await;
+}
+
+/// Revoking with Approval off: the revoked Device pairs again immediately and
+/// is minted a fresh token at once (docs/host-api.md §3, §4.2). Revoking a Web
+/// Client Device stays as #79 left it, and an unknown or already-revoked
+/// `device_id` still returns `DeviceActionError::NotFound`.
+#[tokio::test]
+async fn revoking_keeps_the_error_surface_and_an_approval_off_repair_mints_fresh() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_approval_required(false);
+
+    // Unknown and already-revoked device_ids still error as today.
+    assert_eq!(
+        host.revoke_device("dev_unknown"),
+        Err(DeviceActionError::NotFound),
+        "revoking an unknown Device is a clear error, never a panic"
+    );
+
+    // A Companion Device revoked, then re-paired with Approval off: admitted
+    // at once with a fresh token.
+    let paired = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let token = paired["device_token"]
+        .as_str()
+        .expect("the first pair mints a Device Token")
+        .to_string();
+    let device_id = paired["device"]["device_id"]
+        .as_str()
+        .expect("the first pair carries a device_id")
+        .to_string();
+    host.revoke_device(&device_id)
+        .expect("revoking a known Companion Device succeeds");
+
+    let re_pair = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        re_pair["status"], "approved",
+        "with Approval off the fresh Pairing admits at once: {re_pair}"
+    );
+    let fresh_token = re_pair["device_token"]
+        .as_str()
+        .expect("the immediate re-pair is minted a fresh token")
+        .to_string();
+    assert_ne!(
+        fresh_token, token,
+        "the fresh Pairing mints a new token, not the revoked one"
+    );
+    assert_no_app_data_bytes_contain(&host, &fresh_token);
+
+    // A Web Client Device's revoke is unchanged: the control face reports it,
+    // its cookie dies, and nothing is written to the store file.
+    let web_paired =
+        body_json(pair(&host, host.second_client(), json!({ "client": "web" })).await).await;
+    let web_device_id = web_paired["device"]["device_id"]
+        .as_str()
+        .expect("the Web Client pair carries a device_id")
+        .to_string();
+    host.revoke_device(&web_device_id)
+        .expect("revoking a Web Client Device still succeeds");
+    assert_eq!(
+        host.connected_devices()
+            .iter()
+            .filter(|device| device.device_id == web_device_id)
+            .count(),
+        0,
+        "the revoked Web Client Device leaves the connected list"
+    );
+
+    // The already-revoked ids still error.
+    assert_eq!(
+        host.revoke_device(&device_id),
+        Err(DeviceActionError::NotFound),
+        "revoking an already-revoked Companion Device is a clear error"
+    );
+    assert_eq!(
+        host.revoke_device(&web_device_id),
+        Err(DeviceActionError::NotFound),
+        "revoking an already-revoked Web Client Device is a clear error"
+    );
+
+    host.stop().await;
+}
+
+/// Renaming a Companion Device updates the persisted store record and saves it
+/// (issue #95, §4.2's rename rule), keeping the reported `identity` and
+/// `token_hash` untouched. The new `display_name` is what a later
+/// `POST /api/session` with the same Device Token reports, it survives a
+/// Stop → Start and a fresh Host over the same app-data folder, and a re-pair
+/// of the renamed Device (same identity) is still recognised: 200 with the
+/// same `device_id`, no `device_token`, and the renamed display name.
+#[tokio::test]
+async fn renaming_a_companion_device_persists_and_survives_restart_and_repair() {
+    let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+    let mut host = TestHost::over_app_data(app_data.path());
+    host.start().await;
+    host.set_approval_required(false);
+
+    let paired = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let token = paired["device_token"]
+        .as_str()
+        .expect("the pair mints a Device Token")
+        .to_string();
+    let device_id = paired["device"]["device_id"]
+        .as_str()
+        .expect("the pair carries a device_id")
+        .to_string();
+
+    // The rename goes through the control face and persists.
+    host.rename_device(&device_id, "Study phone")
+        .expect("renaming a known Companion Device succeeds");
+    let record = stored_record_by_identity(host.app_data(), "Pixel 6a")
+        .expect("the renamed record is still keyed by the reported identity");
+    assert_eq!(record["device_id"], json!(device_id), "{record}");
+    assert_eq!(
+        record["display_name"], "Study phone",
+        "the persisted record carries the new display name: {record}"
+    );
+    assert_eq!(
+        record["token_hash"],
+        json!(sha256_hex(&token)),
+        "the rename never touches the stored token hash: {record}"
+    );
+    assert_no_app_data_bytes_contain(&host, &token);
+
+    // The same Device Token signs in, reporting the new name; the cookie's
+    // GET /api/session shows the same.
+    let signer = reqwest::Client::builder()
+        .cookie_store(true)
+        .user_agent(harness::WEB_CLIENT_USER_AGENT)
+        .build()
+        .expect("the bare sign-in client should build");
+    let response = sign_in(&host, &signer, companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the token still opens a Session after the rename"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["device"]["device_id"], device_id, "{body}");
+    assert_eq!(
+        body["device"]["display_name"], "Study phone",
+        "the sign-in reports the new display name: {body}"
+    );
+    let session = body_json(
+        signer
+            .get(format!("{}/api/session", host.url()))
+            .send()
+            .await
+            .expect("GET /api/session reaches the Host"),
+    )
+    .await;
+    assert_eq!(
+        session["device"]["display_name"], "Study phone",
+        "GET /api/session shows the new display name: {session}"
+    );
+
+    // The rename survives Stop → Start: the sign-in reports the new name.
+    host.stop().await;
+    host.start().await;
+    let restarted = reqwest::Client::builder()
+        .cookie_store(true)
+        .user_agent(harness::WEB_CLIENT_USER_AGENT)
+        .build()
+        .expect("the restarted sign-in client should build");
+    let response = sign_in(&host, &restarted, companion_session_body(Some(&token))).await;
+    assert_eq!(response.status(), StatusCode::OK, "the token still works");
+    let body = body_json(response).await;
+    assert_eq!(
+        body["device"]["display_name"], "Study phone",
+        "the rename survives Stop → Start: {body}"
+    );
+
+    // And a fresh Host over the same app-data folder.
+    host.stop().await;
+    drop(host);
+    let mut fresh = TestHost::over_app_data(app_data.path());
+    fresh.start().await;
+    // Approval off, so the re-pair below is answered at once (§4.2).
+    fresh.set_approval_required(false);
+    let fresh_signer = reqwest::Client::builder()
+        .cookie_store(true)
+        .user_agent(harness::WEB_CLIENT_USER_AGENT)
+        .build()
+        .expect("the fresh sign-in client should build");
+    let response = sign_in(&fresh, &fresh_signer, companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the token survives the fresh Host"
+    );
+    let body = body_json(response).await;
+    assert_eq!(
+        body["device"]["display_name"], "Study phone",
+        "the rename survives a fresh Host over the same app-data: {body}"
+    );
+
+    // A re-pair of the renamed Device (same identity) is still recognised:
+    // 200, the same device_id, no device_token, the renamed display name.
+    let re_pair = body_json(
+        pair(
+            &fresh,
+            fresh.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(re_pair["status"], "approved", "{re_pair}");
+    assert_eq!(
+        re_pair["device"]["device_id"], device_id,
+        "the renamed Device is still recognised by its identity: {re_pair}"
+    );
+    assert!(
+        re_pair.get("device_token").is_none(),
+        "a re-pair of a known Device mints no token: {re_pair}"
+    );
+    assert_eq!(
+        re_pair["device"]["display_name"], "Study phone",
+        "the re-pair keeps the renamed display name: {re_pair}"
     );
 
     fresh.stop().await;
