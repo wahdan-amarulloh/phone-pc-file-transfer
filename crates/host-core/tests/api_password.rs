@@ -296,13 +296,112 @@ async fn setting_a_password_does_not_end_an_existing_session() {
 }
 
 #[tokio::test]
+async fn an_empty_password_is_rejected_and_nothing_is_persisted() {
+    let mut host = TestHost::new();
+    host.start().await;
+
+    // Like port zero and a Transfer limit of zero, an empty password is
+    // invalid input: it would hash nothing and gate joins on a secret
+    // everyone already knows. Removing the password is the supported way to
+    // admit without one.
+    let error = host
+        .set_password("")
+        .expect_err("an empty password is refused");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::InvalidInput,
+        "the refusal is invalid input, like the sibling validators: {error}"
+    );
+
+    // The rejection persisted nothing: no password, no minted Pairing Token.
+    let info = host_info(&host).await;
+    assert_eq!(
+        info["password_required"], false,
+        "GET /api/host still reports no password: {info}"
+    );
+    assert!(
+        host.pairing_token().is_none(),
+        "no Pairing Token was minted for the refused password"
+    );
+
+    // The Host did not start gating joins: a presented password is just a
+    // missing credential against no password at all.
+    let response = sign_in(&host, host.client(), json!({ "client": "web" })).await;
+    assert_invalid_credential(response).await;
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn an_empty_password_cannot_overwrite_a_set_password() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_password(PASSWORD)
+        .expect("setting the password should persist");
+    let token = host
+        .pairing_token()
+        .expect("a set password exposes a Pairing Token");
+
+    let error = host
+        .set_password("")
+        .expect_err("an empty password is refused");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::InvalidInput,
+        "the refusal is invalid input, like the sibling validators: {error}"
+    );
+
+    // The prior state is untouched: the password is still required, the
+    // Pairing Token still the one minted for it.
+    let info = host_info(&host).await;
+    assert_eq!(
+        info["password_required"], true,
+        "GET /api/host still reports the set password: {info}"
+    );
+    assert_eq!(
+        host.pairing_token().map(|current| current.token),
+        Some(token.token.clone()),
+        "the refused password left the minted Pairing Token alone"
+    );
+
+    // The real password still admits.
+    let response = pair(
+        &host,
+        host.client(),
+        json!({ "client": "web", "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the password still admits"
+    );
+
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn clearing_the_password_returns_to_the_approval_toggle() {
     let mut host = TestHost::new();
     host.start().await;
     host.set_password(PASSWORD)
         .expect("setting the password should persist");
+    let token = host
+        .pairing_token()
+        .expect("a set password exposes a Pairing Token");
     host.clear_password()
         .expect("clearing the password should persist");
+
+    // The token the password minted is discarded with it (issue #58).
+    assert!(
+        host.pairing_token().is_none(),
+        "clearing the password discards the Pairing Token"
+    );
+    assert_ne!(
+        host.pairing_token().map(|current| current.token),
+        Some(token.token),
+        "no token survives the clear"
+    );
 
     // The network face reports no password.
     let info = host_info(&host).await;
