@@ -57,3 +57,7 @@ tempfile = "=3.27.0"
 # The settings tests spell their expected canonical paths the same way the Host
 # stores them (tests/settings.rs, issue #50).
 dunce = "=1.0.5"
+# The session tests hash a presented Device Token the one way the contract
+# defines (tests/api_companion.rs, docs/host-api.md §4.4) — the same pinned
+# crate the Host itself uses.
+sha2 = "=0.10.9"

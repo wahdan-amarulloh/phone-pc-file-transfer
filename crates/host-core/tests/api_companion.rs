@@ -1252,3 +1252,485 @@ async fn a_stop_before_the_first_poll_leaves_no_token_and_the_device_pairs_again
 
     second_host.stop().await;
 }
+
+/// A Companion App sign-in request body: `client: "companion"`,
+/// `protocol_version` and an optional `device_token` (docs/host-api.md §4.4).
+fn companion_session_body(device_token: Option<&str>) -> Value {
+    json!({
+        "client": "companion",
+        "protocol_version": PROTOCOL_VERSION,
+        "device_token": device_token,
+    })
+}
+
+/// The `host_session` token from a `Set-Cookie` value, so a pre-Stop cookie
+/// can be probed after the Start on a bare client (no jar).
+fn cookie_token(cookie: &str) -> String {
+    let (name_value, _) = cookie
+        .split_once(';')
+        .expect("the cookie carries attributes after the value");
+    let (_, value) = name_value
+        .split_once('=')
+        .expect("the cookie is name=value");
+    value.to_string()
+}
+
+/// The stored record of the Companion Device `token` was minted for, read
+/// from the store file on disk: its `device_id` and its `token_hash` (the
+/// only form the token is stored in, issue #92).
+fn stored_record(app_data: &Path, token: &str) -> Value {
+    let text = std::fs::read_to_string(app_data.join(COMPANION_DEVICES_FILE))
+        .expect("the Companion Device store file exists on disk");
+    let store: Value = serde_json::from_str(&text).expect("the store file is valid JSON");
+    let expected_hash = sha256_hex(token);
+    store["devices"]
+        .as_array()
+        .expect("the store carries a devices array")
+        .iter()
+        .find(|record| record["token_hash"] == json!(expected_hash))
+        .cloned()
+        .expect("the minted token's hash is persisted in the store")
+}
+
+/// The SHA-256 hex of `input`, computed the one way the contract defines it
+/// (docs/host-api.md §4.4 hashes the token before comparing).
+fn sha256_hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A Companion App signs in with its Device Token (docs/host-api.md §4.4):
+/// 200 with the Session object and `Set-Cookie`, no Pairing and no Approval
+/// (the store is the source of truth here); a later `GET /api/session` with
+/// the cookie names the same Device. The persisted record — identity to
+/// `device_id`, the token's hash — is asserted on disk, not just in memory.
+#[tokio::test]
+async fn a_device_token_opens_a_session_with_no_pairing_and_no_approval() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_approval_required(false);
+
+    let paired = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let token = paired["device_token"]
+        .as_str()
+        .expect("the pair mints a Device Token")
+        .to_string();
+    let device_id = paired["device"]["device_id"]
+        .as_str()
+        .expect("the pair carries a device_id")
+        .to_string();
+
+    // The persisted record is really on disk: the identity maps to the
+    // device_id and the token's hash is stored (never the plaintext).
+    let record = stored_record(host.app_data(), &token);
+    assert_eq!(
+        record["device_id"], device_id,
+        "the store record carries the Device's id: {record}"
+    );
+    assert_eq!(
+        record["identity"], "Pixel 6a",
+        "the store record is keyed by the reported identity: {record}"
+    );
+    assert_eq!(
+        record["token_hash"],
+        json!(sha256_hex(&token)),
+        "the store carries the token's SHA-256 hash: {record}"
+    );
+    assert_ne!(
+        record["token_hash"],
+        json!(token),
+        "the store never carries the plaintext token: {record}"
+    );
+
+    // The sign-in: the same client ends its old Session by re-pairing rules?
+    // No — a plain cookie-jar client with the token in the body, from a bare
+    // client to keep the pair's cookie out of the way.
+    let signer = reqwest::Client::builder()
+        .cookie_store(true)
+        .user_agent(harness::WEB_CLIENT_USER_AGENT)
+        .build()
+        .expect("the bare sign-in client should build");
+    let response = sign_in(&host, &signer, companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "a known Device Token admits the Session with no Pairing: {response:?}"
+    );
+    let cookie = set_cookie(&response).expect("the sign-in sets the session cookie");
+    assert!(
+        cookie.starts_with("host_session="),
+        "the sign-in sets the Session cookie: {cookie}"
+    );
+    let body = body_json(response).await;
+    assert!(
+        body["session_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "the Session has an id: {body}"
+    );
+    assert_eq!(
+        body["device"]["device_id"], device_id,
+        "the Session belongs to the Device the token was minted for: {body}"
+    );
+    assert_eq!(
+        body["device"]["display_name"], "Pixel 6a",
+        "the Session reports the Device's display name: {body}"
+    );
+    assert_eq!(
+        body["device"]["kind"], "companion",
+        "the Device is a Companion App Device: {body}"
+    );
+    assert_eq!(
+        body["kind"], "companion",
+        "the Session is companion: {body}"
+    );
+    assert_eq!(
+        body["host_protocol_version"], PROTOCOL_VERSION,
+        "the Session reports the Host's protocol version: {body}"
+    );
+
+    // The cookie names the same Device.
+    let session = signer
+        .get(format!("{}/api/session", host.url()))
+        .send()
+        .await
+        .expect("GET /api/session reaches the Host");
+    assert_eq!(
+        session.status(),
+        StatusCode::OK,
+        "the sign-in cookie admits the Session"
+    );
+    let session = body_json(session).await;
+    assert_eq!(
+        session["device"]["device_id"], device_id,
+        "the cookie names the same Device: {session}"
+    );
+    assert_eq!(session["kind"], "companion", "{session}");
+
+    host.stop().await;
+}
+
+/// An unknown token, a garbage token and a revoked-style mismatch are 401
+/// `invalid_credential` — never a server error — answered promptly (SHA-256
+/// of a 32-byte token, no slow hashing), and counted through the failed-
+/// credential hooks exactly like a wrong password (docs/host-api.md §4.4, §3).
+#[tokio::test]
+async fn an_unknown_or_garbage_device_token_is_401_invalid_credential_promptly() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_approval_required(false);
+    // Shorten the block so the rate-limit effect is observable quickly.
+    host.set_rate_limit(2, 10_000, 60_000);
+
+    // A well-formed but unknown token.
+    let started = std::time::Instant::now();
+    let response = sign_in(
+        &host,
+        host.client(),
+        companion_session_body(Some("dt_00000000000000000000000000000000")),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "an unknown token is 401, not a server error"
+    );
+    let body = body_json(response).await;
+    assert_eq!(
+        body["error"]["code"], "invalid_credential",
+        "the code is stable (docs/host-api.md §1): {body}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the check is a SHA-256 away, not a slow hash away: {:?}",
+        started.elapsed()
+    );
+
+    // A garbage token: same code.
+    let response = sign_in(
+        &host,
+        host.client(),
+        companion_session_body(Some("not-a-token")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_credential", "{body}");
+
+    // The failures counted through the same failed-credential hooks: the
+    // third attempt is blocked, though its token would also have failed.
+    let response = sign_in(
+        &host,
+        host.client(),
+        companion_session_body(Some("dt_00000000000000000000000000000000")),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "unknown-token failures fill the same bucket as wrong passwords"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "rate_limited", "{body}");
+
+    host.stop().await;
+}
+
+/// With no `device_token`, a companion sign-in keeps today's behavior
+/// (docs/host-api.md §4.4): the password decides when one is set, and with no
+/// password there is no credential, so the attempt is 401
+/// `invalid_credential`. The Web Client path is untouched by this slice.
+#[tokio::test]
+async fn a_companion_sign_in_without_a_device_token_keeps_todays_behavior() {
+    let mut host = TestHost::new();
+    host.start().await;
+
+    // No password set: no credential to check, so 401 invalid_credential.
+    let response = sign_in(&host, host.client(), companion_session_body(None)).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "with no password and no token there is no credential (issue #56)"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_credential", "{body}");
+
+    // With a password set, the companion sign-in without a token follows the
+    // password branch: the correct password signs in as a companion Session.
+    host.set_password(PASSWORD)
+        .expect("setting the password should persist");
+    let response = sign_in(
+        &host,
+        host.client(),
+        json!({
+            "client": "companion",
+            "protocol_version": PROTOCOL_VERSION,
+            "password": PASSWORD,
+        }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the password branch still admits a companion sign-in without a token"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["kind"], "companion", "{body}");
+    assert!(
+        body["device"]["kind"] == "companion",
+        "the sign-in names a companion Device: {body}"
+    );
+
+    // The wrong password is still 401.
+    let response = sign_in(
+        &host,
+        host.client(),
+        json!({
+            "client": "companion",
+            "protocol_version": PROTOCOL_VERSION,
+            "password": "wrong horse",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = body_json(response).await;
+    assert_eq!(body["error"]["code"], "invalid_credential", "{body}");
+
+    host.stop().await;
+}
+
+/// The Device Token survives a Stop → Start: the store is the source of
+/// truth, so the restarted Host admits the saved token with no Pairing and
+/// no Approval (left on to prove it), while a pre-Stop session cookie stays
+/// unknown (`401 session_required`) — only the token survives
+/// (docs/host-api.md §3 "Session lifetime", §4.4).
+#[tokio::test]
+async fn the_saved_token_opens_a_session_after_stop_and_start_without_approval() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_approval_required(false);
+
+    let paired = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let token = paired["device_token"]
+        .as_str()
+        .expect("the pair mints a Device Token")
+        .to_string();
+    let device_id = paired["device"]["device_id"]
+        .as_str()
+        .expect("the pair carries a device_id")
+        .to_string();
+
+    // The paired client holds the pair's cookie in its jar; grab the raw
+    // Set-Cookie value separately, from the same pair response, so the test
+    // can probe it after the Start on a bare client.
+    host.client()
+        .get(format!("{}/api/session", host.url()))
+        .send()
+        .await
+        .expect("the paired client's cookie is live before the Stop");
+    let pre_stop_cookie = set_cookie(
+        &pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .expect("a known Device's re-pair sets a cookie");
+
+    host.stop().await;
+    // Approval stays on: the token route must not need it.
+    host.set_approval_required(true);
+    host.start().await;
+
+    // The pre-Stop cookie is unknown: Sessions still end on Stop.
+    let stale = reqwest::Client::new()
+        .get(format!("{}/api/session", host.url()))
+        .header(
+            reqwest::header::COOKIE,
+            format!("host_session={}", cookie_token(&pre_stop_cookie)),
+        )
+        .send()
+        .await
+        .expect("the bare client reaches the Host");
+    assert_eq!(
+        stale.status(),
+        StatusCode::UNAUTHORIZED,
+        "a cookie from before the Stop is unknown after the Start"
+    );
+    let body = body_json(stale).await;
+    assert_eq!(body["error"]["code"], "session_required", "{body}");
+
+    // The saved token signs in with no Pairing request held and no Approval.
+    let signer = reqwest::Client::builder()
+        .user_agent(harness::WEB_CLIENT_USER_AGENT)
+        .build()
+        .expect("the bare sign-in client should build");
+    let response = sign_in(&host, &signer, companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the saved token admits the Session after the restart, with Approval on"
+    );
+    assert!(
+        host.pending_pairing_requests().is_empty(),
+        "a token sign-in holds no Pairing request"
+    );
+    let body = body_json(response).await;
+    assert_eq!(
+        body["device"]["device_id"], device_id,
+        "the token signs in as the same Device: {body}"
+    );
+    assert_eq!(body["kind"], "companion", "{body}");
+
+    // The token-backed Session appears in the connected Devices once, with
+    // kind "companion".
+    let devices = host.connected_devices();
+    assert_eq!(
+        devices.len(),
+        1,
+        "exactly one live Session after the token sign-in: {devices:?}"
+    );
+    assert_eq!(
+        devices[0].device_id, device_id,
+        "the connected Device is the token's Device: {devices:?}"
+    );
+    assert_eq!(devices[0].kind, "companion", "{devices:?}");
+
+    host.stop().await;
+}
+
+/// The Device Token survives a fresh Host built over the same app-data
+/// folder: the store is the source of truth, so `Host::assemble` seeds the
+/// registry from it and the token is admitted the same way — 200, the same
+/// Device, no Pairing, no Approval (left on to prove it)
+/// (docs/host-api.md §4.4, issue #92).
+#[tokio::test]
+async fn a_fresh_host_over_the_same_app_data_admits_the_saved_token() {
+    let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+    let mut host = TestHost::over_app_data(app_data.path());
+    host.start().await;
+    host.set_approval_required(false);
+
+    let paired = body_json(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    let token = paired["device_token"]
+        .as_str()
+        .expect("the pair mints a Device Token")
+        .to_string();
+    let device_id = paired["device"]["device_id"]
+        .as_str()
+        .expect("the pair carries a device_id")
+        .to_string();
+
+    host.stop().await;
+    drop(host);
+
+    // A fresh Host over the same app-data: the store is loaded in assemble
+    // and the registry is seeded from it before any request.
+    let mut fresh = TestHost::over_app_data(app_data.path());
+    fresh.start().await;
+    assert!(
+        fresh.approval_required(),
+        "Approval is on for the fresh Host, to prove the token needs none"
+    );
+
+    let signer = reqwest::Client::builder()
+        .user_agent(harness::WEB_CLIENT_USER_AGENT)
+        .build()
+        .expect("the bare sign-in client should build");
+    let response = sign_in(&fresh, &signer, companion_session_body(Some(&token))).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the fresh Host admits the same token the same way"
+    );
+    assert!(
+        fresh.pending_pairing_requests().is_empty(),
+        "a token sign-in holds no Pairing request"
+    );
+    let body = body_json(response).await;
+    assert_eq!(
+        body["device"]["device_id"], device_id,
+        "the token signs in as the same Device after the fresh Host: {body}"
+    );
+    assert_eq!(body["device"]["kind"], "companion", "{body}");
+    assert_eq!(body["kind"], "companion", "{body}");
+
+    // The store record is still the same on disk.
+    let record = stored_record(fresh.app_data(), &token);
+    assert_eq!(
+        record["device_id"], device_id,
+        "the store record survived the fresh Host unchanged: {record}"
+    );
+
+    fresh.stop().await;
+}

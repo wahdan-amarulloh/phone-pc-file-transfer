@@ -1470,9 +1470,8 @@ fn root_name(canonical_path: &std::path::Path) -> String {
 
 /// The JSON body of `POST /api/session` (docs/host-api.md §4.4).
 ///
-/// Only the fields this slice reads are declared; the Companion App's
-/// `device_token` path is #16 and stays out of scope, so an unknown field is
-/// simply ignored (docs/host-api.md §1).
+/// Only the fields this slice reads are declared; an unknown field is simply
+/// ignored (docs/host-api.md §1).
 #[derive(Deserialize)]
 struct SessionRequest {
     client: String,
@@ -1480,6 +1479,12 @@ struct SessionRequest {
     /// missing credential, not a malformed request.
     #[serde(default)]
     password: Option<String>,
+    /// The Companion App's Device Token (issue #94, docs/host-api.md §4.4):
+    /// the long-lived reconnect credential the app stored at its first
+    /// Pairing. Empty is treated as absent, so a client may send `null` or
+    /// `""`.
+    #[serde(default)]
+    device_token: Option<String>,
     /// The Companion App's protocol version (issue #91, docs/host-api.md §2):
     /// required when `client` is `"companion"`, ignored for a Web Client.
     #[serde(default)]
@@ -1533,6 +1538,49 @@ async fn post_session(
     };
     if let Some(retry_after_seconds) = blocked {
         return rate_limited(retry_after_seconds);
+    }
+
+    // The Device Token path (issue #94, docs/host-api.md §4.4): a Companion
+    // App reconnects by presenting the token it stored at its first Pairing.
+    // Only its SHA-256 is ever stored, so the check is one fast digest away —
+    // no slow hashing, and an unknown or revoked token is 401
+    // `invalid_credential`, never a server error. A presented token bypasses
+    // the password branch entirely; no token keeps today's behavior below.
+    if kind == "companion" {
+        let presented_token = request.device_token.as_deref().map(str::trim);
+        if let Some(presented) = presented_token.filter(|token| !token.is_empty()) {
+            let hash = companion_devices::token_hash(presented);
+            let known = companion_devices::lock(&state.companion_devices).find_by_token_hash(&hash);
+            let Some(record) = known else {
+                // An unknown or revoked token counts as a failed credential
+                // exactly like a wrong password (docs/host-api.md §3); no new
+                // rate-limit policy is added here.
+                registry::lock(&state.registry).record_failed_credential(&source_addr, now_ms());
+                return invalid_credential("The Device Token is unknown or was revoked.");
+            };
+            // A success resets the counter (issue #57).
+            registry::lock(&state.registry).reset_rate_limit(&source_addr);
+
+            // The store record is the source of truth: the same `device_id`
+            // and the Host user's rename, if any, are kept. No Pairing and no
+            // Approval is involved — the token *is* the credential.
+            let mut registry = registry::lock(&state.registry);
+            let display_name = kept_display_name(&registry, &record);
+            let (device, session, token) = registry.admit_companion(
+                &record.device_id,
+                display_name,
+                user_agent::browser_family(user_agent).to_string(),
+                remote.ip().to_string(),
+            );
+            drop(registry);
+            let view = SessionView {
+                session_id: session.session_id,
+                device,
+                kind,
+                host_protocol_version: PROTOCOL_VERSION,
+            };
+            return json_with_cookie(StatusCode::OK, &view, cookies::session_cookie(&token));
+        }
     }
 
     let stored_hash = registry::lock(&state.registry).password_hash();

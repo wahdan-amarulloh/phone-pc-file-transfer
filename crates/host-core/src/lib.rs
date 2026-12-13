@@ -515,6 +515,25 @@ impl Host {
         let companion_devices = std::sync::Arc::new(std::sync::Mutex::new(
             companion_devices::CompanionDeviceStore::load(&app_data_dir),
         ));
+        // Seed the registry from the store (issue #94): a known Companion
+        // Device exists before any request, so a token sign-in or a re-pair
+        // keeps the same `device_id` and the Host user's rename right after a
+        // Start. The records carry no Sessions — Sessions still end on Stop;
+        // only the Device Token survives.
+        {
+            let store = companion_devices::lock(&companion_devices);
+            let mut registry = api::registry::lock(&state);
+            for record in store.records() {
+                if registry.device(&record.device_id).is_none() {
+                    registry.admit_companion(
+                        &record.device_id,
+                        record.display_name.clone(),
+                        String::new(),
+                        String::new(),
+                    );
+                }
+            }
+        }
         Self {
             runtime,
             server: None,

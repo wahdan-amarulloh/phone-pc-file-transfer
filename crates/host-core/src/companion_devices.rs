@@ -80,6 +80,25 @@ impl CompanionDeviceStore {
             .cloned()
     }
 
+    /// The known Device whose stored `token_hash` matches the SHA-256 hex of
+    /// the presented Device Token (issue #94, docs/host-api.md §4.4): the
+    /// store is the source of truth for the reconnect path. A constant-time
+    /// comparison is unnecessary — the digest is not a secret an attacker can
+    /// choose freely — so an ordinary string compare does.
+    pub(crate) fn find_by_token_hash(&self, hash: &str) -> Option<CompanionDeviceRecord> {
+        self.devices
+            .iter()
+            .find(|record| record.token_hash == hash)
+            .cloned()
+    }
+
+    /// The known Devices in admission order, for `Host::assemble` to seed the
+    /// registry with (issue #94): a known Companion Device exists before any
+    /// request.
+    pub(crate) fn records(&self) -> Vec<CompanionDeviceRecord> {
+        self.devices.clone()
+    }
+
     /// Records `record` — replacing any record with the same identity — and
     /// persists the set atomically BEFORE the change lands in memory: a failed
     /// write leaves both the file and the in-memory set untouched, so the
