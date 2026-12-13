@@ -8,7 +8,11 @@
 //! here — the adapter menu's open flag, the port draft (the text the user is
 //! typing), its error and focus, and the QR the last render drew — with the
 //! port draft re-seeded whenever the observed preferred port changes. No
-//! snapshot value is copied into the screen as a lasting mirror.
+//! snapshot value the screen *renders* is copied into the screen as a lasting
+//! mirror. The one stored snapshot value is `seeded_port`, the port draft's
+//! baseline: it must be kept so `seed_port` can tell whether the observed
+//! preferred port actually changed, letting an in-progress draft survive the
+//! unrelated snapshot updates every observation round brings (issue #102).
 
 use crate::colors;
 use crate::qr;
@@ -110,8 +114,15 @@ impl ConnectionScreen {
         if preferred_port == self.seeded_port {
             return;
         }
-        self.seeded_port = preferred_port;
-        self.port_input = preferred_port.to_string();
+        self.reset_port(preferred_port);
+    }
+
+    /// Writes the seed-and-draft invariant in one place: the draft's baseline
+    /// and its text move together to `port`, and the error is cleared, so
+    /// neither write site can leave the pair out of step.
+    fn reset_port(&mut self, port: u16) {
+        self.seeded_port = port;
+        self.port_input = port.to_string();
         self.port_error = None;
     }
 
@@ -129,13 +140,12 @@ impl ConnectionScreen {
     /// enough for `65535` (issue #45). The error under the field follows the
     /// edited draft at once: a draft that is not a valid port shows
     /// [`PORT_ERROR`], a valid one clears it. Returns whether the draft
-    /// changed, so the caller persists and repaints only then.
-    pub(crate) fn edit_port(&mut self, key: &str, key_char: Option<&str>) -> bool {
+    /// actually changed — a backspace on an empty draft is no change — so
+    /// the caller persists and repaints only then, and a keystroke that
+    /// edits nothing never rewrites the error.
+    fn edit_port(&mut self, key: &str, key_char: Option<&str>) -> bool {
         let edited = match (key, key_char) {
-            ("backspace", _) => {
-                self.port_input.pop();
-                true
-            }
+            ("backspace", _) => self.port_input.pop().is_some(),
             (_, Some(character))
                 if self.port_input.len() < PORT_INPUT_MAX_LEN
                     && character
@@ -168,10 +178,25 @@ impl ConnectionScreen {
     /// Reconciles the draft to the port the control face actually reports
     /// after a failed save and shows [`PORT_SAVE_ERROR`] (issue #102): the
     /// field never claims a port the Host does not hold.
-    pub(crate) fn reconcile_port_save(&mut self, preferred_port: u16) {
-        self.seeded_port = preferred_port;
-        self.port_input = preferred_port.to_string();
+    fn reconcile_port_save(&mut self, preferred_port: u16) {
+        self.reset_port(preferred_port);
         self.port_error = Some(PORT_SAVE_ERROR);
+    }
+
+    /// Opens or closes the adapter picker's menu.
+    fn toggle_menu(&mut self) {
+        self.adapter_menu_open = !self.adapter_menu_open;
+    }
+
+    /// Closes the adapter picker's menu.
+    fn close_menu(&mut self) {
+        self.adapter_menu_open = false;
+    }
+
+    /// Stores the QR the last render drew, for the headless test to compare
+    /// against a freshly encoded payload.
+    fn store_rendered_qr(&mut self, qr: Option<qr::QrEncoding>) {
+        self.rendered_qr = qr;
     }
 }
 
@@ -184,7 +209,7 @@ impl Shell {
             // slow adapter cadence (issue #102).
             self.request_adapter_refresh();
         }
-        self.connection.adapter_menu_open = !self.connection.adapter_menu_open;
+        self.connection.toggle_menu();
         cx.notify();
     }
 
@@ -195,7 +220,7 @@ impl Shell {
     /// the next observation round (issue #102). Changing the selection only
     /// recomposes the URL for the running Host; the bind never changes.
     fn select_adapter(&mut self, adapter: NetworkAdapter, cx: &mut Context<Self>) {
-        self.connection.adapter_menu_open = false;
+        self.connection.close_menu();
         let host = Arc::clone(&self.host);
         let ipv4 = adapter.ipv4;
         cx.spawn(async move |this, cx| {
@@ -301,7 +326,7 @@ impl Shell {
             .qr_payload()
             .as_deref()
             .and_then(qr::QrEncoding::encode);
-        self.connection.rendered_qr = qr.clone();
+        self.connection.store_rendered_qr(qr.clone());
 
         let port_input = self.connection.port_input.clone();
         let port_error = self.connection.port_error;
@@ -946,6 +971,60 @@ mod tests {
             8080,
             "a valid port becomes the preferred port applied on the next Start"
         );
+    }
+
+    /// A backspace on an empty port draft is no change (issue #103): the
+    /// keystroke transition reports that, so the caller neither persists nor
+    /// repaints for a no-op, and the field's error is not rewritten.
+    #[gpui_kit::test]
+    fn a_backspace_on_an_empty_port_draft_changes_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let TestShell {
+            window,
+            shell,
+            runtime: _runtime,
+            _app_data,
+        } = open_shell_window_with_adapters(cx, adapters(&[(1, "Ethernet", "192.168.1.5")]));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_connection_loaded(cx, window);
+
+        // Empty the draft with backspaces, one keystroke at a time: the five
+        // characters are removed one by one, then a sixth lands on the empty
+        // draft.
+        let edits = cx.update(|cx| {
+            shell.update(cx, |shell, _cx| {
+                (0..6)
+                    .map(|_| shell.connection.edit_port("backspace", None))
+                    .collect::<Vec<_>>()
+            })
+        });
+        assert_eq!(
+            edits,
+            vec![true, true, true, true, true, false],
+            "a backspace edits only while the draft has a character to remove"
+        );
+
+        // The empty draft is invalid, so the error it already shows is not
+        // rewritten by the no-op backspaces.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("port-field").label(),
+                Some(""),
+                "the draft stays empty"
+            );
+            assert!(
+                window.find("port-error").visible(),
+                "an empty draft shows the range error"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
