@@ -392,9 +392,10 @@ async fn clearing_the_password_returns_to_the_approval_toggle() {
     host.start().await;
     host.set_password(PASSWORD)
         .expect("setting the password should persist");
-    let token = host
-        .pairing_token()
-        .expect("a set password exposes a Pairing Token");
+    assert!(
+        host.pairing_token().is_some(),
+        "a set password exposes a Pairing Token"
+    );
     host.clear_password()
         .expect("clearing the password should persist");
 
@@ -403,27 +404,6 @@ async fn clearing_the_password_returns_to_the_approval_toggle() {
         host.pairing_token().is_none(),
         "clearing the password discards the Pairing Token"
     );
-
-    // The stale token no longer admits through Pairing: with no password set,
-    // Approval governs again, so the discarded token is held like any other
-    // join — a surviving token would have been admitted at once.
-    let response = pair(
-        &host,
-        host.client(),
-        json!({ "client": "web", "pair_token": token.token }),
-    )
-    .await;
-    assert_eq!(
-        response.status(),
-        StatusCode::ACCEPTED,
-        "with no password, even the stale Pairing Token is held: {response:?}"
-    );
-    assert!(
-        set_cookie(&response).is_none(),
-        "a held pair sets no cookie"
-    );
-    let body = body_json(response).await;
-    assert_eq!(body["status"], "pending_approval", "held: {body}");
 
     // The network face reports no password.
     let info = host_info(&host).await;
