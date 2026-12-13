@@ -1491,10 +1491,15 @@ struct SessionRequest {
     protocol_version: Option<u32>,
 }
 
-/// Serves `POST /api/session`: the Web Client's password sign-in (issue #56).
+/// Serves `POST /api/session` (docs/host-api.md §4.4, issues #56 and #94).
 ///
-/// A matching password returns 200 with the Session object and `Set-Cookie`.
-/// A wrong or missing password is 401 `invalid_credential` — a missing
+/// The Companion App branch: a presented Device Token whose hash is known
+/// answers 200 with the Session object and `Set-Cookie` — no Pairing, no
+/// Approval (the token *is* the credential); an unknown or revoked token is
+/// 401 `invalid_credential`, never a server error. A companion request with
+/// no token, and the Web Client branch, keep #56's password behavior: a
+/// matching password returns 200 with the Session object and `Set-Cookie`;
+/// a wrong or missing password is 401 `invalid_credential` — a missing
 /// credential is not a 400 — and with no password set there is no credential
 /// to sign in with, so every attempt is 401 `invalid_credential` too. A
 /// malformed body or an unknown `client` is 400 `invalid_request`.

@@ -488,21 +488,7 @@ impl Registry {
         browser: String,
         remote_ip: String,
     ) -> (Device, Session, String) {
-        let device = match self.devices.get(device_id) {
-            Some(existing) => existing.clone(),
-            None => {
-                let device = Device {
-                    device_id: device_id.to_string(),
-                    display_name,
-                    kind: "companion",
-                    browser,
-                    remote_addr: remote_ip,
-                };
-                self.devices
-                    .insert(device.device_id.clone(), device.clone());
-                device
-            }
-        };
+        let device = self.ensure_companion_device(device_id, display_name, browser, remote_ip);
 
         // One Session per Device: the old token becomes unknown.
         self.sessions
@@ -515,6 +501,62 @@ impl Registry {
         let token = super::mint_id("", 32);
         self.sessions.insert(token.clone(), session.clone());
         (device, session, token)
+    }
+
+    /// Records a Companion Device known to the Host without any Session
+    /// (issue #94): `Host::assemble` and `start` seed the registry from the
+    /// persisted Companion Device store, so a known Companion Device exists
+    /// before any request and a token sign-in or re-pair keeps the same
+    /// `device_id` and the Host user's rename — but the device_token is not a
+    /// Session, so the Device stays off the connected list until it actually
+    /// opens one (docs/host-api.md §3). A record the registry already holds is
+    /// left untouched, so a live Session's cookie and address survive a
+    /// re-seed.
+    pub(crate) fn seed_companion_device(&mut self, device_id: &str, display_name: String) {
+        if self.devices.contains_key(device_id) {
+            return;
+        }
+        self.devices.insert(
+            device_id.to_string(),
+            Device {
+                device_id: device_id.to_string(),
+                display_name,
+                kind: "companion",
+                browser: String::new(),
+                remote_addr: String::new(),
+            },
+        );
+    }
+
+    /// The Companion Device under its stable store `device_id`: the existing
+    /// record is returned as-is, so a seeded record's real `remote_addr` from
+    /// a live Session is not overwritten; a new record carries the values the
+    /// admission observed.
+    fn ensure_companion_device(
+        &mut self,
+        device_id: &str,
+        display_name: String,
+        browser: String,
+        remote_ip: String,
+    ) -> Device {
+        let existing = self.devices.get_mut(device_id);
+        if let Some(existing) = existing {
+            // The record is live: replace a seeded empty address with the
+            // address this admission came from, so the connected list reports
+            // the real one after a token reconnect (issue #94).
+            existing.remote_addr = remote_ip;
+            return existing.clone();
+        }
+        let device = Device {
+            device_id: device_id.to_string(),
+            display_name,
+            kind: "companion",
+            browser,
+            remote_addr: remote_ip,
+        };
+        self.devices
+            .insert(device.device_id.clone(), device.clone());
+        device
     }
 
     /// The connected Devices (issue #79): those with a live Session, sorted by

@@ -518,20 +518,14 @@ impl Host {
         // Seed the registry from the store (issue #94): a known Companion
         // Device exists before any request, so a token sign-in or a re-pair
         // keeps the same `device_id` and the Host user's rename right after a
-        // Start. The records carry no Sessions — Sessions still end on Stop;
-        // only the Device Token survives.
+        // Start. Device records only — no Session is minted, so nothing is
+        // connected before any request: the device_token is not a Session
+        // (docs/host-api.md §3), and Sessions still end on Stop.
         {
             let store = companion_devices::lock(&companion_devices);
             let mut registry = api::registry::lock(&state);
             for record in store.records() {
-                if registry.device(&record.device_id).is_none() {
-                    registry.admit_companion(
-                        &record.device_id,
-                        record.display_name.clone(),
-                        String::new(),
-                        String::new(),
-                    );
-                }
+                registry.seed_companion_device(&record.device_id, record.display_name.clone());
             }
         }
         Self {
@@ -924,6 +918,18 @@ impl Host {
     pub async fn start(&mut self, bind: BindSpec) -> std::io::Result<BoundAddr> {
         if let Some(server) = &self.server {
             return Ok(server.bound);
+        }
+
+        // A Stop dropped the run's Device records (issue #77); re-seed the
+        // known Companion Devices device-only, so the same Host after a
+        // Stop → Start recognises them exactly like a fresh Host does
+        // (issue #94). No Session is minted: Sessions still end on Stop.
+        {
+            let store = companion_devices::lock(&self.companion_devices);
+            let mut registry = api::registry::lock(&self.state);
+            for record in store.records() {
+                registry.seed_companion_device(&record.device_id, record.display_name.clone());
+            }
         }
 
         let app = api::router(

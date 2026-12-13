@@ -949,7 +949,6 @@ async fn approval_on_holds_a_companion_pair_and_the_poll_answers_pending() {
 async fn the_first_approved_poll_mints_a_device_token_exactly_once() {
     let mut host = TestHost::new();
     host.start().await;
-    host.set_approval_required(false);
     host.set_approval_required(true);
 
     let pairing_request_id = pending_request_id(
@@ -1357,9 +1356,8 @@ async fn a_device_token_opens_a_session_with_no_pairing_and_no_approval() {
         "the store never carries the plaintext token: {record}"
     );
 
-    // The sign-in: the same client ends its old Session by re-pairing rules?
-    // No — a plain cookie-jar client with the token in the body, from a bare
-    // client to keep the pair's cookie out of the way.
+    // The sign-in uses a bare cookie-jar client, so the pair's Session
+    // cookie stays out of the way and the token is the only credential.
     let signer = reqwest::Client::builder()
         .cookie_store(true)
         .user_agent(harness::WEB_CLIENT_USER_AGENT)
@@ -1581,14 +1579,25 @@ async fn the_saved_token_opens_a_session_after_stop_and_start_without_approval()
         .expect("the pair carries a device_id")
         .to_string();
 
-    // The paired client holds the pair's cookie in its jar; grab the raw
-    // Set-Cookie value separately, from the same pair response, so the test
-    // can probe it after the Start on a bare client.
-    host.client()
+    // The paired client's cookie is live before the Stop and names the same
+    // Device; the raw Set-Cookie from the re-pair is grabbed separately so a
+    // bare client can probe it after the Start.
+    let pre_stop_session = host
+        .client()
         .get(format!("{}/api/session", host.url()))
         .send()
         .await
         .expect("the paired client's cookie is live before the Stop");
+    assert_eq!(
+        pre_stop_session.status(),
+        StatusCode::OK,
+        "the paired client's cookie is live before the Stop"
+    );
+    let pre_stop_body = body_json(pre_stop_session).await;
+    assert_eq!(
+        pre_stop_body["device"]["device_id"], device_id,
+        "the pre-Stop Session names the same Device: {pre_stop_body}"
+    );
     let pre_stop_cookie = set_cookie(
         &pair(
             &host,
@@ -1603,6 +1612,16 @@ async fn the_saved_token_opens_a_session_after_stop_and_start_without_approval()
     // Approval stays on: the token route must not need it.
     host.set_approval_required(true);
     host.start().await;
+
+    // Every Session ended with the Stop, and no Device is connected before
+    // any request: the known Companion Device is recorded, but a Device in
+    // the connected list is one with a live Session, and the device_token is
+    // not a Session (docs/host-api.md §3).
+    assert!(
+        host.connected_devices().is_empty(),
+        "no Device is connected before any request after the Start: {:?}",
+        host.connected_devices()
+    );
 
     // The pre-Stop cookie is unknown: Sessions still end on Stop.
     let stale = reqwest::Client::new()
@@ -1645,7 +1664,7 @@ async fn the_saved_token_opens_a_session_after_stop_and_start_without_approval()
     assert_eq!(body["kind"], "companion", "{body}");
 
     // The token-backed Session appears in the connected Devices once, with
-    // kind "companion".
+    // kind "companion" and the real remote address.
     let devices = host.connected_devices();
     assert_eq!(
         devices.len(),
@@ -1657,6 +1676,10 @@ async fn the_saved_token_opens_a_session_after_stop_and_start_without_approval()
         "the connected Device is the token's Device: {devices:?}"
     );
     assert_eq!(devices[0].kind, "companion", "{devices:?}");
+    assert_eq!(
+        devices[0].remote_addr, "127.0.0.1",
+        "the connected Device reports the real remote address: {devices:?}"
+    );
 
     host.stop().await;
 }
@@ -1703,6 +1726,15 @@ async fn a_fresh_host_over_the_same_app_data_admits_the_saved_token() {
         "Approval is on for the fresh Host, to prove the token needs none"
     );
 
+    // Seeding records the known Companion Device but mints no Session: the
+    // device_token is not a Session, and a Device in the connected list is
+    // one with a live Session (docs/host-api.md §3).
+    assert!(
+        fresh.connected_devices().is_empty(),
+        "a fresh Host has no connected Device before any request: {:?}",
+        fresh.connected_devices()
+    );
+
     let signer = reqwest::Client::builder()
         .user_agent(harness::WEB_CLIENT_USER_AGENT)
         .build()
@@ -1724,6 +1756,24 @@ async fn a_fresh_host_over_the_same_app_data_admits_the_saved_token() {
     );
     assert_eq!(body["device"]["kind"], "companion", "{body}");
     assert_eq!(body["kind"], "companion", "{body}");
+
+    // After the token sign-in the Device appears exactly once, with kind
+    // "companion" and the real remote address.
+    let devices = fresh.connected_devices();
+    assert_eq!(
+        devices.len(),
+        1,
+        "exactly one live Session after the token sign-in: {devices:?}"
+    );
+    assert_eq!(
+        devices[0].device_id, device_id,
+        "the connected Device is the token's Device: {devices:?}"
+    );
+    assert_eq!(devices[0].kind, "companion", "{devices:?}");
+    assert_eq!(
+        devices[0].remote_addr, "127.0.0.1",
+        "the seeded empty address is replaced by the real one: {devices:?}"
+    );
 
     // The store record is still the same on disk.
     let record = stored_record(fresh.app_data(), &token);
