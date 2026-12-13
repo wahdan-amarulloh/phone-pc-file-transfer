@@ -1,0 +1,3 @@
+//! The Host window's screens, each its own module (issue #106).
+
+pub(crate) mod connection;
