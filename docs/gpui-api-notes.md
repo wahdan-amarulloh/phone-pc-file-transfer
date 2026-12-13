@@ -44,8 +44,25 @@ Provenance: verified against the pinned sources and exercised in
   bordered dialog reports exactly `px(440)`.
 - Render and inspect in one closure:
   `cx.update_window(window, |_, window, cx| { window.render_frame(cx); ... })`.
-- Canonical end-to-end examples: the test module in `crates/host-window/src/lib.rs`
-  (approval dialog, sidebar notice, settings screens).
+- Canonical end-to-end examples: the test bodies in `crates/host-window/src/lib.rs`;
+  the shared harness (`TestShell`, `open_shell_window*`, `wait_for_window`, the runtime
+  helpers) lives in `crates/host-window/src/test_support.rs` (issue #107).
+- GPUI timers are virtual under `TestAppContext`: a background task's timer does not
+  fire while `wait_for_window` pumps in real time, so a window loop driven by
+  `background_executor().timer` never ticks. Advance it with
+  `cx.executor().advance_clock(Duration::from_millis(50))` once per wait round, keeping
+  the step below the loop's interval (the window observes the control face every
+  200 ms; issue #102). Without it, observation-driven UI assertions fail.
+- `past_poll_rounds(cx, n)` (test_support.rs) waits `n` observation rounds, allowing
+  `OBSERVATION_INTERVAL + 50 ms` per round.
+
+### Background work in the window
+
+- A blocking call in a fast poll is a hazard: `if_addrs::get_if_addrs()` (the adapter
+  list) is an OS enumeration, and running it on the window's 200 ms observation tick
+  under the `SharedHost` lock serialised Start/Stop and settings writes. Give such a
+  read its own cadence plus an on-demand refresh after the actions that change it, and
+  keep a failed read from blanking the last known value (issue #102).
 
 ## Adding an entry
 
