@@ -79,10 +79,8 @@ const PASSWORD_SAVE_ERROR: &str = "The password could not be saved.";
 /// The inline flow the password card shows on top of its set/unset state
 /// (issue #60). Both flows are small inline panels, so the card needs no modal
 /// dependency.
-#[derive(Default)]
 enum PasswordFlow {
     /// No inline panel; the card shows its current state and one action.
-    #[default]
     Idle,
     /// The inline "new password + confirm" form.
     Set,
@@ -175,7 +173,7 @@ impl PasswordCard {
     /// field once the call returns (issue #60). An empty or mismatched pair is
     /// refused with its own message and `None`, so the caller never reaches
     /// the control face with it.
-    pub(crate) fn submit(&mut self) -> Option<String> {
+    fn submit(&mut self) -> Option<String> {
         if self.enter.is_empty() {
             self.error = Some(PASSWORD_EMPTY_ERROR);
             return None;
