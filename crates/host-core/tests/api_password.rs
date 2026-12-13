@@ -324,9 +324,15 @@ async fn an_empty_password_is_rejected_and_nothing_is_persisted() {
         "no Pairing Token was minted for the refused password"
     );
 
-    // The Host did not start gating joins: a presented password is just a
-    // missing credential against no password at all.
-    let response = sign_in(&host, host.client(), json!({ "client": "web" })).await;
+    // The Host did not start gating joins: an actually-empty password is not
+    // a credential even when nothing is set — it answers 401, not 200, so a
+    // stored hash-of-nothing would be caught here.
+    let response = sign_in(
+        &host,
+        host.client(),
+        json!({ "client": "web", "password": "" }),
+    )
+    .await;
     assert_invalid_credential(response).await;
 
     host.stop().await;
@@ -397,11 +403,27 @@ async fn clearing_the_password_returns_to_the_approval_toggle() {
         host.pairing_token().is_none(),
         "clearing the password discards the Pairing Token"
     );
-    assert_ne!(
-        host.pairing_token().map(|current| current.token),
-        Some(token.token),
-        "no token survives the clear"
+
+    // The stale token no longer admits through Pairing: with no password set,
+    // Approval governs again, so the discarded token is held like any other
+    // join — a surviving token would have been admitted at once.
+    let response = pair(
+        &host,
+        host.client(),
+        json!({ "client": "web", "pair_token": token.token }),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "with no password, even the stale Pairing Token is held: {response:?}"
     );
+    assert!(
+        set_cookie(&response).is_none(),
+        "a held pair sets no cookie"
+    );
+    let body = body_json(response).await;
+    assert_eq!(body["status"], "pending_approval", "held: {body}");
 
     // The network face reports no password.
     let info = host_info(&host).await;
