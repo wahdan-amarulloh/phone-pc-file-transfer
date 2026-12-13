@@ -768,10 +768,10 @@ impl Host {
     /// does not end existing Sessions. The memory-hard hash is computed on this
     /// synchronous control-face call, not on the async worker. Setting a
     /// password also mints a fresh Pairing Token for the QR code (issue #58).
-    /// An empty password is rejected like the sibling validators' values
-    /// (issue #101), since it would gate joins on a secret everyone already
-    /// knows: removing the password is the way to admit without one. Fails
-    /// when the settings cannot be persisted; on failure nothing changes.
+    /// An empty password is rejected, since it would gate joins on a secret
+    /// everyone already knows: removing the password is the way to admit
+    /// without one. Fails when the settings cannot be persisted; on failure
+    /// nothing changes.
     pub fn set_password(&mut self, password: &str) -> std::io::Result<()> {
         if password.is_empty() {
             return Err(std::io::Error::new(
