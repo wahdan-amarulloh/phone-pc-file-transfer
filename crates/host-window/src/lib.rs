@@ -40,6 +40,7 @@ use host_core::{
     PendingPairingRequest, DEFAULT_CONCURRENCY, DEFAULT_PORT,
 };
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -64,9 +65,21 @@ const SECURITY_SUMMARY_OFF: &str = "No password · Approval off";
 
 /// How often the shell polls the Host's control face to fill the observed
 /// state (issue #84): short enough that a flip is visible within one human
-/// glance, and cheap because each poll reads two in-memory control-face
-/// getters under the existing lock.
+/// glance, and cheap because each poll reads only in-memory control-face
+/// getters under the existing lock. The adapter enumeration is deliberately
+/// not part of this tick: it is a blocking OS call, so it runs on its own
+/// slow cadence ([`ADAPTER_OBSERVATION_ROUNDS`]).
 const OBSERVATION_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How many [`OBSERVATION_INTERVAL`] rounds pass between adapter
+/// enumerations, ten rounds, i.e. two seconds (issue #102): interfaces
+/// appear or vanish at most a few times per session, while the enumeration
+/// (`if_addrs::get_if_addrs`) is a blocking OS call that must not run five
+/// times a second under the Host's lock. The window also refreshes the
+/// adapter values at once when an event can change them — a successful
+/// Start, a Stop, a new selection and the adapter menu opening — so the user
+/// never sees a stale list after acting.
+const ADAPTER_OBSERVATION_ROUNDS: u32 = 10;
 
 /// The first-Start explanation of the Windows Firewall prompt (issue #40): the
 /// user should allow access on Private networks, or a phone on the LAN cannot
@@ -385,8 +398,9 @@ pub struct ObservedState {
     /// none is stored.
     pub preferred_port: u16,
     /// The selected adapter's URL on the running Host (`url_for`, #41), `None`
-    /// while the Host is stopped or no adapter is selected. Composed by the
-    /// poll from the control face, never stored by the shell.
+    /// while the Host is stopped or no adapter is selected. It is composed by
+    /// the poll from the control face (issue #102): it is never a separate
+    /// `Shell` field, and the poll is the only thing that ever writes it.
     pub connection_url: Option<String>,
 }
 
@@ -411,6 +425,100 @@ impl Default for ObservedState {
     }
 }
 
+impl ObservedState {
+    /// Overwrites the cheap control-face getters' values with one round's
+    /// reads (issues #84, #102): the getters are in-memory reads under the
+    /// existing lock, so every observation round carries them. The adapter
+    /// values are left as they are; [`observe_adapters`] owns them.
+    fn merge_control_face(&mut self, cheap: ControlFaceObservation) {
+        self.approval_required = cheap.approval_required;
+        self.pending_pairing_requests = cheap.pending_pairing_requests;
+        self.shared_folders = cheap.shared_folders;
+        self.receive_folder = cheap.receive_folder;
+        self.concurrency = cheap.concurrency;
+        self.password_set = cheap.password_set;
+        self.pairing_token = cheap.pairing_token;
+        self.preferred_port = cheap.preferred_port;
+    }
+}
+
+/// One round's reads of the control face's cheap, in-memory getters
+/// (issues #84, #102): the values [`OBSERVATION_INTERVAL`] can carry on every
+/// round because none of them touches the OS.
+struct ControlFaceObservation {
+    approval_required: bool,
+    pending_pairing_requests: Vec<PendingPairingRequest>,
+    shared_folders: Vec<PathBuf>,
+    receive_folder: Option<PathBuf>,
+    concurrency: u32,
+    password_set: bool,
+    pairing_token: Option<PairingToken>,
+    preferred_port: u16,
+}
+
+/// One adapter enumeration's result (issue #102): the Connection card's
+/// adapter values, read in one pass under the Host's lock. The free function
+/// [`observe_adapters`] produces it on the slow adapter cadence, and reads
+/// `None` past a failed enumeration so the poll keeps the previously observed
+/// values instead of blanking them.
+struct AdapterObservation {
+    adapters: Vec<NetworkAdapter>,
+    selected_adapter: Option<NetworkAdapter>,
+    connection_url: Option<String>,
+}
+
+/// Reads the control face's cheap getters under the existing lock
+/// (issues #84, #102). Blocking work must never land here: this runs on
+/// every [`OBSERVATION_INTERVAL`] round while the Host's tasks may be waiting
+/// for the lock.
+async fn observe_control_face(host: &SharedHost) -> ControlFaceObservation {
+    let host = host.lock().await;
+    ControlFaceObservation {
+        approval_required: host.approval_required(),
+        pending_pairing_requests: host.pending_pairing_requests(),
+        shared_folders: host.shared_folders(),
+        receive_folder: host.receive_folder(),
+        concurrency: host.concurrency(),
+        password_set: host.password_required(),
+        pairing_token: host.pairing_token(),
+        preferred_port: host
+            .preferred_port()
+            .filter(|port| *port > 0)
+            .unwrap_or(DEFAULT_PORT),
+    }
+}
+
+/// Enumerates the adapters and composes the Connection card's values under
+/// the Host's lock (issues #45, #102). Runs on the slow adapter cadence, not
+/// on every observation round, because `list_adapters` is a blocking OS
+/// call. `None` when the enumeration fails: the caller keeps the previously
+/// observed adapter values rather than replacing them with empty ones, so one
+/// transient failure never blanks the card or drops the QR.
+async fn observe_adapters(host: &SharedHost) -> Option<AdapterObservation> {
+    let host = host.lock().await;
+    // The stored selection re-resolves by IPv4 identity so a re-ordered
+    // adapter list keeps the selection (issue #45); with none stored the
+    // private-LAN default applies.
+    let adapters = host.list_adapters().ok()?;
+    let selected_adapter = host
+        .selected_adapter()
+        .and_then(|ipv4| {
+            adapters
+                .iter()
+                .find(|adapter| adapter.ipv4 == ipv4)
+                .cloned()
+        })
+        .or_else(|| default_adapter(&adapters).map(|selection| selection.adapter));
+    let connection_url = selected_adapter
+        .as_ref()
+        .and_then(|adapter| host.url_for(adapter));
+    Some(AdapterObservation {
+        adapters,
+        selected_adapter,
+        connection_url,
+    })
+}
+
 /// The Host window's shell: a title bar across the top, the sidebar on the
 /// left, and the main area beside it.
 pub struct Shell {
@@ -423,6 +531,11 @@ pub struct Shell {
     /// `None` while stopped. Read by the headless test.
     rendered_qr: Option<qr::QrEncoding>,
     adapter_menu_open: bool,
+    /// Set by the events that can change the adapter values (a successful
+    /// Start, a Stop, a new selection, the adapter menu opening) and cleared
+    /// by the observation loop, which then re-reads them on its next round
+    /// instead of waiting out [`ADAPTER_OBSERVATION_ROUNDS`] (issue #102).
+    adapter_refresh_requested: Arc<AtomicBool>,
     /// Whether to show the first-Start Windows Firewall explanation, set on the
     /// first successful Start while the persisted flag was unseen (issue #40).
     firewall_tip_visible: bool,
@@ -459,10 +572,12 @@ pub struct Shell {
 }
 
 impl Shell {
-    /// Builds the shell around the given stopped Host and starts loading the
-    /// adapter list from the Host's control face, restoring the persisted
-    /// preferred port and selected adapter (by IPv4 identity) from the settings
-    /// store before falling back to the private-LAN default (issue #45).
+    /// Builds the shell around the given stopped Host. The constructor seeds
+    /// nothing: [`ObservedState`] starts empty and the observation loop
+    /// started by [`Shell::with_folder_picker`] fills it from the control
+    /// face — the adapter list, the persisted preferred port and selected
+    /// adapter included — so the poll is the window's only refresh path
+    /// (issues #45, #84, #102).
     pub fn new(_window: &mut Window, cx: &mut Context<Self>, host: SharedHost) -> Self {
         Self::with_folder_picker(_window, cx, host, folder_picker::default_folder_picker())
     }
@@ -484,74 +599,80 @@ impl Shell {
         // whether the Host is running or stopped: while stopped the control
         // face reports the Approval value, the settings' Shared Folders and
         // Receive Folder, and no pending Pairing requests.
+        //
+        // The adapter values (`adapters`, `selected_adapter`,
+        // `connection_url`) do not ride every round (issue #102): their read
+        // is a blocking OS enumeration, so it runs on the slower
+        // ADAPTER_OBSERVATION_ROUNDS cadence and whenever an event can change
+        // the values — a successful Start, a Stop, a new selection, the
+        // adapter menu opening — sets `adapter_refresh_requested`, which the
+        // next round honours at once.
         let observing_host = Arc::clone(&host);
-        cx.spawn(async move |this, cx| loop {
+        let adapter_refresh_requested = Arc::new(AtomicBool::new(false));
+        let cadence = Arc::clone(&adapter_refresh_requested);
+        cx.spawn(async move |this, cx| {
             // The first round reads at once, so the window's first frame
             // renders what the control face already reports instead of the
             // defaults; later rounds wait OBSERVATION_INTERVAL. This replaces
             // every load-time seed: the loop is the only refresh path
             // (issues #84, #102).
-            let observed = {
-                let host = observing_host.lock().await;
-                let adapters = host.list_adapters().unwrap_or_default();
-                // The stored selection re-resolves by IPv4 identity so a
-                // re-ordered adapter list keeps the selection (issue #45);
-                // with none stored the private-LAN default applies.
-                let selected_adapter = host
-                    .selected_adapter()
-                    .and_then(|ipv4| {
-                        adapters
-                            .iter()
-                            .find(|adapter| adapter.ipv4 == ipv4)
-                            .cloned()
-                    })
-                    .or_else(|| default_adapter(&adapters).map(|selection| selection.adapter));
-                let connection_url = selected_adapter
-                    .as_ref()
-                    .and_then(|adapter| host.url_for(adapter));
-                let preferred_port = host
-                    .preferred_port()
-                    .filter(|port| *port > 0)
-                    .unwrap_or(DEFAULT_PORT);
-                ObservedState {
-                    approval_required: host.approval_required(),
-                    pending_pairing_requests: host.pending_pairing_requests(),
-                    shared_folders: host.shared_folders(),
-                    receive_folder: host.receive_folder(),
-                    concurrency: host.concurrency(),
-                    password_set: host.password_required(),
-                    pairing_token: host.pairing_token(),
-                    adapters,
-                    selected_adapter,
-                    preferred_port,
-                    connection_url,
+            let mut next_adapter_round = 0u32;
+            let mut round = 0u32;
+            loop {
+                let refresh_adapters =
+                    cadence.swap(false, Ordering::Relaxed) || round >= next_adapter_round;
+                if refresh_adapters {
+                    next_adapter_round = round + ADAPTER_OBSERVATION_ROUNDS;
                 }
-            };
-            let alive = this
-                .update(cx, |this, cx| {
-                    if this.observed != observed {
-                        // The two fields' texts are the user's drafts:
-                        // re-seed each only when the value it edits actually
-                        // changed, so a draft below 1 (the error case)
-                        // survives the other snapshot changes (issue #102).
-                        if this.observed.concurrency != observed.concurrency {
-                            this.concurrency_input = observed.concurrency.to_string();
-                            this.concurrency_error = None;
+                let cheap = observe_control_face(&observing_host).await;
+                // `None` while this round does not refresh the adapters, and
+                // also when a refresh's enumeration fails: either way the poll
+                // keeps the previously observed adapter values, so one failed
+                // enumeration never blanks the Connection card (issue #102).
+                let adapters = if refresh_adapters {
+                    observe_adapters(&observing_host).await
+                } else {
+                    None
+                };
+                let alive = this
+                    .update(cx, |this, cx| {
+                        let mut observed = this.observed.clone();
+                        observed.merge_control_face(cheap);
+                        if let Some(AdapterObservation {
+                            adapters,
+                            selected_adapter,
+                            connection_url,
+                        }) = adapters
+                        {
+                            observed.adapters = adapters;
+                            observed.selected_adapter = selected_adapter;
+                            observed.connection_url = connection_url;
                         }
-                        if this.observed.preferred_port != observed.preferred_port {
-                            this.port_input = observed.preferred_port.to_string();
-                            this.port_error = None;
+                        if this.observed != observed {
+                            // The two fields' texts are the user's drafts:
+                            // re-seed each only when the value it edits actually
+                            // changed, so a draft below 1 (the error case)
+                            // survives the other snapshot changes (issue #102).
+                            if this.observed.concurrency != observed.concurrency {
+                                this.concurrency_input = observed.concurrency.to_string();
+                                this.concurrency_error = None;
+                            }
+                            if this.observed.preferred_port != observed.preferred_port {
+                                this.port_input = observed.preferred_port.to_string();
+                                this.port_error = None;
+                            }
+                            this.observed = observed;
+                            cx.notify();
                         }
-                        this.observed = observed;
-                        cx.notify();
-                    }
-                    true
-                })
-                .unwrap_or(false);
-            if !alive {
-                break;
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                round += 1;
+                cx.background_executor().timer(OBSERVATION_INTERVAL).await;
             }
-            cx.background_executor().timer(OBSERVATION_INTERVAL).await;
         })
         .detach();
 
@@ -561,6 +682,7 @@ impl Shell {
             screen: Screen::Explorer,
             rendered_qr: None,
             adapter_menu_open: false,
+            adapter_refresh_requested,
             firewall_tip_visible: false,
             port_input: DEFAULT_PORT.to_string(),
             port_error: None,
@@ -692,6 +814,12 @@ impl Shell {
             Ok(bound) => ServerState::Running(display_url(&bound)),
             Err(_) => ServerState::Stopped,
         };
+        if self.server.is_running() {
+            // Start changed what the Connection card shows: the bound port is
+            // new and a fresh run's adapter state may differ, so the next
+            // round re-reads the adapter values at once (issue #102).
+            self.request_adapter_refresh();
+        }
         cx.notify();
     }
 
@@ -711,6 +839,10 @@ impl Shell {
             host.lock().await.stop().await;
             let _ = this.update(cx, |this, cx| {
                 this.server = ServerState::Stopped;
+                // Stop drops the composed URL from the control face, so the
+                // next round re-reads the adapter values at once and the QR
+                // never lingers over a dead address (issue #102).
+                this.request_adapter_refresh();
                 cx.notify();
             });
         })
@@ -766,8 +898,25 @@ impl Shell {
 
     /// Opens or closes the Connection screen's adapter picker.
     fn toggle_adapter_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.adapter_menu_open {
+            // Opening the menu can change what it should show, so the next
+            // round re-reads the adapter values instead of waiting out the
+            // slow adapter cadence (issue #102).
+            self.request_adapter_refresh();
+        }
         self.adapter_menu_open = !self.adapter_menu_open;
         cx.notify();
+    }
+
+    /// Asks the observation loop to re-read the adapter values (`adapters`,
+    /// `selected_adapter`, `connection_url`) on its next round instead of
+    /// waiting out [`ADAPTER_OBSERVATION_ROUNDS`] (issue #102): the events
+    /// that can change them call this, so the Connection card never shows a
+    /// stale list, port or URL after the user acts. The loop clears the flag
+    /// when it honours it.
+    fn request_adapter_refresh(&self) {
+        self.adapter_refresh_requested
+            .store(true, Ordering::Relaxed);
     }
 
     /// Runs the injected folder picker (issue #80) and, for a picked folder,
@@ -827,11 +976,15 @@ impl Shell {
         self.adapter_menu_open = false;
         let host = Arc::clone(&self.host);
         let ipv4 = adapter.ipv4;
-        cx.spawn(async move |_this, _cx| {
+        cx.spawn(async move |this, cx| {
             // Best-effort: the selection persists; a failed write leaves the
             // previous selection in place, and the next observation round
             // reconciles the picker either way.
             let _ = host.lock().await.set_selected_adapter(Some(ipv4));
+            // The selection (and with it the composed URL) changed on the
+            // control face, so the next round re-reads the adapter values at
+            // once rather than waiting out the slow cadence (issue #102).
+            let _ = this.update(cx, |this, _cx| this.request_adapter_refresh());
         })
         .detach();
         cx.notify();
@@ -3540,6 +3693,129 @@ mod tests {
         })
         .unwrap();
         assert!(cx.read(|cx| shell.read(cx).rendered_qr().is_none()));
+    }
+
+    /// The switchable test enumerator's modes (see
+    /// [`a_failed_adapter_enumeration_keeps_the_observed_list_and_url`]).
+    const ONE_ADAPTER: u8 = 0;
+    const FAILING: u8 = 1;
+    const TWO_ADAPTERS: u8 = 2;
+
+    /// A failed adapter enumeration never blanks the Connection card
+    /// (issue #102): the previously observed list, selection and URL stay,
+    /// so the picker and the QR keep what the Host last reported — and the
+    /// slow adapter cadence still picks up a later successful enumeration.
+    #[gpui_kit::test]
+    async fn a_failed_adapter_enumeration_keeps_the_observed_list_and_url(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+
+        // A Host whose enumeration can be switched between succeeding and
+        // failing: `if_addrs` can fail transiently, so the window must
+        // survive that.
+        let enumerator = Arc::new(std::sync::atomic::AtomicU8::new(ONE_ADAPTER));
+        let switch = Arc::clone(&enumerator);
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let runtime = Arc::new(test_runtime());
+        let host: SharedHost = Arc::new(Mutex::new(Host::with_app_data(
+            runtime.handle().clone(),
+            app_data.path(),
+            move || match switch.load(Ordering::Relaxed) {
+                FAILING => Err(std::io::Error::other("the enumeration failed")),
+                TWO_ADAPTERS => Ok(adapters(&[
+                    (1, "Ethernet", "192.168.1.5"),
+                    (5, "vEthernet", "10.0.0.2"),
+                ])),
+                _ => Ok(adapters(&[(1, "Ethernet", "192.168.1.5")])),
+            },
+        )));
+        let built = open_shell_window_for(cx, host, runtime, Some(app_data));
+        let TestShell {
+            window,
+            shell,
+            runtime: _runtime,
+            _app_data,
+        } = built;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-connection", cx);
+        })
+        .unwrap();
+        wait_for_connection_loaded(cx, window);
+
+        // Run the Host, so a URL is composed from the enumerated adapter.
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| state.is_running());
+        wait_for_window(cx, window, |window, _| {
+            window
+                .find("connection-url")
+                .label()
+                .is_some_and(|url| url.starts_with("http://192.168.1.5:"))
+        });
+        let shown_url = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .find("connection-url")
+                    .label()
+                    .expect("the address is shown")
+                    .to_string()
+            })
+            .unwrap();
+
+        // The next enumeration fails. Opening the adapter menu asks the next
+        // observation round to re-read the adapter values at once.
+        enumerator.store(FAILING, Ordering::Relaxed);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("adapter-picker", cx);
+        })
+        .unwrap();
+        past_poll_rounds(cx, 2).await;
+
+        // The failed round kept what was observed before it.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("adapter-picker").label(),
+                Some("Ethernet (192.168.1.5)"),
+                "a failed enumeration keeps the previously observed adapter"
+            );
+            assert!(
+                window.try_find("adapter-option-5").is_none(),
+                "the failed enumeration brought no adapters into the menu"
+            );
+            assert_eq!(
+                window.find("connection-url").label(),
+                Some(shown_url.as_str()),
+                "a failed enumeration keeps the previously observed URL"
+            );
+            assert!(
+                window.try_find("connection-qr-code").is_some(),
+                "the QR survives a failed enumeration"
+            );
+        })
+        .unwrap();
+        assert!(
+            cx.read(|cx| shell.read(cx).selected_adapter().is_some()),
+            "a failed enumeration keeps the previously observed selection"
+        );
+
+        // A later successful enumeration arrives on the slow adapter cadence:
+        // ten observation rounds later, the menu lists the second adapter
+        // without any user action.
+        enumerator.store(TWO_ADAPTERS, Ordering::Relaxed);
+        past_poll_rounds(cx, ADAPTER_OBSERVATION_ROUNDS + 1).await;
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("adapter-option-5").label(),
+                Some("vEthernet (10.0.0.2)"),
+                "the slow cadence picks up a changed adapter list"
+            );
+        })
+        .unwrap();
     }
 
     /// When the persisted preferred port is busy at Start, the URL shows the
