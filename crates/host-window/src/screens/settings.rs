@@ -86,6 +86,14 @@ const CONCURRENCY_ERROR: &str = "The limit must be at least 1.";
 /// face actually reports.
 const CONCURRENCY_SAVE_ERROR: &str = "The limit could not be saved.";
 
+/// The General card's section label (docs/design/README.md, "Settings": the
+/// last section in the column).
+const GENERAL_TITLE: &str = "General";
+
+/// The start-on-launch row's label (docs/design/README.md, "Settings": "the
+/// start-on-launch toggle (off by default)"; issue #83).
+const START_ON_LAUNCH_TITLE: &str = "Start on launch";
+
 /// The Settings screen's own state (issue #105): the concurrency draft and
 /// its validation error, and the concurrency field's focus handle. Everything
 /// the screen only renders — the Shared Folders list, the Receive Folder and
@@ -268,6 +276,20 @@ impl Shell {
         .detach();
     }
 
+    /// Flips the start-on-launch choice through the control face's
+    /// `set_start_on_launch` (issue #83). Deliberately no optimistic flip:
+    /// the Toggle follows on the next observation round-trip, mirroring
+    /// [`Shell::toggle_approval`] and keeping a single notification path for
+    /// the observed state.
+    fn toggle_start_on_launch(&mut self, cx: &mut Context<Self>) {
+        let host = Arc::clone(&self.host);
+        let start = !self.observed.start_on_launch;
+        cx.spawn(async move |_this, _cx| {
+            let _ = host.lock().await.set_start_on_launch(start);
+        })
+        .detach();
+    }
+
     /// The Shared Folders the Settings card last rendered from (a small test
     /// seam, like `rendered_qr`): the list the observation poll last read from
     /// the control face (issues #81, #102). Exists only for this module's
@@ -279,26 +301,28 @@ impl Shell {
 
     /// The Settings screen (docs/design/README.md, "Settings"; issue #81): the
     /// screen title and, first, the Shared Folders card, then the Receive
-    /// Folder and Transfers cards (#82). The General card (#83) sits below
-    /// once its ticket lands.
+    /// Folder and Transfers cards (#82), then the General card (#83).
     pub(crate) fn render_settings(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         self.settings.render(
             &self.observed.shared_folders,
             self.observed.receive_folder.as_deref(),
+            self.observed.start_on_launch,
             cx,
         )
     }
 }
 
 impl SettingsScreen {
-    /// The screen: the title and the three cards in the column — Shared
-    /// Folders, then Receive Folder, then Transfers (docs/design/README.md,
-    /// "Settings"). The cards render from the snapshot pieces the window
-    /// passes in; the screen's own state is the concurrency draft.
+    /// The screen: the title and the four cards in the column — Shared
+    /// Folders, then Receive Folder, then Transfers, then General
+    /// (docs/design/README.md, "Settings"). The cards render from the
+    /// snapshot pieces the window passes in; the screen's own state is the
+    /// concurrency draft.
     fn render(
         &self,
         shared_folders: &[PathBuf],
         receive_folder: Option<&Path>,
+        start_on_launch: bool,
         cx: &mut Context<Shell>,
     ) -> impl IntoElement {
         div()
@@ -329,7 +353,8 @@ impl SettingsScreen {
                     .gap(px(16.))
                     .child(Self::render_shared_folders_card(shared_folders, cx))
                     .child(Self::render_receive_folder_card(receive_folder, cx))
-                    .child(self.render_concurrency_card(cx)),
+                    .child(self.render_concurrency_card(cx))
+                    .child(self.render_general_card(start_on_launch, cx)),
             )
     }
 
@@ -581,6 +606,66 @@ impl SettingsScreen {
                     .text_size(px(12.))
                     .text_color(rgba(colors::TEXT_MUTED))
                     .child(CONCURRENCY_NOTE),
+            )
+    }
+
+    /// The General card (docs/design/README.md, "Settings"; issue #83): the
+    /// screen's last card, holding the start-on-launch Toggle off by default.
+    /// The Toggle renders the observation snapshot's value and sends each
+    /// click through the control face; it follows the next observation round
+    /// rather than flipping optimistically (issue #102).
+    fn render_general_card(
+        &self,
+        start_on_launch: bool,
+        cx: &mut Context<Shell>,
+    ) -> impl IntoElement {
+        div()
+            .id("general-card")
+            .test_support()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .p(px(16.))
+            .rounded_lg()
+            .bg(rgba(colors::SURFACE))
+            .border_1()
+            .border_color(rgba(colors::BORDER))
+            .child(
+                div()
+                    .id("general-title")
+                    .test_support()
+                    .aria_label(GENERAL_TITLE)
+                    .text_size(px(12.))
+                    .text_color(rgba(colors::TEXT_SECONDARY))
+                    .child(GENERAL_TITLE),
+            )
+            .child(
+                div()
+                    .id("start-on-launch-row")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .w_full()
+                    .child(
+                        div()
+                            .id("start-on-launch-label")
+                            .test_support()
+                            .aria_label(START_ON_LAUNCH_TITLE)
+                            .text_size(px(13.))
+                            .text_color(rgba(colors::TEXT_PRIMARY))
+                            .child(START_ON_LAUNCH_TITLE),
+                    )
+                    .child(
+                        widgets::toggle("start-on-launch-toggle", start_on_launch)
+                            .aria_label(START_ON_LAUNCH_TITLE)
+                            .test_support()
+                            .on_click(
+                                cx.listener(|this, _, _window, cx| this.toggle_start_on_launch(cx)),
+                            ),
+                    ),
             )
     }
 }

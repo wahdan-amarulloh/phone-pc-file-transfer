@@ -73,8 +73,8 @@ pub enum Screen {
     Explorer,
     /// The Connection screen (adapter, port and address fields).
     Connection,
-    /// The Settings screen (the Shared Folders, Receive Folder and Transfers
-    /// cards; the General card comes with #83).
+    /// The Settings screen (the Shared Folders, Receive Folder, Transfers and
+    /// General cards).
     Settings,
 }
 
@@ -138,6 +138,12 @@ pub struct Shell {
     /// Whether to show the first-Start Windows Firewall explanation, set on the
     /// first successful Start while the persisted flag was unseen (issue #40).
     firewall_tip_visible: bool,
+    /// Whether the boot decision (issue #83) has been taken: start the Host at
+    /// launch iff the persisted start-on-launch choice is on. The observation
+    /// loop applies every new snapshot, so a one-shot latch keeps the decision
+    /// from re-running — above all from restarting the Host after the user
+    /// presses Stop, which changes the snapshot.
+    boot_decision_made: bool,
     /// The control-face state the whole window renders from, filled by the
     /// observation poll (issues #84, #102): the Approval state, the pending
     /// Pairing requests, the Shared Folders, the Receive Folder, the Transfer
@@ -190,6 +196,18 @@ impl Shell {
                 this.connection.seed_port(observed.preferred_port);
                 this.settings.seed_limit(observed.concurrency);
                 this.observed = observed;
+                // The boot decision (issue #83) is taken on the first
+                // snapshot — round 0, which already carries the adapter
+                // enumeration `start_server` persists — and never again: a
+                // later snapshot must not restart the Host, notably after the
+                // user presses Stop.
+                if !this.boot_decision_made {
+                    this.boot_decision_made = true;
+                    if this.observed.start_on_launch && matches!(this.server, ServerState::Stopped)
+                    {
+                        this.start_server(cx);
+                    }
+                }
                 cx.notify();
             });
         Self {
@@ -199,6 +217,7 @@ impl Shell {
             connection: screens::connection::ConnectionScreen::new(cx),
             adapter_refresh_requested,
             firewall_tip_visible: false,
+            boot_decision_made: false,
             observed: ObservedState::default(),
             password: screens::password::PasswordCard::new(cx),
             settings: screens::settings::SettingsScreen::new(cx),
@@ -465,6 +484,11 @@ impl Shell {
                     )
                     .child(
                         widgets::toggle("approval-toggle", self.observed.approval_required)
+                            .aria_label(if self.observed.approval_required {
+                                "Approval on"
+                            } else {
+                                "Approval off"
+                            })
                             .test_support()
                             .on_click(cx.listener(|this, _, _window, cx| this.toggle_approval(cx))),
                     ),
@@ -1577,5 +1601,224 @@ mod tests {
             cx.read(|cx| shell.read(cx).pending_pairing_requests().is_empty()),
             "the poll must not bring a cleared request back"
         );
+    }
+
+    /// The Settings General card's start-on-launch Toggle (issue #83): a fresh
+    /// store starts off, turning it on writes the choice through the control
+    /// face, and a fresh Host over the same app-data — what a relaunch reads —
+    /// reports it on. The Toggle's on/off state is assertable headlessly.
+    #[gpui_kit::test]
+    async fn turning_start_on_launch_on_persists_across_relaunch(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let (shell_under_test, host) =
+            open_shell_window_with_picker(cx, app_data.path(), Box::new(|| None));
+        let TestShell {
+            window, runtime, ..
+        } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        // A fresh store: the observation round fills the snapshot off.
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("start-on-launch-toggle")
+                .and_then(|toggle| toggle.checked())
+                == Some(false)
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("start-on-launch-toggle", cx);
+        })
+        .unwrap();
+        // The Toggle follows the control face on the next observation round.
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("start-on-launch-toggle")
+                .and_then(|toggle| toggle.checked())
+                == Some(true)
+        })
+        .await;
+        assert!(
+            runtime_start_on_launch(&runtime, &host),
+            "the click wrote the on choice through the control face"
+        );
+
+        let reloaded_runtime = test_runtime();
+        let reloaded =
+            Host::with_app_data(reloaded_runtime.handle().clone(), app_data.path(), || {
+                Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+            });
+        assert!(
+            reloaded.start_on_launch(),
+            "the on choice persisted to the store"
+        );
+    }
+
+    /// Turning the start-on-launch Toggle off persists too (issue #83): a
+    /// store seeded on shows the Toggle on, one click turns it off, and a
+    /// fresh Host over the same app-data reports it off.
+    #[gpui_kit::test]
+    async fn turning_start_on_launch_off_persists_across_relaunch(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        seed_start_on_launch(app_data.path(), true);
+        let TestShell { window, .. } = open_shell_window_with_app_data(cx, app_data.path());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("start-on-launch-toggle")
+                .and_then(|toggle| toggle.checked())
+                == Some(true)
+        })
+        .await;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("start-on-launch-toggle", cx);
+        })
+        .unwrap();
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("start-on-launch-toggle")
+                .and_then(|toggle| toggle.checked())
+                == Some(false)
+        })
+        .await;
+
+        let runtime = test_runtime();
+        let reloaded = Host::with_app_data(runtime.handle().clone(), app_data.path(), || {
+            Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+        });
+        assert!(
+            !reloaded.start_on_launch(),
+            "the off choice persisted to the store"
+        );
+    }
+
+    /// Booting with the persisted start-on-launch choice on starts the Host
+    /// through the existing Start path (issue #83): the server block reaches
+    /// Running with its bound URL, with no user action.
+    #[gpui_kit::test]
+    fn booting_with_start_on_launch_starts_the_host(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        seed_start_on_launch(app_data.path(), true);
+        let TestShell {
+            window,
+            shell,
+            runtime: _runtime,
+            _app_data,
+        } = open_shell_window_with_app_data(cx, app_data.path());
+
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("server-status-pill").label(),
+                Some("Running"),
+                "the boot Start moves the server block to Running"
+            );
+            assert!(
+                window
+                    .find("host-url")
+                    .label()
+                    .is_some_and(|url| url.starts_with("http://")),
+                "the Running server block shows its bound URL"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Booting with the persisted start-on-launch choice off stays stopped,
+    /// exactly as before (issue #83).
+    #[gpui_kit::test]
+    async fn booting_with_start_on_launch_off_stays_stopped(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let TestShell { window, shell, .. } = open_shell_window_with_app_data(cx, app_data.path());
+
+        past_poll_rounds(cx, 2).await;
+        assert!(
+            matches!(
+                cx.read(|cx| shell.read(cx).server_state().clone()),
+                ServerState::Stopped
+            ),
+            "an off choice leaves the Host stopped at boot"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("server-status-pill").label(),
+                Some("Stopped"),
+                "the stopped boot shows the Stopped pill"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The boot start is a one-shot latch (issue #83): stopping a Host that
+    /// started at boot must not restart it. The Approval flip after the Stop
+    /// forces a later observation apply — a snapshot change taken while the
+    /// Host is Stopped — so an unlatchable "start when the choice is on" would
+    /// bring the server back.
+    #[gpui_kit::test]
+    async fn stopping_a_boot_started_host_does_not_restart_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        seed_start_on_launch(app_data.path(), true);
+        let TestShell {
+            window,
+            shell,
+            runtime: _runtime,
+            _app_data,
+        } = open_shell_window_with_app_data(cx, app_data.path());
+
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Running(_)));
+
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Stopped));
+
+        // Perturb the control face so a later observation apply fires while
+        // the Host is Stopped: the snapshot changes and the loop applies it.
+        click_approval_toggle(cx, window);
+        past_poll_rounds(cx, 2).await;
+        assert!(
+            matches!(
+                cx.read(|cx| shell.read(cx).server_state().clone()),
+                ServerState::Stopped
+            ),
+            "the boot start must not re-run after a Stop"
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("security-summary").label(),
+                Some(SECURITY_SUMMARY_OFF),
+                "the Approval flip's snapshot apply landed after the Stop"
+            );
+            assert_eq!(
+                window.find("server-status-pill").label(),
+                Some("Stopped"),
+                "the server block stays Stopped after the user's Stop"
+            );
+        })
+        .unwrap();
     }
 }

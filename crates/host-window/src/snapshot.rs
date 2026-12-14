@@ -59,6 +59,9 @@ pub(crate) struct ObservedState {
     pub(crate) receive_folder: Option<PathBuf>,
     /// The concurrency limit as the control face reports it (issue #82).
     pub(crate) concurrency: u32,
+    /// Whether the Host starts the server on launch, as the control face
+    /// reports it (issue #83). Off by default; the choice outlives the run.
+    pub(crate) start_on_launch: bool,
     /// Whether a password is currently set, from the control face's
     /// `password_required` (issue #60).
     pub(crate) password_set: bool,
@@ -97,6 +100,7 @@ impl Default for ObservedState {
             shared_folders: Vec::new(),
             receive_folder: None,
             concurrency: DEFAULT_CONCURRENCY,
+            start_on_launch: false,
             password_set: false,
             pairing_token: None,
             adapters: Vec::new(),
@@ -118,6 +122,7 @@ impl ObservedState {
         self.shared_folders = cheap.shared_folders;
         self.receive_folder = cheap.receive_folder;
         self.concurrency = cheap.concurrency;
+        self.start_on_launch = cheap.start_on_launch;
         self.password_set = cheap.password_set;
         self.pairing_token = cheap.pairing_token;
         self.preferred_port = cheap.preferred_port;
@@ -133,6 +138,7 @@ struct ControlFaceObservation {
     shared_folders: Vec<PathBuf>,
     receive_folder: Option<PathBuf>,
     concurrency: u32,
+    start_on_launch: bool,
     password_set: bool,
     pairing_token: Option<PairingToken>,
     preferred_port: u16,
@@ -161,6 +167,7 @@ async fn observe_control_face(host: &SharedHost) -> ControlFaceObservation {
         shared_folders: host.shared_folders(),
         receive_folder: host.receive_folder(),
         concurrency: host.concurrency(),
+        start_on_launch: host.start_on_launch(),
         password_set: host.password_required(),
         pairing_token: host.pairing_token(),
         preferred_port: host

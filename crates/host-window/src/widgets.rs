@@ -170,9 +170,10 @@ pub fn dropdown_option(id: SharedString, label: SharedString, selected: bool) ->
 
 /// A `Toggle` (docs/design/README.md, component inventory: "state: on, off"):
 /// a pill-shaped track with a knob, accent-filled when on and raised/muted
-/// when off, per the design tokens. `on` is exposed as the accessible label
-/// ("Approval on"/"Approval off") and as `aria-toggled`, so a headless test
-/// asserts the state through the snapshot's `checked()`. The owner adds
+/// when off, per the design tokens. The state is exposed as `aria-toggled`,
+/// so a headless test asserts it through the snapshot's `checked()`; the
+/// owner supplies the accessible label with `.aria_label(...)` at the call
+/// site, since only it knows what the Toggle controls. The owner adds
 /// `.test_support()` and a click handler; this atom stays presentational.
 pub fn toggle(id: &'static str, on: bool) -> Stateful<Div> {
     let (track, knob, border) = if on {
@@ -182,7 +183,6 @@ pub fn toggle(id: &'static str, on: bool) -> Stateful<Div> {
     };
     div()
         .id(id)
-        .aria_label(if on { "Approval on" } else { "Approval off" })
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .flex()
         .items_center()

@@ -520,6 +520,27 @@ pub(crate) fn runtime_receive_folder(
     runtime.block_on(async move { host.lock().await.receive_folder() })
 }
 
+/// Seeds the store behind `app_data` with the start-on-launch choice, as a
+/// previous launch would have (issue #83).
+pub(crate) fn seed_start_on_launch(app_data: &Path, start: bool) {
+    let runtime = test_runtime();
+    let mut host = Host::with_app_data(runtime.handle().clone(), app_data, || {
+        Ok(adapters(&[(1, "Ethernet", "192.168.1.5")]))
+    });
+    host.set_start_on_launch(start)
+        .expect("seeding the start-on-launch choice should persist");
+}
+
+/// Reads the Host's start-on-launch choice off its own runtime, for a
+/// non-async test thread (issue #83).
+pub(crate) fn runtime_start_on_launch(
+    runtime: &tokio::runtime::Runtime,
+    host: &SharedHost,
+) -> bool {
+    let host = Arc::clone(host);
+    runtime.block_on(async move { host.lock().await.start_on_launch() })
+}
+
 /// Reads the Host's concurrency limit off its own runtime, for a
 /// non-async test thread (issue #82).
 pub(crate) fn runtime_concurrency(runtime: &tokio::runtime::Runtime, host: &SharedHost) -> u32 {
