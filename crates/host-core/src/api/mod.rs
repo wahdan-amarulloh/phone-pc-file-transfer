@@ -136,9 +136,10 @@ pub(crate) fn pending_pairing_requests(state: &SharedRegistry) -> Vec<PendingPai
 /// (issue #93, §4.2). No token is minted here; the approved poll mints it.
 ///
 /// Lock order: the Run State lock is always taken before the Companion App
-/// Device store, never the reverse. This function is the one place holding
-/// both; `Host::assemble` and `Host::start` obey the same order by copying the
-/// store records out and releasing that guard before taking the Run State.
+/// Device store, never the reverse. Three sites nest them — `pair`,
+/// `poll_pair` and this Approval path — and all obey that order.
+/// `Host::assemble` and `Host::start` obey it too by copying the store
+/// records out and releasing that guard before taking the Run State.
 pub(crate) fn approve_pairing_request(
     state: &SharedRegistry,
     companion_devices: &SharedCompanionDevices,
