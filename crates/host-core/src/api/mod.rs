@@ -916,6 +916,14 @@ async fn list(
         Err(PathError::OutsideRoot) => return outside_root(),
         Err(PathError::NotFound) => return not_found("The folder was not found."),
     };
+    if resolved
+        .segments
+        .iter()
+        .any(|segment| receive::is_partials_dir_name(segment))
+    {
+        // The Host's own Partial store is never a client document (issue #113).
+        return not_found("The folder was not found.");
+    }
 
     let entries = match read_entries(&resolved.path, &root) {
         Ok(entries) => entries,
@@ -1069,7 +1077,6 @@ async fn receive_resume(
                 }),
             },
         ),
-        Err(receive::ReceiveError::InvalidPath) => invalid_path(),
         Err(receive::ReceiveError::OutsideRoot) => outside_root(),
         Err(receive::ReceiveError::Storage) => storage_full(),
     }
@@ -1102,9 +1109,11 @@ async fn open_receive(
     let (Some(size), Some(modified_ms)) = (request.size, request.modified_ms) else {
         return invalid_request("The body must carry size and modified_ms.");
     };
+    // The body's `folder` is plain JSON, already decoded, so the only failure
+    // [`path_safety::parse_decoded`] reports is a bad segment: 400
+    // `invalid_path` (docs/host-api.md §6.3).
     let segments = match path_safety::parse_decoded(request.folder.as_deref().unwrap_or("")) {
         Ok(segments) => segments,
-        Err(PathError::InvalidPath) => return invalid_path(),
         Err(_) => return invalid_path(),
     };
     let folder = segments.join("/");
@@ -1126,7 +1135,6 @@ async fn open_receive(
     let _guard = receive_guard(&state);
     let opened = match receive::open(&root, &segments, &identity, now_ms()) {
         Ok(opened) => opened,
-        Err(receive::ReceiveError::InvalidPath) => return invalid_path(),
         Err(receive::ReceiveError::OutsideRoot) => return outside_root(),
         Err(receive::ReceiveError::Storage) => return storage_full(),
     };
@@ -1290,6 +1298,13 @@ fn read_entries(
             return Err(ReadEntriesError::Unreadable);
         };
         let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        // The Host's own Partial store is never a client-visible entry (issue
+        // #113): it holds the sidecars and the unfinished files.
+        if receive::is_partials_dir_name(&name) {
+            continue;
+        }
 
         // Resolve every entry before reading its metadata, so the Host never
         // follows a link out of the root (docs/host-api.md §1). An entry that
@@ -1305,7 +1320,6 @@ fn read_entries(
             continue;
         };
 
-        let name = entry.file_name().to_string_lossy().into_owned();
         let modified_ms = modified_ms(&metadata);
         let (kind, size) = if metadata.is_dir() {
             ("folder", None)
@@ -1442,6 +1456,16 @@ async fn files(
         Err(PathError::OutsideRoot) => return outside_root(),
         Err(PathError::NotFound) => return not_found("The file was not found."),
     };
+    if resolved
+        .segments
+        .iter()
+        .any(|segment| receive::is_partials_dir_name(segment))
+    {
+        // A request that lands inside the Host's Partial store is refused even
+        // when the file exists: the store is Host state, not a client document
+        // (issue #113).
+        return not_found("The file was not found.");
+    }
 
     // A folder is not a file: this route serves files only.
     let metadata = match std::fs::metadata(&resolved.path) {

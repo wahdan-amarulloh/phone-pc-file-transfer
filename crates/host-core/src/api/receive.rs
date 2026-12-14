@@ -20,13 +20,20 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::path_safety::PathError;
 use crate::settings::temp_suffix;
 
 /// The hidden folder under the Receive Folder that holds the Partials and
-/// their sidecars. Host-internal: the contract never names it, and tests assert
+/// their sidecars. Host-internal: the contract never names it, it is never
+/// listed or downloadable through `/api/list` or `/api/files`, and tests assert
 /// observable behavior only.
-const PARTIALS_DIR: &str = ".host-partials";
+pub(crate) const PARTIALS_DIR: &str = ".host-partials";
+
+/// Whether `name` is the internal Partials folder's name (issue #113). The
+/// network face hides it from listings and refuses any path that lands inside
+/// it, so the sidecar and the Partial data are never client-reachable.
+pub(crate) fn is_partials_dir_name(name: &str) -> bool {
+    name == PARTIALS_DIR
+}
 
 /// The persisted sidecar of one Partial (issue #113): everything the Host
 /// needs to match a resume query and continue the Transfer after a restart.
@@ -87,23 +94,12 @@ pub(crate) struct Opened {
 /// contract's responses.
 #[derive(Debug)]
 pub(crate) enum ReceiveError {
-    /// 400 `invalid_path`: a malformed destination segment.
-    InvalidPath,
     /// 403 `outside_root`: a destination that resolves outside the Receive
     /// Folder, including through a link.
     OutsideRoot,
     /// 507 `storage_full`: the Receive Folder, a destination folder, the
     /// Partial file or the sidecar could not be created.
     Storage,
-}
-
-impl From<PathError> for ReceiveError {
-    fn from(error: PathError) -> Self {
-        match error {
-            PathError::InvalidPath => ReceiveError::InvalidPath,
-            PathError::OutsideRoot | PathError::NotFound => ReceiveError::OutsideRoot,
-        }
-    }
 }
 
 /// The resume byte query (docs/host-api.md §6.2): the Partial matching all six
@@ -211,10 +207,17 @@ pub(crate) fn open(
 }
 
 /// Whether `name` is a single plain file name (docs/host-api.md §6.3): no
-/// separator, not empty, not `.` or `..`. Illegal Windows characters are #11's
-/// substitution, not a refusal.
+/// separator, not empty, not `.` or `..`, and no Windows drive/root prefix
+/// (which `Path::join` would treat as absolute, letting `C:evil.txt` escape the
+/// destination). Illegal Windows characters are #11's substitution, not a
+/// refusal.
 pub(crate) fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !crate::path_safety::has_windows_prefix(name)
 }
 
 /// Resolves the destination for `segments` under the canonical `root`.
@@ -387,121 +390,5 @@ fn split_extension(name: &str) -> (String, String) {
             (name[..position].to_string(), name[position..].to_string())
         }
         _ => (name.to_string(), String::new()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn identity<'a>(
-        device_id: &'a str,
-        name: &'a str,
-        source_path: Option<&'a str>,
-        size: u64,
-        modified_ms: u64,
-        folder: &'a str,
-    ) -> Identity<'a> {
-        Identity {
-            device_id,
-            name,
-            source_path,
-            size,
-            modified_ms,
-            folder,
-        }
-    }
-
-    #[test]
-    fn plain_names_are_valid_and_separators_are_not() {
-        assert!(valid_name("clip.mp4"));
-        assert!(valid_name("a (2).txt"));
-        assert!(!valid_name(""));
-        assert!(!valid_name("."));
-        assert!(!valid_name(".."));
-        assert!(!valid_name("a/b"));
-        assert!(!valid_name("a\\b"));
-    }
-
-    #[test]
-    fn a_fresh_partial_then_its_resume_round_trips() {
-        let root = tempfile::tempdir().expect("the receive folder should exist");
-        let id = identity("dev_1", "clip.mp4", None, 10, 20, "");
-
-        let opened = open(root.path(), &[], &id, 1000).expect("the open succeeds");
-        assert!(opened.fresh);
-        assert_eq!(opened.bytes, 0);
-        assert_eq!(opened.final_name, "clip.mp4");
-        assert_eq!(opened.folder, "");
-
-        let found = find(root.path(), &[], &id)
-            .expect("the query succeeds")
-            .expect("the Partial matches");
-        assert_eq!(found.transfer_id, opened.transfer_id);
-        assert_eq!(found.final_name, "clip.mp4");
-        assert_eq!(found.bytes, 0);
-
-        // The resumed open answers the same identity.
-        let resumed = open(root.path(), &[], &id, 2000).expect("the resume succeeds");
-        assert!(!resumed.fresh);
-        assert_eq!(resumed.transfer_id, opened.transfer_id);
-        assert_eq!(resumed.created_ms, opened.created_ms, "the sidecar's time");
-    }
-
-    #[test]
-    fn a_sidecar_missing_its_partial_file_is_not_a_match() {
-        let root = tempfile::tempdir().expect("the receive folder should exist");
-        let id = identity("dev_1", "clip.mp4", None, 10, 20, "");
-        let opened = open(root.path(), &[], &id, 1000).expect("the open succeeds");
-        let partial = partial_path(root.path(), &opened.transfer_id);
-        std::fs::remove_file(&partial).expect("the Partial file should go");
-        assert!(
-            find(root.path(), &[], &id)
-                .expect("the query succeeds")
-                .is_none(),
-            "a ghost sidecar is not a resumable Transfer"
-        );
-    }
-
-    #[test]
-    fn a_corrupt_sidecar_is_ignored_without_crashing() {
-        let root = tempfile::tempdir().expect("the receive folder should exist");
-        let id = identity("dev_1", "clip.mp4", None, 10, 20, "");
-        let opened = open(root.path(), &[], &id, 1000).expect("the open succeeds");
-        let sidecar_dir = partials_dir(root.path());
-        let mut garbage = std::fs::read_dir(&sidecar_dir)
-            .expect("the partials folder lists")
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .find(|path| path.extension().map(|e| e == "json").unwrap_or(false))
-            .expect("one sidecar file");
-        garbage.set_extension("json.corrupt");
-        std::fs::write(&garbage, "{ not json").expect("the corrupt file is written");
-
-        // The corrupt file is not a sidecar; the healthy one still matches.
-        let found = find(root.path(), &[], &id)
-            .expect("the query succeeds")
-            .expect("the Partial matches");
-        assert_eq!(found.transfer_id, opened.transfer_id);
-    }
-
-    #[test]
-    fn a_destination_folder_created_inside_the_root_stays_inside() {
-        let root = tempfile::tempdir().expect("the receive folder should exist");
-        let segments: Vec<String> = vec!["a".to_string(), "b".to_string()];
-        let opened = open(
-            root.path(),
-            &segments,
-            &identity("dev_1", "f.bin", None, 1, 2, "a/b"),
-            1000,
-        )
-        .expect("the open succeeds");
-        assert_eq!(opened.folder, "a/b");
-        assert!(root.path().join("a").join("b").is_dir());
-        // The partials folder is under the root and never in the destination.
-        assert!(
-            !root.path().join("a").join(".host-partials").exists(),
-            "the partials folder lives at the root only"
-        );
     }
 }

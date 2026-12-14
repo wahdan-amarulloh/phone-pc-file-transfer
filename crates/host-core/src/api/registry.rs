@@ -723,8 +723,9 @@ impl Registry {
     /// (issue #113): a fresh open pushes a `running` row with the sidecar's
     /// fresh values, and a resume rehydrates the row the sidecar names,
     /// preserving its `transfer_id`, `bytes` and `created_ms`. A row the run
-    /// already holds (a second POST with the same identity) is re-pointed at
-    /// the sidecar's values and never duplicated.
+    /// already holds (a second POST with the same identity) is brought back to
+    /// `running` with the sidecar's held bytes and no reason, and never
+    /// duplicated; its other fields already describe the same Partial.
     pub(crate) fn open_receive_transfer(&mut self, start: &ReceiveStart<'_>) {
         if let Some(row) = self
             .transfers

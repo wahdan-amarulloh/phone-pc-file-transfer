@@ -358,6 +358,13 @@ impl TestHost {
         self.host.set_receive_folder(folder)
     }
 
+    /// The Receive Folder the Host will receive into, per the control face: the
+    /// explicit choice or, while none is stored, `<first Shared Folder>/Received`
+    /// (issue #113). `None` while there is no choice and no Shared Folder.
+    pub fn configured_receive_folder(&self) -> Option<PathBuf> {
+        self.host.receive_folder()
+    }
+
     /// The local network adapters the Host's control face reports, through
     /// the Host's injected (or real) adapter enumerator.
     pub fn list_adapters(&self) -> std::io::Result<Vec<NetworkAdapter>> {
@@ -385,6 +392,29 @@ impl Drop for TestHost {
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
+    }
+}
+
+/// Creates a directory link at `link` pointing at `target`: a symlink on Unix,
+/// a junction on Windows (the platform's real link fixture). The fixture is
+/// shared by the list, file and receive suites, so a failed `mklink` fails the
+/// test here instead of silently making an escape refusal untestable.
+pub fn create_dir_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("the symlink should be created");
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("mklink /J should run");
+        assert!(status.success(), "mklink /J should create the junction");
     }
 }
 

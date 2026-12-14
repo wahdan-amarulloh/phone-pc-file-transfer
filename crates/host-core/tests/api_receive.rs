@@ -129,6 +129,74 @@ fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
 }
 
+/// Every regular file under `root`, recursively. Used to observe that the
+/// Receive Folder holds no new Partial — a filesystem fact, not an internal
+/// layout.
+fn files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else if path.is_file() {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The `root_id` of the only Shared Folder, read from `GET /api/roots`.
+async fn shared_root_id(host: &TestHost) -> String {
+    let body: Value = host
+        .client()
+        .get(format!("{}/api/roots", host.url()))
+        .send()
+        .await
+        .expect("GET /api/roots reaches the Host")
+        .json()
+        .await
+        .expect("the roots body is JSON");
+    body["roots"][0]["root_id"]
+        .as_str()
+        .expect("the Shared Folder is listed with a root_id")
+        .to_string()
+}
+
+/// The names of one level of `path`, as `GET /api/list` reports them.
+async fn list_names(host: &TestHost, root_id: &str, path: &str) -> (u16, Vec<String>) {
+    let response = host
+        .client()
+        .get(format!("{}/api/list/{root_id}", host.url()))
+        .query(&[("path", path)])
+        .send()
+        .await
+        .expect("GET /api/list reaches the Host");
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.expect("the list body is JSON");
+    let names = body["entries"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| entry["name"].as_str().unwrap_or("").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    (status, names)
+}
+
+/// `GET /api/files/{root_id}/{path}`, unread, so a test can assert its status.
+async fn get_file(host: &TestHost, root_id: &str, path: &str) -> reqwest::Response {
+    host.client()
+        .get(format!("{}/api/files/{root_id}/{path}", host.url()))
+        .send()
+        .await
+        .expect("GET /api/files reaches the Host")
+}
+
 /// A started Host with the temporary Receive Folder set through the control
 /// face and Approval off, so Companion Devices pair immediately.
 async fn started_host() -> TestHost {
@@ -272,6 +340,7 @@ async fn a_second_post_with_the_same_identity_resumes() {
     assert_eq!(body["match"]["final_name"], *final_name);
 
     // The second POST with all six identity fields equal resumes.
+    let before = files_under(host.receive_folder()).len();
     let (status, resumed) = post_receive(
         &host,
         &receive_body("clip.mp4", 123, 1730000000000, None, None),
@@ -286,8 +355,20 @@ async fn a_second_post_with_the_same_identity_resumes() {
     assert_eq!(resumed["bytes"], 0);
     assert_eq!(resumed["state"], "running");
 
-    // No second Partial and no second Transfer row.
+    // No second Partial and no second Transfer row: the resume added no file to
+    // the Receive Folder, and the query still names exactly the one Partial.
+    assert_eq!(
+        files_under(host.receive_folder()).len(),
+        before,
+        "a resume creates no second Partial"
+    );
     assert_eq!(host.transfers().len(), 1, "no second Transfer row");
+    let (status, query) = resume_query(&host, "clip.mp4", 123, 1730000000000, None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        query["match"]["transfer_id"], *transfer_id,
+        "the one Partial still matches after the resume"
+    );
 
     host.stop().await;
 }
@@ -297,138 +378,113 @@ async fn changing_any_identity_field_starts_a_fresh_transfer() {
     let mut host = started_host().await;
     let (device_id, _token) = pair_companion(&host, "Pixel 6a").await;
 
-    let base = receive_body(
-        "clip.mp4",
-        123,
-        1730000000000,
-        Some("/storage/emulated/0/DCIM/clip.mp4"),
-        Some("Phone backups"),
-    );
-    let (status, first) = post_receive(&host, &base).await;
+    let base_name = "clip.mp4";
+    let base_path = Some("/storage/emulated/0/DCIM/clip.mp4");
+    let base_folder = Some("Phone backups");
+    let (status, first) = post_receive(
+        &host,
+        &receive_body(base_name, 123, 1730000000000, base_path, base_folder),
+    )
+    .await;
     assert_eq!(status, 201, "the first open is fresh");
     let first_id = first["transfer_id"]
         .as_str()
         .expect("a transfer_id")
         .to_string();
 
-    // A change of the source name is a fresh Transfer, and the resume query
-    // for the changed identity finds no match.
-    let (status, changed) = post_receive(
-        &host,
-        &receive_body(
+    // Each changed identity differs from the Partial on disk in exactly one of
+    // the six fields, so it is a fresh Transfer (201, a new id) and the resume
+    // query for the changed identity finds no match *before* the fresh open
+    // creates its own Partial.
+    let changed_identities = [
+        // A change of the source name.
+        (
             "other.mp4",
-            123,
-            1730000000000,
-            Some("/storage/emulated/0/DCIM/clip.mp4"),
-            Some("Phone backups"),
+            123u64,
+            1730000000000u64,
+            base_path,
+            base_folder,
         ),
-    )
-    .await;
-    assert_eq!(status, 201, "a changed name is a fresh Transfer");
-    assert_ne!(
-        changed["transfer_id"], first_id,
-        "a changed name mints a new transfer_id"
-    );
-    let (status, query) = resume_query(
-        &host,
-        "other.mp4",
-        123,
-        1730000000000,
-        Some("/storage/emulated/0/DCIM/clip.mp4"),
-        Some("Phone backups"),
-    )
-    .await;
-    assert_eq!(status, 200, "the query still answers");
-    assert_eq!(query["match"]["transfer_id"], changed["transfer_id"]);
-
-    // A change of the source path.
-    let (status, changed) = post_receive(
-        &host,
-        &receive_body(
-            "clip.mp4",
+        // A change of the source path.
+        (
+            base_name,
             123,
             1730000000000,
             Some("/storage/emulated/0/Movies/clip.mp4"),
-            Some("Phone backups"),
+            base_folder,
         ),
-    )
-    .await;
-    assert_eq!(status, 201, "a changed source_path is a fresh Transfer");
-    assert_ne!(changed["transfer_id"], first_id);
-
-    // Dropping the source_path the sidecar recorded is a change too.
-    let (status, changed) = post_receive(
-        &host,
-        &receive_body("clip.mp4", 123, 1730000000000, None, Some("Phone backups")),
-    )
-    .await;
-    assert_eq!(
-        status, 201,
-        "an absent source_path differs from a present one"
-    );
-    assert_ne!(changed["transfer_id"], first_id);
-
-    // A change of the size.
-    let (status, changed) = post_receive(
-        &host,
-        &receive_body(
-            "clip.mp4",
-            124,
-            1730000000000,
-            Some("/storage/emulated/0/DCIM/clip.mp4"),
-            Some("Phone backups"),
-        ),
-    )
-    .await;
-    assert_eq!(status, 201, "a changed size is a fresh Transfer");
-    assert_ne!(changed["transfer_id"], first_id);
-
-    // A change of the modified time.
-    let (status, changed) = post_receive(
-        &host,
-        &receive_body(
-            "clip.mp4",
-            123,
-            1730000000001,
-            Some("/storage/emulated/0/DCIM/clip.mp4"),
-            Some("Phone backups"),
-        ),
-    )
-    .await;
-    assert_eq!(status, 201, "a changed modified time is a fresh Transfer");
-    assert_ne!(changed["transfer_id"], first_id);
-
-    // A change of the destination folder.
-    let (status, changed) = post_receive(
-        &host,
-        &receive_body(
-            "clip.mp4",
+        // Dropping the recorded source_path is a change too.
+        (base_name, 123, 1730000000000, None, base_folder),
+        // A change of the size.
+        (base_name, 124, 1730000000000, base_path, base_folder),
+        // A change of the modified time.
+        (base_name, 123, 1730000000001, base_path, base_folder),
+        // A change of the destination folder.
+        (
+            base_name,
             123,
             1730000000000,
-            Some("/storage/emulated/0/DCIM/clip.mp4"),
+            base_path,
             Some("Phone backups/2026"),
         ),
-    )
-    .await;
-    assert_eq!(status, 201, "a changed folder is a fresh Transfer");
-    assert_ne!(changed["transfer_id"], first_id);
-    assert_eq!(
-        changed["final_folder"], "Phone backups/2026",
-        "the response echoes the normalized destination folder"
-    );
+    ];
+    for (name, size, modified_ms, source_path, folder) in changed_identities {
+        let (status, query) =
+            resume_query(&host, name, size, modified_ms, source_path, folder).await;
+        assert_eq!(
+            status, 200,
+            "the query for a changed identity still answers"
+        );
+        assert_eq!(
+            query["match"],
+            Value::Null,
+            "the changed identity {name:?} in {folder:?} matches no Partial"
+        );
+
+        let (status, changed) = post_receive(
+            &host,
+            &receive_body(name, size, modified_ms, source_path, folder),
+        )
+        .await;
+        assert_eq!(
+            status, 201,
+            "the changed identity {name:?} in {folder:?} is a fresh Transfer"
+        );
+        assert_ne!(
+            changed["transfer_id"], first_id,
+            "a changed identity mints a new transfer_id"
+        );
+        assert_eq!(
+            changed["final_folder"],
+            folder.unwrap_or(""),
+            "the response echoes the normalized destination folder"
+        );
+
+        // Now the changed identity is its own Partial, and the query names only
+        // that one.
+        let (status, query) =
+            resume_query(&host, name, size, modified_ms, source_path, folder).await;
+        assert_eq!(status, 200, "the query still answers");
+        assert_eq!(query["match"]["transfer_id"], changed["transfer_id"]);
+    }
 
     // A change of the Device: a second Companion App pairs with its own id.
-    let (_second_id, _second_token) = pair_companion(&host, "Pixel 7").await;
-    assert_ne!(_second_id, device_id, "a second Device has its own id");
+    let (second_id, _token) = pair_companion(&host, "Pixel 7").await;
+    assert_ne!(second_id, device_id, "a second Device has its own id");
+
+    // The other Device's Session sees no Partial for the same identity.
+    let (status, query) =
+        resume_query(&host, base_name, 123, 1730000000000, base_path, base_folder).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        query["match"],
+        Value::Null,
+        "the first Device's Partial never matches the second Device"
+    );
+
     let (status, changed) = post_receive(
         &host,
-        &receive_body(
-            "clip.mp4",
-            123,
-            1730000000000,
-            Some("/storage/emulated/0/DCIM/clip.mp4"),
-            Some("Phone backups"),
-        ),
+        &receive_body(base_name, 123, 1730000000000, base_path, base_folder),
     )
     .await;
     assert_eq!(status, 201, "a changed Device is a fresh Transfer");
@@ -436,15 +492,8 @@ async fn changing_any_identity_field_starts_a_fresh_transfer() {
 
     // The resume query under the new Session's Device matches the new Device's
     // own Partial — never the first Device's.
-    let (status, query) = resume_query(
-        &host,
-        "clip.mp4",
-        123,
-        1730000000000,
-        Some("/storage/emulated/0/DCIM/clip.mp4"),
-        Some("Phone backups"),
-    )
-    .await;
+    let (status, query) =
+        resume_query(&host, base_name, 123, 1730000000000, base_path, base_folder).await;
     assert_eq!(status, 200);
     assert_ne!(
         query["match"]["transfer_id"], first_id,
@@ -501,25 +550,15 @@ async fn a_missing_destination_folder_is_created_on_post() {
     host.stop().await;
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn a_folder_that_escapes_the_receive_folder_is_refused() {
-    use tempfile::TempDir;
-
     let mut host = started_host().await;
     pair_companion(&host, "Pixel 6a").await;
 
-    // A junction inside the Receive Folder pointing outside it.
-    let outside = TempDir::new().expect("the outside folder should exist");
-    let escape = host.receive_folder().join("escape");
-    std::process::Command::new("cmd")
-        .arg("/C")
-        .arg("mklink")
-        .arg("/J")
-        .arg(&escape)
-        .arg(outside.path())
-        .output()
-        .expect("mklink /J should run");
+    // A link inside the Receive Folder pointing outside it (a junction on
+    // Windows, a symlink on Unix).
+    let outside = tempfile::TempDir::new().expect("the outside folder should exist");
+    harness::create_dir_link(&host.receive_folder().join("escape"), outside.path());
 
     let (status, body) = post_receive(
         &host,
@@ -563,8 +602,17 @@ async fn malformed_segments_and_names_are_refused() {
     assert_eq!(status, 400, "a `..` folder segment is refused on the query");
     assert_eq!(error_code(&body), "invalid_path");
 
-    // A name carrying a separator never escapes the destination.
-    for bad in ["nested/clip.mp4", "nested\\clip.mp4", "", ".", ".."] {
+    // A name carrying a separator, no name at all, or a Windows drive/root
+    // prefix never escapes the destination: it is not a single plain file name.
+    for bad in [
+        "nested/clip.mp4",
+        "nested\\clip.mp4",
+        "",
+        ".",
+        "..",
+        "C:evil.txt",
+        "C:..\\evil.txt",
+    ] {
         let (status, body) =
             post_receive(&host, &receive_body(bad, 123, 1730000000000, None, None)).await;
         assert_eq!(
@@ -579,6 +627,11 @@ async fn malformed_segments_and_names_are_refused() {
         host.transfers().is_empty(),
         "refused requests open no Transfer, got: {:?}",
         host.transfers()
+    );
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "a refused name writes nothing, got: {:?}",
+        files_under(host.receive_folder())
     );
 
     host.stop().await;
@@ -605,6 +658,145 @@ async fn a_malformed_body_is_invalid_request() {
     let (status, body) = post_receive(&host, &serde_json::json!({ "name": "clip.mp4" })).await;
     assert_eq!(status, 400, "size and modified_ms are required");
     assert_eq!(error_code(&body), "invalid_request");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_corrupt_partial_record_is_ignored_and_the_host_keeps_serving() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let (status, first) = post_receive(&host, &receive_body("first.mp4", 10, 5, None, None)).await;
+    assert_eq!(status, 201, "the first open is fresh");
+    let first_id = first["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // Overwrite every document the Host stored for its Partials with a
+    // truncated, unreadable one — what a crash mid-write or a stray hand could
+    // leave behind.
+    let records: Vec<std::path::PathBuf> = files_under(host.receive_folder())
+        .into_iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    assert!(
+        !records.is_empty(),
+        "the fresh Partial left a Host document behind"
+    );
+    for record in &records {
+        std::fs::write(record, "{ truncated").expect("the record should be overwritten");
+    }
+
+    // The corrupt Partial is no longer a match, and the Host answers instead of
+    // crashing.
+    let (status, body) = resume_query(&host, "first.mp4", 10, 5, None, None).await;
+    assert_eq!(status, 200, "a corrupt Partial never fails the query");
+    assert_eq!(
+        body["match"],
+        Value::Null,
+        "a corrupt Partial is ignored as a non-match"
+    );
+
+    // A re-send with that identity starts over as a fresh Transfer.
+    let (status, restarted) =
+        post_receive(&host, &receive_body("first.mp4", 10, 5, None, None)).await;
+    assert_eq!(status, 201, "a corrupt Partial is not resumed");
+    assert_ne!(restarted["transfer_id"], first_id);
+
+    // A second, healthy Partial alongside still matches after the corruption.
+    let (status, second) =
+        post_receive(&host, &receive_body("second.mp4", 10, 5, None, None)).await;
+    assert_eq!(status, 201, "the Host keeps serving after a corrupt record");
+    let (status, body) = resume_query(&host, "second.mp4", 10, 5, None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["match"]["transfer_id"], second["transfer_id"],
+        "the healthy Partial still matches"
+    );
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_partials_store_is_not_client_reachable() {
+    let mut host = TestHost::new();
+    let shared = host.shared_folder().join("Shared");
+    std::fs::create_dir_all(&shared).expect("the Shared Folder should exist");
+    host.add_shared_folder(&shared)
+        .expect("adding the Shared Folder should persist");
+    host.start().await;
+    host.set_approval_required(false);
+    pair_companion(&host, "Pixel 6a").await;
+    let root_id = shared_root_id(&host).await;
+
+    // The default Receive Folder is <first Shared Folder>/Received, so the
+    // Host's own Partial store sits under a folder a Device can list.
+    let (status, _fresh) = post_receive(&host, &receive_body("clip.mp4", 10, 5, None, None)).await;
+    assert_eq!(status, 201);
+    let receive = host
+        .configured_receive_folder()
+        .expect("the Host has a Receive Folder");
+
+    // The one entry the fresh Partial created beside the files is the Host's
+    // store; discover its name rather than assuming it.
+    let entries: Vec<String> = std::fs::read_dir(&receive)
+        .expect("the Receive Folder lists")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "the fresh Partial created one Host-owned folder: {entries:?}"
+    );
+    let store = entries[0].clone();
+
+    // A user's own file next to it is unaffected.
+    std::fs::write(receive.join("note.txt"), "hi").expect("the file should be written");
+
+    // The store never appears in a listing.
+    let (status, names) = list_names(&host, &root_id, "Received").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        names,
+        vec!["note.txt".to_string()],
+        "the Partial store is not listed"
+    );
+    assert!(
+        !names.contains(&store),
+        "the Host's Partial store is never listed"
+    );
+
+    // Its contents cannot be downloaded even when a file is really there.
+    let probe = receive.join(&store).join("probe.txt");
+    std::fs::write(&probe, "secret").expect("the probe file should be written");
+    assert!(probe.is_file(), "the probe file exists on disk");
+    let response = get_file(&host, &root_id, &format!("Received/{store}/probe.txt")).await;
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "a path inside the Partial store is not served"
+    );
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "not_found");
+
+    // The store's folder itself is not listable either.
+    let (status, _names) = list_names(&host, &root_id, &format!("Received/{store}")).await;
+    assert_eq!(status, 404, "the Partial store is not a listable folder");
+
+    // A normal file in the same folder downloads.
+    let response = get_file(&host, &root_id, "Received/note.txt").await;
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "other files are unaffected"
+    );
+    assert_eq!(response.text().await.expect("the body reads"), "hi");
 
     host.stop().await;
 }

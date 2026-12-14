@@ -115,8 +115,10 @@ pub(crate) fn resolve_under(root: &Path, raw: &str) -> Result<ResolvedPath, Path
 ///
 /// Slashes and backslashes are already refused, so a drive prefix is the only
 /// remaining way a segment could be absolute on Windows. Colons are illegal in
-/// Windows filenames anyway, so refusing them keeps the rule simple.
-fn has_windows_prefix(segment: &str) -> bool {
+/// Windows filenames anyway, so refusing them keeps the rule simple. The
+/// Receive Folder's requested file `name` shares this rule (issue #113), so a
+/// name like `C:evil.txt` never escapes its destination.
+pub(crate) fn has_windows_prefix(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }

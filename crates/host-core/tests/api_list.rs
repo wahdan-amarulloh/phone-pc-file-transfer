@@ -7,7 +7,7 @@ mod harness;
 
 use std::path::{Path, PathBuf};
 
-use harness::TestHost;
+use harness::{create_dir_link, TestHost};
 use reqwest::header::CACHE_CONTROL;
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -108,27 +108,6 @@ fn write_file(path: &Path, contents: &str) {
         std::fs::create_dir_all(parent).expect("the file's parent folder should exist");
     }
     std::fs::write(path, contents).expect("the file should be written");
-}
-
-/// Creates a directory link at `link` pointing at `target`: a symlink on Unix,
-/// a junction on Windows (the platform's real link fixture).
-fn create_dir_link(link: &Path, target: &Path) {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).expect("the symlink should be created");
-    }
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(link)
-            .arg(target)
-            .status()
-            .expect("mklink /J should run");
-        assert!(status.success(), "mklink /J should create the junction");
-    }
 }
 
 /// The `name` of every entry, in the order the response lists them.
