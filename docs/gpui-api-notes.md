@@ -44,7 +44,8 @@ Provenance: verified against the pinned sources and exercised in
   bordered dialog reports exactly `px(440)`.
 - Render and inspect in one closure:
   `cx.update_window(window, |_, window, cx| { window.render_frame(cx); ... })`.
-- Canonical end-to-end examples: the test bodies in `crates/host-window/src/lib.rs`;
+- Canonical end-to-end examples: the test bodies in
+  `crates/host-window/src/shell.rs` and the screen modules beside it;
   the shared harness (`TestShell`, `open_shell_window*`, `wait_for_window`, the runtime
   helpers) lives in `crates/host-window/src/test_support.rs` (issue #107).
 - GPUI timers are virtual under `TestAppContext`: a background task's timer does not

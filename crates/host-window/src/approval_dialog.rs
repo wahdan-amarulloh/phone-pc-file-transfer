@@ -11,7 +11,7 @@
 //!
 //! [`Shell::approve_pairing`] and [`Shell::deny_pairing`] moved here because
 //! their only callers are the dialog's two buttons; [`Shell::toggle_approval`]
-//! stays with the shell in `lib.rs` because it drives the sidebar's security
+//! stays with the shell in `shell.rs` because it drives the sidebar's security
 //! summary, which is not part of the dialog.
 
 use crate::colors;

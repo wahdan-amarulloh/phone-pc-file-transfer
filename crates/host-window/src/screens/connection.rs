@@ -103,6 +103,7 @@ impl ConnectionScreen {
 
     /// The QR code the screen last rendered (a small test seam): its payload
     /// and module matrix, or `None` while the Host is stopped.
+    #[cfg(test)]
     pub(crate) fn rendered_qr(&self) -> Option<&qr::QrEncoding> {
         self.rendered_qr.as_ref()
     }
