@@ -15,6 +15,16 @@ Then work test-first: call the `tdd` skill and go red, green, refactor at the se
 
 Respect the architecture rules in CLAUDE.md: Host is the only server, plain HTTP in v1, no window toolkit in `host-core`, resume by reported bytes, canonicalize every path. Host window UI work must follow `docs/design/README.md` and `docs/design/tokens.json`.
 
-Run `cargo test -p <crate> <test>` and `cargo clippy` often while iterating, and `just check` (fmt, clippy, tests) once at the end — it must pass. Commit to the current branch with the ticket number in the message. Never `git push`. Do not review your own work; the orchestrator sends it to the reviewers.
+Iterate fast: `cargo test -p <crate> <test>`, or `rtk test cargo test -p <crate>` to see only
+failures. Then the gate, raw and in this order — `just` is not installed on this machine,
+these three commands are what `just check` runs:
+
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test --workspace
+
+A gate is green only from raw output: `rtk` drops outputs past ~30k chars and a dropped run
+looks like a pass, and the counts get quoted in the close comment. If condensed output
+contradicts its exit code, re-run it as `rtk bypass <command>`. Commit to the current branch with the ticket number in the message. Never `git push`. Do not review your own work; the orchestrator sends it to the reviewers.
 
 Return: commit SHA(s), files changed, test results, and anything you are unsure about.
