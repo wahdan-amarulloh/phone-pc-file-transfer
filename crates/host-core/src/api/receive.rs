@@ -29,10 +29,25 @@ use crate::settings::temp_suffix;
 pub(crate) const PARTIALS_DIR: &str = ".host-partials";
 
 /// Whether `name` is the internal Partials folder's name (issue #113). The
-/// network face hides it from listings and refuses any path that lands inside
-/// it, so the sidecar and the Partial data are never client-reachable.
+/// store's name is Host-internal: it is never a client file name and never a
+/// client-visible path component, on any platform (Windows compares names
+/// case-insensitively, so `.HOST-PARTIALS` is the same folder).
 pub(crate) fn is_partials_dir_name(name: &str) -> bool {
-    name == PARTIALS_DIR
+    name.eq_ignore_ascii_case(PARTIALS_DIR)
+}
+
+/// Whether the canonical `path` lies inside the Partials store under the
+/// canonical `root` (issue #113). The check runs on the canonical components,
+/// not on the requested segments, so a symlink or junction whose own name is
+/// not the reserved one but which resolves into the store is refused and
+/// hidden too. Only the internal store's own component matches; unrelated
+/// dotfiles are unaffected.
+pub(crate) fn is_inside_partials(root: &Path, path: &Path) -> bool {
+    path.strip_prefix(root).is_ok_and(|relative| {
+        relative
+            .components()
+            .any(|component| is_partials_dir_name(&component.as_os_str().to_string_lossy()))
+    })
 }
 
 /// The persisted sidecar of one Partial (issue #113): everything the Host
@@ -207,16 +222,18 @@ pub(crate) fn open(
 }
 
 /// Whether `name` is a single plain file name (docs/host-api.md §6.3): no
-/// separator, not empty, not `.` or `..`, and no Windows drive/root prefix
-/// (which `Path::join` would treat as absolute, letting `C:evil.txt` escape the
-/// destination). Illegal Windows characters are #11's substitution, not a
-/// refusal.
+/// separator, not empty, not `.` or `..`, not the Host's own Partial store name
+/// (its folder must never be assigned as a final name, issue #113), and no
+/// Windows drive/root prefix (which `Path::join` would treat as absolute,
+/// letting `C:evil.txt` escape the destination). Illegal Windows characters are
+/// #11's substitution, not a refusal.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
         && !name.contains('/')
         && !name.contains('\\')
+        && !is_partials_dir_name(name)
         && !crate::path_safety::has_windows_prefix(name)
 }
 

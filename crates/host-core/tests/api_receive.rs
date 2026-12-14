@@ -802,6 +802,100 @@ async fn the_partials_store_is_not_client_reachable() {
 }
 
 #[tokio::test]
+async fn an_alias_to_the_partials_store_is_hidden_and_refused() {
+    let mut host = TestHost::new();
+    let shared = host.shared_folder().join("Shared");
+    std::fs::create_dir_all(&shared).expect("the Shared Folder should exist");
+    host.add_shared_folder(&shared)
+        .expect("adding the Shared Folder should persist");
+    host.start().await;
+    host.set_approval_required(false);
+    pair_companion(&host, "Pixel 6a").await;
+    let root_id = shared_root_id(&host).await;
+
+    // A fresh Partial creates the Host's own store under the Receive Folder.
+    let (status, _fresh) = post_receive(&host, &receive_body("clip.mp4", 10, 5, None, None)).await;
+    assert_eq!(status, 201);
+    let receive = host
+        .configured_receive_folder()
+        .expect("the Host has a Receive Folder");
+    let store = std::fs::read_dir(&receive)
+        .expect("the Receive Folder lists")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .next()
+        .expect("the fresh Partial created the Host's store folder");
+    let probe = receive.join(&store).join("probe.txt");
+    std::fs::write(&probe, "secret").expect("the probe file should be written");
+
+    // A Device-created link whose own name is not the reserved one, but which
+    // resolves into the store. A canonical-path check must catch it; the name
+    // alone does not (issue #113).
+    harness::create_dir_link(&receive.join("photos"), &receive.join(&store));
+    std::fs::write(receive.join("note.txt"), "hi").expect("the file should be written");
+
+    // The store is hidden and so is the alias, while normal entries list.
+    let (status, names) = list_names(&host, &root_id, "Received").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        names,
+        vec!["note.txt".to_string()],
+        "the alias into the Partial store is not listed"
+    );
+
+    // The alias is not a listable folder either.
+    let (status, names) = list_names(&host, &root_id, "Received/photos").await;
+    assert_eq!(
+        status, 404,
+        "a folder that resolves into the Partial store is not listable: {names:?}"
+    );
+
+    // Nor does the alias serve a file that really is in the store.
+    let response = get_file(&host, &root_id, "Received/photos/probe.txt").await;
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "a path through an alias into the Partial store is not served"
+    );
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "not_found");
+
+    // A sibling normal file is unaffected.
+    let response = get_file(&host, &root_id, "Received/note.txt").await;
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "other files are unaffected"
+    );
+    assert_eq!(response.text().await.expect("the body reads"), "hi");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_partials_store_name_is_not_a_file_name() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    // The store's name is Host-internal; accepting it as a final name would
+    // collide with the store folder at finalize (issue #113).
+    let (status, body) =
+        post_receive(&host, &receive_body(".host-partials", 10, 5, None, None)).await;
+    assert_eq!(status, 400, "the reserved store name is not a file name");
+    assert_eq!(error_code(&body), "invalid_request");
+
+    let (status, body) = resume_query(&host, ".host-partials", 10, 5, None, None).await;
+    assert_eq!(status, 400, "the resume query refuses the reserved name");
+    assert_eq!(error_code(&body), "invalid_request");
+
+    // Nothing was created or half-created: a normal name still opens fresh.
+    let (status, _fresh) = post_receive(&host, &receive_body("clip.mp4", 10, 5, None, None)).await;
+    assert_eq!(status, 201, "an ordinary name is still accepted");
+
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn an_existing_file_is_never_overwritten_and_a_resume_keeps_the_name() {
     let mut host = started_host().await;
     pair_companion(&host, "Pixel 6a").await;

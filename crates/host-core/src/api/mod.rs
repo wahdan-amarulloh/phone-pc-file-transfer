@@ -916,11 +916,9 @@ async fn list(
         Err(PathError::OutsideRoot) => return outside_root(),
         Err(PathError::NotFound) => return not_found("The folder was not found."),
     };
-    if resolved
-        .segments
-        .iter()
-        .any(|segment| receive::is_partials_dir_name(segment))
-    {
+    // The check runs on the canonical path, so a link that aliases the store
+    // under another name is refused as well (issue #113).
+    if receive::is_inside_partials(&root, &resolved.path) {
         // The Host's own Partial store is never a client document (issue #113).
         return not_found("The folder was not found.");
     }
@@ -1285,6 +1283,12 @@ fn read_entries(
     dir: &std::path::Path,
     root: &std::path::Path,
 ) -> Result<Vec<ListEntry>, ReadEntriesError> {
+    if receive::is_inside_partials(root, dir) {
+        // The Host's own Partial store is not a client-visible folder (issue
+        // #113).
+        return Err(ReadEntriesError::NotAFolder);
+    }
+
     let read_dir = std::fs::read_dir(dir).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
             ReadEntriesError::NotAFolder
@@ -1300,20 +1304,16 @@ fn read_entries(
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
 
-        // The Host's own Partial store is never a client-visible entry (issue
-        // #113): it holds the sidecars and the unfinished files.
-        if receive::is_partials_dir_name(&name) {
-            continue;
-        }
-
         // Resolve every entry before reading its metadata, so the Host never
         // follows a link out of the root (docs/host-api.md §1). An entry that
         // resolves outside, a broken link, or an entry that vanishes mid-listing
-        // is simply not listed.
+        // is simply not listed. The Host's own Partial store is never a
+        // client-visible entry either (issue #113): its canonical path decides,
+        // so an alias of the store is hidden whichever name it carries.
         let Ok(canonical) = dunce::canonicalize(&path) else {
             continue;
         };
-        if !canonical.starts_with(root) {
+        if !canonical.starts_with(root) || receive::is_inside_partials(root, &canonical) {
             continue;
         }
         let Ok(metadata) = std::fs::metadata(&canonical) else {
@@ -1456,14 +1456,11 @@ async fn files(
         Err(PathError::OutsideRoot) => return outside_root(),
         Err(PathError::NotFound) => return not_found("The file was not found."),
     };
-    if resolved
-        .segments
-        .iter()
-        .any(|segment| receive::is_partials_dir_name(segment))
-    {
-        // A request that lands inside the Host's Partial store is refused even
-        // when the file exists: the store is Host state, not a client document
-        // (issue #113).
+    // A request that lands inside the Host's Partial store is refused even when
+    // the file exists: the store is Host state, not a client document (issue
+    // #113). The canonical path is checked, so an alias of the store is refused
+    // too.
+    if receive::is_inside_partials(&root, &resolved.path) {
         return not_found("The file was not found.");
     }
 
