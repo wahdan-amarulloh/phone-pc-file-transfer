@@ -9,6 +9,10 @@
 //! Start. The Approval toggle and the Pairing expiry are in-memory only here;
 //! persisting them is a follow-up on the settings store (#50).
 //!
+//! The registry also owns the committed Settings (issue #100): one value both
+//! faces read at runtime, handed over by the control face only after it was
+//! saved, so the settings file is merely the adapter that persists it.
+//!
 //! Expiry is evaluated lazily (issue #78): a pending request whose
 //! `asked_ms + expiry` has passed reads as `expired` on the poll and on the
 //! pending list, and is not offered for approval; no background timer runs.
@@ -19,7 +23,7 @@ use std::sync::MutexGuard;
 use serde::Serialize;
 
 use crate::{
-    companion_devices, ConnectedDevice, DeviceActionError, PairingActionError,
+    companion_devices, settings::Settings, ConnectedDevice, DeviceActionError, PairingActionError,
     PendingPairingRequest, TransferRecord,
 };
 
@@ -224,12 +228,13 @@ pub(crate) struct TransferStart<'a> {
 
 /// The registry behind [`super::SharedRegistry`].
 pub(crate) struct Registry {
+    /// The committed Settings, the one value both faces read at runtime
+    /// (issue #100). The settings file is only the adapter that persists it:
+    /// the control face saves a snapshot and then hands it here, so the Host
+    /// keeps no second copy and the network face never drifts from the last
+    /// successful save. Seeded once at construction from the loaded file.
+    settings: Settings,
     approval_required: bool,
-    /// The Host's optional password, stored only as an argon2id hash (issue
-    /// #56). `None` means no password is set and Approval governs new Devices.
-    /// This is the network face's live copy, seeded from the settings store at
-    /// construction and updated by `set_password`/`clear_password`.
-    password_hash: Option<String>,
     devices: std::collections::HashMap<String, Device>,
     sessions: std::collections::HashMap<String, Session>,
     /// Held Pairing requests in arrival order (issue #78).
@@ -257,12 +262,6 @@ pub(crate) struct Registry {
     /// Per-source-address failed-credential buckets, in memory for the Host run
     /// (issue #57). A restart — `clear_run` on Stop — clears them.
     rate_limit_buckets: std::collections::HashMap<String, RateLimitBucket>,
-    /// The live Shared Folder list the network face reads (issue #89): the
-    /// canonical absolute paths in the order they were added. Seeded from the
-    /// settings store at construction and replaced by the control face after
-    /// every successful add/remove, so a running Host's `GET /api/roots` never
-    /// serves a stale copy.
-    shared_folders: Vec<PathBuf>,
     /// The `host_to_device` Transfer rows of file downloads, in creation order
     /// (issue #88): one row per `GET` that reached a streaming body, cleared on
     /// `clear_run`. A `running` row holds one of the settings store's concurrency
@@ -287,8 +286,8 @@ impl Registry {
     /// and the 5-minute pending-Pairing expiry.
     pub(crate) fn new() -> Self {
         Self {
+            settings: Settings::default(),
             approval_required: true,
-            password_hash: None,
             devices: std::collections::HashMap::new(),
             sessions: std::collections::HashMap::new(),
             pairing_requests: Vec::new(),
@@ -299,22 +298,27 @@ impl Registry {
             rate_limit_window_ms: RATE_LIMIT_WINDOW_MS,
             rate_limit_block_ms: RATE_LIMIT_BLOCK_MS,
             rate_limit_buckets: std::collections::HashMap::new(),
-            shared_folders: Vec::new(),
             transfers: Vec::new(),
         }
     }
 
-    /// The live Shared Folder list (issue #89): canonical absolute paths in the
-    /// order the Host user added them.
-    pub(crate) fn shared_folders(&self) -> Vec<PathBuf> {
-        self.shared_folders.clone()
+    /// The committed Settings (issue #100): cloned so a caller mutates a
+    /// candidate snapshot and commits it, never the live value.
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings.clone()
     }
 
-    /// Replaces the live Shared Folder list (issue #89). The control face calls
-    /// this after a successful settings save, so the network face reads the same
-    /// list the settings store persisted.
-    pub(crate) fn set_shared_folders(&mut self, folders: Vec<PathBuf>) {
-        self.shared_folders = folders;
+    /// Replaces the committed Settings (issue #100). The control face calls
+    /// this only after the snapshot was saved, so a failed write never reaches
+    /// here and the network face keeps serving the last successful save.
+    pub(crate) fn set_settings(&mut self, next: Settings) {
+        self.settings = next;
+    }
+
+    /// The live Shared Folder list (issue #89): canonical absolute paths in the
+    /// order the Host user added them. Part of the committed Settings (#100).
+    pub(crate) fn shared_folders(&self) -> Vec<PathBuf> {
+        self.settings.shared_folders.clone()
     }
 
     /// Sets the failed-credential rate limit (issue #57): `max_failures` within
@@ -382,15 +386,10 @@ impl Registry {
     }
 
     /// The stored password hash, if a password is set (issue #56). Cloned so a
-    /// caller can verify it after releasing the registry lock.
+    /// caller can verify it after releasing the registry lock. Part of the
+    /// committed Settings (#100).
     pub(crate) fn password_hash(&self) -> Option<String> {
-        self.password_hash.clone()
-    }
-
-    /// Sets the stored password hash (issue #56): `Some` gates new joins behind
-    /// it; `None` returns the Host to Approval-governed joins.
-    pub(crate) fn set_password_hash(&mut self, hash: Option<String>) {
-        self.password_hash = hash;
+        self.settings.password_hash.clone()
     }
 
     /// Sets how long a Pairing Token stays valid, in milliseconds (issue #58).
@@ -798,6 +797,11 @@ impl Registry {
     /// before a Stop is unknown after the next Start, a QR token from a
     /// previous run is rejected (issue #58), a restart clears the rate limit
     /// (issue #57), and a download interrupted by the Stop leaves no row.
+    ///
+    /// Settings deliberately survive `clear_run` (issue #100): they outlive the
+    /// run (CONTEXT.md, "Settings"). Clearing the whole Settings value here
+    /// would make the next Start serve no Shared Folders and forget the
+    /// password until relaunch, so this only ever clears run-scoped state.
     pub(crate) fn clear_run(&mut self) {
         self.devices.clear();
         self.sessions.clear();

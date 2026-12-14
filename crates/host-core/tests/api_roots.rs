@@ -271,3 +271,44 @@ async fn adding_and_removing_shared_folders_while_running_is_reflected_at_once()
 
     host.stop().await;
 }
+
+#[tokio::test]
+async fn a_failed_save_leaves_the_served_roots_unchanged() {
+    let mut host = TestHost::new();
+    host.start().await;
+    host.set_approval_required(false);
+    pair(&host, host.client()).await;
+
+    let before = body_json(get_roots(&host, host.client()).await).await;
+    assert!(
+        root_names(&before).is_empty(),
+        "a fresh Host lists no Shared Folders"
+    );
+
+    // Make the next save fail: the settings path is now a directory, so the
+    // atomic rename over it fails (the same way tests/settings.rs provokes it).
+    let file = host.app_data().join("settings.json");
+    if file.exists() {
+        std::fs::remove_file(&file).expect("remove the settings file");
+    }
+    std::fs::create_dir(&file).expect("replace it with a directory");
+
+    let added = named_folder(host.shared_folder(), "Added");
+    assert!(
+        host.add_shared_folder(&added).is_err(),
+        "saving onto a directory fails"
+    );
+
+    assert!(
+        host.shared_folders().is_empty(),
+        "the failed save leaves the setting unchanged too"
+    );
+    let after = body_json(get_roots(&host, host.client()).await).await;
+    assert_eq!(
+        root_names(&after),
+        root_names(&before),
+        "the failed save leaves the served list as it was"
+    );
+
+    host.stop().await;
+}

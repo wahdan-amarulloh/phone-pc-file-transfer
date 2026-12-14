@@ -414,10 +414,11 @@ impl AdapterEnumerator for SystemAdapters {
 /// fixed list instead of the real interfaces.
 ///
 /// The persisted settings (Shared Folders, Receive Folder, concurrency limit,
-/// start-on-launch) live on this face too: the Host loads them from its
-/// app-data folder when it is constructed and saves them, atomically, on every
-/// change. The app-data folder is injectable ([`Host::with_app_data`]), so
-/// tests point it at a temporary directory and never touch the real profile.
+/// start-on-launch) live on this face too: the Run State owns the one live
+/// value (issue #100), this face loads it from the app-data folder when the Host
+/// is constructed and saves it, atomically, on every change. The app-data folder
+/// is injectable ([`Host::with_app_data`]), so tests point it at a temporary
+/// directory and never touch the real profile.
 pub struct Host {
     runtime: tokio::runtime::Handle,
     server: Option<RunningServer>,
@@ -426,9 +427,11 @@ pub struct Host {
     /// (issue #57): the socket peer in production, injectable in a seam-1 test.
     peer_address: std::sync::Arc<dyn PeerAddressSource + Send + Sync>,
     app_data_dir: PathBuf,
-    settings: Settings,
     /// The registry shared with the network face: the Approval toggle, the
     /// Device records and the Sessions (issue #77).
+    ///
+    /// It also owns the committed Settings (issue #100): this face keeps no
+    /// second copy, so the file is only the adapter that persists that value.
     ///
     /// Lock order when both are held: `state` before `companion_devices`, never
     /// the reverse (see `api::approve_pairing_request`).
@@ -523,14 +526,12 @@ impl Host {
         let app_data_dir = app_data_dir.into();
         let settings = Settings::load(&app_data_dir);
         let state = api::new_registry();
-        // Seed the network face with the persisted password hash, so a Host
-        // over existing app-data verifies the same password (issue #56).
-        if let Some(hash) = settings.password_hash.clone() {
-            api::set_password_hash(&state, Some(hash));
-        }
-        // Seed the network face with the persisted Shared Folders (issue #89),
-        // so a fresh Host over the same app-data serves the same list.
-        api::set_shared_folders(&state, settings.shared_folders.clone());
+        // Hand the loaded Settings to the Run State once (issue #100): it owns
+        // the one live value both faces read — the persisted password hash, so
+        // a Host over existing app-data verifies the same password (issue #56),
+        // and the persisted Shared Folders, so a fresh Host serves the same
+        // list (issue #89).
+        api::set_settings(&state, settings);
         // Load the persisted known Companion Devices (issue #92), so a fresh
         // Host over the same app-data recognises them and their tokens.
         let companion_devices = std::sync::Arc::new(std::sync::Mutex::new(
@@ -561,7 +562,6 @@ impl Host {
             adapters: Box::new(enumerator),
             peer_address: std::sync::Arc::new(peer_address),
             app_data_dir,
-            settings,
             state,
             companion_devices,
         }
@@ -586,7 +586,7 @@ impl Host {
     /// The Shared Folders, as the canonical absolute paths the Host stores, in
     /// the order they were added.
     pub fn shared_folders(&self) -> Vec<PathBuf> {
-        self.settings.shared_folders.clone()
+        api::settings(&self.state).shared_folders
     }
 
     /// Adds `folder` as a Shared Folder and persists the change.
@@ -599,16 +599,12 @@ impl Host {
     /// nothing changes.
     pub fn add_shared_folder(&mut self, folder: &Path) -> std::io::Result<()> {
         let canonical = dunce::canonicalize(folder)?;
-        if self.settings.shared_folders.contains(&canonical) {
+        let mut next = api::settings(&self.state);
+        if next.shared_folders.contains(&canonical) {
             return Ok(());
         }
-        let mut next = self.settings.clone();
         next.shared_folders.push(canonical);
-        self.commit(next)?;
-        // Keep the network face's live list current (issue #89), so a running
-        // Host's next `GET /api/roots` reflects the add.
-        api::set_shared_folders(&self.state, self.settings.shared_folders.clone());
-        Ok(())
+        self.commit(next)
     }
 
     /// Removes `folder` from the Shared Folders and persists the change.
@@ -618,7 +614,7 @@ impl Host {
     /// not shared is a no-op. Fails only when the settings cannot be persisted.
     pub fn remove_shared_folder(&mut self, folder: &Path) -> std::io::Result<()> {
         let canonical = dunce::canonicalize(folder).ok();
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         let before = next.shared_folders.len();
         next.shared_folders.retain(|stored| {
             canonical.as_deref() != Some(stored.as_path()) && stored.as_path() != folder
@@ -626,11 +622,7 @@ impl Host {
         if next.shared_folders.len() == before {
             return Ok(());
         }
-        self.commit(next)?;
-        // Keep the network face's live list current (issue #89), so a running
-        // Host's next `GET /api/roots` reflects the removal.
-        api::set_shared_folders(&self.state, self.settings.shared_folders.clone());
-        Ok(())
+        self.commit(next)
     }
 
     /// The folder where incoming Transfers land: the explicitly chosen Receive
@@ -638,10 +630,11 @@ impl Host {
     /// (docs/spec.md). `None` while there is no choice and no Shared Folder to
     /// default from.
     pub fn receive_folder(&self) -> Option<PathBuf> {
-        if let Some(explicit) = &self.settings.receive_folder {
+        let settings = api::settings(&self.state);
+        if let Some(explicit) = &settings.receive_folder {
             return Some(explicit.clone());
         }
-        self.settings
+        settings
             .shared_folders
             .first()
             .map(|first| first.join(settings::RECEIVE_SUBFOLDER))
@@ -656,14 +649,14 @@ impl Host {
             Some(path) => Some(dunce::canonicalize(path)?),
             None => None,
         };
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         next.receive_folder = explicit;
         self.commit(next)
     }
 
     /// How many Transfers run at once. Defaults to 3 (docs/spec.md).
     pub fn concurrency(&self) -> u32 {
-        self.settings.concurrency
+        api::settings(&self.state).concurrency
     }
 
     /// Sets how many Transfers run at once. A limit of zero is rejected, since
@@ -676,20 +669,20 @@ impl Host {
                 "the concurrency limit must be at least 1",
             ));
         }
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         next.concurrency = limit;
         self.commit(next)
     }
 
     /// Whether the server starts when the Host launches. Off by default.
     pub fn start_on_launch(&self) -> bool {
-        self.settings.start_on_launch
+        api::settings(&self.state).start_on_launch
     }
 
     /// Sets whether the server starts when the Host launches. Fails when the
     /// settings cannot be persisted; on failure nothing changes.
     pub fn set_start_on_launch(&mut self, start: bool) -> std::io::Result<()> {
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         next.start_on_launch = start;
         self.commit(next)
     }
@@ -697,7 +690,7 @@ impl Host {
     /// Whether the first-Start Windows Firewall explanation has been shown
     /// (issue #40). Off until the first Start records it.
     pub fn firewall_explanation_seen(&self) -> bool {
-        self.settings.firewall_explanation_seen
+        api::settings(&self.state).firewall_explanation_seen
     }
 
     /// The port the Host prefers on Start (issue #45), `None` while the Host
@@ -705,7 +698,7 @@ impl Host {
     /// starting point of [`BindSpec::AllInterfaces`] fallback, not the port the
     /// Host necessarily bound: a busy preferred port still falls back.
     pub fn preferred_port(&self) -> Option<u16> {
-        self.settings.preferred_port
+        api::settings(&self.state).preferred_port
     }
 
     /// Sets the port the Host prefers on Start, or clears the choice with
@@ -719,7 +712,7 @@ impl Host {
                 "the preferred port must be between 1 and 65535",
             ));
         }
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         next.preferred_port = port;
         self.commit(next)
     }
@@ -730,7 +723,7 @@ impl Host {
     /// disappeared is still reported; the caller re-resolves it against the
     /// current adapter list and falls back when it is gone.
     pub fn selected_adapter(&self) -> Option<std::net::Ipv4Addr> {
-        self.settings.selected_adapter
+        api::settings(&self.state).selected_adapter
     }
 
     /// Sets the selected adapter by its IPv4 address, or clears the choice with
@@ -740,7 +733,7 @@ impl Host {
         &mut self,
         adapter: Option<std::net::Ipv4Addr>,
     ) -> std::io::Result<()> {
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         next.selected_adapter = adapter;
         self.commit(next)
     }
@@ -749,7 +742,7 @@ impl Host {
     /// shown, so later Starts skip it. Fails when the settings cannot be
     /// persisted; on failure nothing changes.
     pub fn set_firewall_explanation_seen(&mut self, seen: bool) -> std::io::Result<()> {
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         next.firewall_explanation_seen = seen;
         self.commit(next)
     }
@@ -792,10 +785,9 @@ impl Host {
             ));
         }
         let hash = password::hash(password);
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         next.password_hash = Some(hash);
         self.commit(next)?;
-        api::set_password_hash(&self.state, self.settings.password_hash.clone());
         // Setting a password mints the Pairing Token the QR carries (issue
         // #58), so the Host user can show a fresh QR at once.
         api::mint_pairing_token(&self.state);
@@ -809,10 +801,9 @@ impl Host {
     /// Sessions are not ended. Fails when the settings cannot be persisted; on
     /// failure nothing changes.
     pub fn clear_password(&mut self) -> std::io::Result<()> {
-        let mut next = self.settings.clone();
+        let mut next = api::settings(&self.state);
         next.password_hash = None;
         self.commit(next)?;
-        api::set_password_hash(&self.state, None);
         api::clear_pairing_token(&self.state);
         Ok(())
     }
@@ -953,11 +944,19 @@ impl Host {
         api::revoke_device(&self.state, &self.companion_devices, device_id)
     }
 
-    /// Persists `next` and only then adopts it, so a failed save leaves both the
-    /// in-memory settings and the file at their previous values.
+    /// Persists `next` and only then hands it to the Run State, so a failed save
+    /// leaves both the served value and the file at their previous values
+    /// (issue #100).
+    ///
+    /// The Run State lock is taken only for the final assignment — never across
+    /// `Settings::save` (directory creation, write, rename), which is the
+    /// network face's hot path (`/api/host`, every sign-in, `roots/list/files`).
+    /// That is safe because every control-face call takes `&mut self`: no other
+    /// setter can interleave between this save and this assignment, so nobody
+    /// commits a stale snapshot over a newer one.
     fn commit(&mut self, next: Settings) -> std::io::Result<()> {
         next.save(&self.app_data_dir)?;
-        self.settings = next;
+        api::set_settings(&self.state, next);
         Ok(())
     }
 

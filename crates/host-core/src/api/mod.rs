@@ -31,6 +31,7 @@ use tokio::io::{AsyncRead, AsyncSeekExt};
 
 use crate::companion_devices;
 use crate::path_safety::{self, PathError};
+use crate::settings::Settings;
 use crate::{
     machine_name, ConnectedDevice, DeviceActionError, HttpRouter, PairingActionError,
     PeerAddressSource, PendingPairingRequest, TransferRecord, PROTOCOL_VERSION,
@@ -70,11 +71,16 @@ pub(crate) fn set_approval_required(state: &SharedRegistry, required: bool) {
     registry::lock(state).set_approval_required(required);
 }
 
-/// Sets the Host's password hash on the shared registry (issue #56): the
-/// control face persists it and then points the network face at it, so a
-/// running Host gates new joins immediately. `None` clears it.
-pub(crate) fn set_password_hash(state: &SharedRegistry, hash: Option<String>) {
-    registry::lock(state).set_password_hash(hash);
+/// The committed Settings the Run State owns (issue #100): cloned so the
+/// control face mutates a candidate snapshot and commits it back.
+pub(crate) fn settings(state: &SharedRegistry) -> Settings {
+    registry::lock(state).settings()
+}
+
+/// Hands the Run State the Settings the control face just saved (issue #100).
+/// Called only after a successful save, so a failed write never reaches here.
+pub(crate) fn set_settings(state: &SharedRegistry, next: Settings) {
+    registry::lock(state).set_settings(next);
 }
 
 /// Whether a password is currently set (issue #56).
@@ -164,13 +170,6 @@ pub(crate) fn deny_pairing_request(
 /// Ends every Session and drops every Device record (issue #77's Stop rule).
 pub(crate) fn clear_run(state: &SharedRegistry) {
     registry::lock(state).clear_run();
-}
-
-/// Replaces the live Shared Folder list the network face reads (issue #89).
-/// The control face calls this after a successful settings save, so the
-/// network face and the settings store never drift.
-pub(crate) fn set_shared_folders(state: &SharedRegistry, folders: Vec<PathBuf>) {
-    registry::lock(state).set_shared_folders(folders);
 }
 
 /// The connected Devices (issue #79): those with a live Session, in a stable
