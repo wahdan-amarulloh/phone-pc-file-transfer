@@ -669,7 +669,7 @@ fn kept_display_name(
 /// `PROTOCOL_VERSION` exactly (the rule for v1 is an exact match; v1 fails
 /// closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProtocolProblem {
+enum ProtocolProblem {
     /// The Companion App sent no `protocol_version`.
     Missing,
     /// The Companion App sent a version other than the Host's.
@@ -680,13 +680,10 @@ pub(crate) enum ProtocolProblem {
 /// may proceed, otherwise how it fell short. A Web Client sends no version and
 /// is never gated.
 ///
-/// The single copy of the rule, called by both faces that enforce it — the
+/// The single copy of the rule, called by both routes that enforce it — the
 /// session route's [`gate_protocol_version`] and the admission policy behind
 /// `POST /api/pair` (issue #99) — so the two can never drift.
-pub(crate) fn protocol_problem(
-    kind: ClientKind,
-    protocol_version: Option<u32>,
-) -> Option<ProtocolProblem> {
+fn protocol_problem(kind: ClientKind, protocol_version: Option<u32>) -> Option<ProtocolProblem> {
     if kind != ClientKind::Companion {
         return None;
     }
@@ -703,9 +700,9 @@ pub(crate) fn protocol_problem(
 /// [`protocol_problem`]; this only maps it to the contract's responses.
 ///
 /// Runs before any credential check, so a wrong version never counts as a
-/// failed credential (docs/host-api.md §2, §3). `POST /api/pair`'s copy of this
-/// rule moved into the admission module with the rest of its policy
-/// (issue #99); the session route keeps this one.
+/// failed credential (docs/host-api.md §2, §3). Both this route and
+/// `POST /api/pair` enforce the rule through [`protocol_problem`], the single
+/// copy; neither keeps its own.
 fn gate_protocol_version(kind: ClientKind, protocol_version: Option<u32>) -> Result<(), Response> {
     match protocol_problem(kind, protocol_version) {
         None => Ok(()),

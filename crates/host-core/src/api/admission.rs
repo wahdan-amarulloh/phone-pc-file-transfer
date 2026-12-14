@@ -92,8 +92,8 @@ pub(crate) async fn admit(
     let now_ms = request.now_ms;
 
     // The §2 protocol-version gate for a `companion` request (issue #91): the
-    // rule itself lives in `super::protocol_problem`, the one place the
-    // contract strings are compared (the session route calls it too); this
+    // rule itself lives in `super::protocol_problem`, the one place the wire's
+    // version is compared (the session route calls it too); this
     // only maps its typed answers onto [`Admission`]. The Web Client sends no
     // version and is never gated.
     match super::protocol_problem(request.kind, request.protocol_version) {
