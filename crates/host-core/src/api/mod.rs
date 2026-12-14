@@ -6,6 +6,7 @@
 //! face and the window agree on the Approval toggle, the Devices, the Sessions
 //! and the held Pairing requests.
 
+pub(crate) mod pairing;
 pub(crate) mod registry;
 
 mod cookies;
@@ -506,30 +507,25 @@ async fn pair(
     if registry.approval_required() {
         // The request is now stored and pollable (issue #78); no Device or
         // Session exists until the Host user approves.
-        let pairing_request_id = mint_id("pair_", 8);
-        registry.add_pairing_request(registry::PairingRequest {
-            browser: user_agent::browser_family(user_agent).to_string(),
-            remote_addr: remote.to_string(),
-            remote_ip: remote_ip.clone(),
-            display_name,
-            kind,
-            // The identity the request will admit (issue #93): a Companion
-            // App request carries its reported identity so the approval
-            // reuses a known Device's record as §4.2 does; a Web Client
-            // request needs none.
-            identity: if kind == ClientKind::Companion {
-                companion_identity(&request, user_agent, &remote_ip)
-            } else {
-                String::new()
+        let pairing_request_id = registry.hold_pairing_request(
+            pairing::NewRequest {
+                browser: user_agent::browser_family(user_agent).to_string(),
+                remote_addr: remote.to_string(),
+                remote_ip: remote_ip.clone(),
+                display_name,
+                kind,
+                // The identity the request will admit (issue #93): a Companion
+                // App request carries its reported identity so the approval
+                // reuses a known Device's record as §4.2 does; a Web Client
+                // request needs none.
+                identity: if kind == ClientKind::Companion {
+                    companion_identity(&request, user_agent, &remote_ip)
+                } else {
+                    String::new()
+                },
             },
-            asked_ms: now_ms(),
-            pairing_request_id: pairing_request_id.clone(),
-            state: registry::PairingState::Pending,
-            device: None,
-            session_token: None,
-            cookie_delivered: false,
-            token_delivered: false,
-        });
+            now_ms(),
+        );
         drop(registry);
         return json(
             StatusCode::ACCEPTED,
@@ -643,22 +639,25 @@ async fn poll_pair(
     let now = now_ms();
     let mut registry = registry::lock(&state.registry);
 
-    let Some(request) = registry.pairing_request(&pairing_request_id, now) else {
-        return not_found("The pairing request id is unknown.");
-    };
-    match request.state {
-        registry::PairingState::Pending => {
-            drop(registry);
+    match registry.poll_pairing_request(&pairing_request_id, now) {
+        pairing::PollOutcome::Unknown => not_found("The pairing request id is unknown."),
+        pairing::PollOutcome::Pending => {
             json(StatusCode::OK, &PairPollStatus { status: "pending" })
         }
-        registry::PairingState::Approved => {
-            let device = request
-                .device
-                .clone()
-                .expect("an approved request carries its Device");
+        pairing::PollOutcome::Denied => json(StatusCode::OK, &PairPollStatus { status: "denied" }),
+        pairing::PollOutcome::Expired => {
+            json(StatusCode::OK, &PairPollStatus { status: "expired" })
+        }
+        pairing::PollOutcome::Approved(approved) => {
+            let pairing::Approved {
+                device,
+                session_token: token,
+                identity,
+                cookie_pending,
+                device_token_pending,
+            } = approved;
             let is_companion = device.kind == ClientKind::Companion;
-            let minted = request.token_delivered;
-            if request.cookie_delivered {
+            if !cookie_pending {
                 drop(registry);
                 return json(
                     StatusCode::OK,
@@ -669,10 +668,6 @@ async fn poll_pair(
                     },
                 );
             }
-            let token = request
-                .session_token
-                .clone()
-                .expect("an approved request carries its Session token");
 
             // The first approved poll of a Companion App request mints the
             // Device Token and persists its hash BEFORE anything is answered
@@ -683,8 +678,13 @@ async fn poll_pair(
             // store, so its poll mints no token (§4.2's re-pair rule); a new
             // Device's identity is not, so its poll mints exactly one and
             // records it keyed by the Device created at the approval.
-            let device_token = if is_companion && !minted {
-                let identity = request.identity.clone();
+            //
+            // The registry guard is held across the mint, the store persist
+            // and the delivered mark (issue #98): dropping it between the poll
+            // and the mark would let a second poll see the token as
+            // undelivered and mint a second one. The mark happens only after
+            // the persist succeeds.
+            let device_token = if is_companion && device_token_pending {
                 let known = companion_devices::lock(&state.companion_devices).find(&identity);
                 match known {
                     // Known Device: no token on the approved poll.
@@ -702,7 +702,6 @@ async fn poll_pair(
                         let persisted =
                             companion_devices::lock(&state.companion_devices).admit(record);
                         if let Err(error) = persisted {
-                            drop(registry);
                             eprintln!("saving the Companion Device store failed: {error}");
                             return server_error("Pairing could not be recorded; try again.");
                         }
@@ -724,14 +723,6 @@ async fn poll_pair(
                 },
                 cookies::session_cookie(&token),
             )
-        }
-        registry::PairingState::Denied => {
-            drop(registry);
-            json(StatusCode::OK, &PairPollStatus { status: "denied" })
-        }
-        registry::PairingState::Expired => {
-            drop(registry);
-            json(StatusCode::OK, &PairPollStatus { status: "expired" })
         }
     }
 }

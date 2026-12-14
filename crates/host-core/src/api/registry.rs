@@ -1,7 +1,8 @@
 //! The in-memory registry shared by the network and control faces under a lock
-//! (issue #77): the Approval toggle, the Device records, the Sessions and the
-//! held Pairing requests (issue #78), and the `host_to_device` Transfer rows of
-//! file downloads (issue #88).
+//! (issue #77): the Approval toggle, the Device records, the Sessions, the
+//! `host_to_device` Transfer rows of file downloads (issue #88) — and, behind
+//! the [`pairing`] module (issue #98), the held Pairing requests (issue #78)
+//! and the Pairing Token (issue #58).
 //!
 //! Device records live for the Host run only; the spec persists known
 //! *Companion App* Devices, not Web Client ones. Web Client Sessions end when
@@ -22,6 +23,7 @@ use std::sync::MutexGuard;
 
 use serde::Serialize;
 
+use super::pairing::{self, PollOutcome};
 use crate::{
     companion_devices, settings::Settings, ConnectedDevice, DeviceActionError, PairingActionError,
     PendingPairingRequest, TransferRecord,
@@ -123,44 +125,6 @@ pub(crate) enum PairingState {
     Expired,
 }
 
-/// A Pairing request held while Approval is on (issue #78).
-///
-/// The `pairing_request_id` is the poll secret, so the poll route needs no
-/// Session. On approval the request carries the created Device and the opaque
-/// cookie token of its Session; the first approved poll sets the cookie and
-/// flips `cookie_delivered`, so a second poll returns the same status without
-/// re-minting one.
-pub(crate) struct PairingRequest {
-    pub(crate) pairing_request_id: String,
-    /// The browser family, for the Host user to judge the request.
-    pub(crate) browser: String,
-    /// The remote socket address the request came from.
-    pub(crate) remote_addr: String,
-    /// The remote IP, the re-pair identity's address half (issue #79).
-    pub(crate) remote_ip: String,
-    /// The display name derived for the Device-to-be.
-    pub(crate) display_name: String,
-    /// The client kind, carried to the Device creation on approval.
-    pub(crate) kind: ClientKind,
-    /// The reported identity the request will admit (issue #93): for a
-    /// Companion App request, `device_name` else `model`, the same string the
-    /// store keys its records on, so the approval can reuse a known Device's
-    /// record as §4.2 does. Empty for a Web Client request.
-    pub(crate) identity: String,
-    /// When the request was held, in milliseconds since the Unix epoch.
-    pub(crate) asked_ms: u64,
-    pub(crate) state: PairingState,
-    /// The Device created on approval.
-    pub(crate) device: Option<Device>,
-    /// The opaque cookie token of the Session created on approval.
-    pub(crate) session_token: Option<String>,
-    /// Whether the approved poll already set the cookie (single mint, §4.3),
-    /// and, for a Companion App request, whether the Device Token was already
-    /// minted and delivered (issue #93: exactly once).
-    pub(crate) cookie_delivered: bool,
-    pub(crate) token_delivered: bool,
-}
-
 /// The state of a Transfer row (issue #88): `running` while the Host writes the
 /// response body, `done` once the last byte is written, `paused` when the
 /// connection drops mid-response — the row frees its slot and resumes on the
@@ -237,21 +201,10 @@ pub(crate) struct Registry {
     approval_required: bool,
     devices: std::collections::HashMap<String, Device>,
     sessions: std::collections::HashMap<String, Session>,
-    /// Held Pairing requests in arrival order (issue #78).
-    pairing_requests: Vec<PairingRequest>,
-    /// How long a pending Pairing request stays valid, in milliseconds.
-    /// Default 5 minutes (docs/host-api.md §3); configurable so a seam-1 test
-    /// uses a short expiry and observes `expired`.
-    pairing_expiry_ms: u64,
-    /// The single-use Pairing Token (issue #58): the value the QR carries and
-    /// the time it expires, valid while a password is set and `now_ms <
-    /// expires_at_ms`. `None` while no password is set, after it is spent, or
-    /// after a Stop clears the run. Lives in memory for the Host run only.
-    pairing_token: Option<(String, u64)>,
-    /// How long a Pairing Token stays valid, in milliseconds. Default 2 minutes
-    /// (docs/host-api.md §3); a seam-1 test shortens it to observe `expired`
-    /// without waiting out the real 2 minutes.
-    pairing_token_expiry_ms: u64,
+    /// The held Pairing requests and the Pairing Token (issue #98), behind
+    /// [`pairing::Pairing`] so the network face reads a typed outcome and the
+    /// control face lists pending requests, never raw fields.
+    pairing: pairing::Pairing,
     /// The failed-credential rate limit (issue #57): `max_failures` within
     /// `window_ms` trigger a `block_ms` block. Defaults from
     /// docs/host-api.md §3 (5 within 60 s → 60 s); the control face shortens
@@ -290,10 +243,7 @@ impl Registry {
             approval_required: true,
             devices: std::collections::HashMap::new(),
             sessions: std::collections::HashMap::new(),
-            pairing_requests: Vec::new(),
-            pairing_expiry_ms: PAIRING_EXPIRY_MS,
-            pairing_token: None,
-            pairing_token_expiry_ms: PAIRING_TOKEN_EXPIRY_MS,
+            pairing: pairing::Pairing::new(),
             rate_limit_max_failures: RATE_LIMIT_MAX_FAILURES,
             rate_limit_window_ms: RATE_LIMIT_WINDOW_MS,
             rate_limit_block_ms: RATE_LIMIT_BLOCK_MS,
@@ -398,17 +348,14 @@ impl Registry {
     /// the expiry and observe `invalid_pair_token` without waiting out the real
     /// 2 minutes. Applies to tokens minted afterwards.
     pub(crate) fn set_pairing_token_expiry_ms(&mut self, ms: u64) {
-        self.pairing_token_expiry_ms = ms;
+        self.pairing.set_token_expiry_ms(ms);
     }
 
     /// Mints a fresh Pairing Token (issue #58): a 256-bit random, URL-safe
     /// value valid for the configured expiry, replacing any current token so the
     /// old value is invalid immediately. Returns the value and its expiry.
     pub(crate) fn mint_pairing_token(&mut self, now_ms: u64) -> (String, u64) {
-        let token = super::mint_id("", 32);
-        let expires_at_ms = now_ms.saturating_add(self.pairing_token_expiry_ms);
-        self.pairing_token = Some((token.clone(), expires_at_ms));
-        (token, expires_at_ms)
+        self.pairing.mint_token(now_ms)
     }
 
     /// The live Pairing Token, if any: its value and expiry (issue #58).
@@ -417,12 +364,7 @@ impl Registry {
     /// shows a token that no longer admits. `None` while no password is set,
     /// after the token is spent, or after a Stop cleared the run.
     pub(crate) fn pairing_token(&mut self, now_ms: u64) -> Option<(String, u64)> {
-        let (token, expires_at_ms) = self.pairing_token.clone()?;
-        if now_ms >= expires_at_ms {
-            self.pairing_token = None;
-            return None;
-        }
-        Some((token, expires_at_ms))
+        self.pairing.token(now_ms)
     }
 
     /// Spends the Pairing Token `presented` (issue #58): `true` only when it is
@@ -430,30 +372,19 @@ impl Registry {
     /// once. Any other value — used, expired, regenerated or unknown — is
     /// `false` and leaves no valid token behind.
     pub(crate) fn spend_pairing_token(&mut self, presented: &str, now_ms: u64) -> bool {
-        let Some((token, expires_at_ms)) = self.pairing_token.clone() else {
-            return false;
-        };
-        if now_ms >= expires_at_ms {
-            self.pairing_token = None;
-            return false;
-        }
-        if token == presented {
-            self.pairing_token = None;
-            return true;
-        }
-        false
+        self.pairing.spend_token(presented, now_ms)
     }
 
     /// Discards the Pairing Token (issue #58): on `clear_password`, so removing
     /// the password discards the token, and on `clear_run`, so a Stop clears it.
     pub(crate) fn clear_pairing_token(&mut self) {
-        self.pairing_token = None;
+        self.pairing.clear_token();
     }
 
     /// Sets the pending-Pairing expiry in milliseconds (issue #78). The Host
     /// window and tests alike use this; the default stays at 5 minutes.
     pub(crate) fn set_pairing_expiry_ms(&mut self, ms: u64) {
-        self.pairing_expiry_ms = ms;
+        self.pairing.set_expiry_ms(ms);
     }
 
     /// The live Session for `token`, if any.
@@ -474,6 +405,9 @@ impl Registry {
     /// cookie becomes unknown (end reason `replaced`; the feed is #54). A
     /// distinct family or address, or a Companion App client, mints a new
     /// Device. Returns the Device, the new Session, and its cookie token.
+    ///
+    /// The work lives in [`admit_or_repair`] over the maps, so
+    /// [`pairing::Pairing::approve`] can drive it with disjoint borrows.
     pub(crate) fn admit_or_repair(
         &mut self,
         browser: String,
@@ -481,48 +415,14 @@ impl Registry {
         display_name: String,
         kind: ClientKind,
     ) -> (Device, Session, String) {
-        let existing = if kind == ClientKind::Web {
-            self.devices
-                .values()
-                .find(|device| {
-                    device.kind == ClientKind::Web
-                        && device.browser == browser
-                        && device.remote_addr == remote_ip
-                })
-                .cloned()
-        } else {
-            None
-        };
-
-        let device = match existing {
-            Some(existing) => {
-                // One Session per Device: the old token becomes unknown.
-                self.sessions
-                    .retain(|_, session| session.device_id != existing.device_id);
-                existing
-            }
-            None => {
-                let device = Device {
-                    device_id: super::mint_id("dev_", 6),
-                    display_name,
-                    kind,
-                    browser,
-                    remote_addr: remote_ip,
-                };
-                self.devices
-                    .insert(device.device_id.clone(), device.clone());
-                device
-            }
-        };
-
-        let session = Session {
-            session_id: super::mint_id("ses_", 8),
-            device_id: device.device_id.clone(),
+        admit_or_repair(
+            &mut self.devices,
+            &mut self.sessions,
+            browser,
+            remote_ip,
+            display_name,
             kind,
-        };
-        let token = super::mint_id("", 32);
-        self.sessions.insert(token.clone(), session.clone());
-        (device, session, token)
+        )
     }
 
     /// Admits a Companion App Device under its stable store `device_id`
@@ -533,6 +433,9 @@ impl Registry {
     /// this run or recovered it from the store after a Start. A live Session
     /// for the Device is replaced (one Session per Device, §3). Returns the
     /// Device, the new Session, and its cookie token.
+    ///
+    /// The work lives in [`admit_companion`] over the maps, so
+    /// [`pairing::Pairing::approve`] can drive it with disjoint borrows.
     pub(crate) fn admit_companion(
         &mut self,
         device_id: &str,
@@ -540,19 +443,14 @@ impl Registry {
         browser: String,
         remote_ip: String,
     ) -> (Device, Session, String) {
-        let device = self.ensure_companion_device(device_id, display_name, browser, remote_ip);
-
-        // One Session per Device: the old token becomes unknown.
-        self.sessions
-            .retain(|_, session| session.device_id != device.device_id);
-        let session = Session {
-            session_id: super::mint_id("ses_", 8),
-            device_id: device.device_id.clone(),
-            kind: ClientKind::Companion,
-        };
-        let token = super::mint_id("", 32);
-        self.sessions.insert(token.clone(), session.clone());
-        (device, session, token)
+        admit_companion(
+            &mut self.devices,
+            &mut self.sessions,
+            device_id,
+            display_name,
+            browser,
+            remote_ip,
+        )
     }
 
     /// Records a Companion Device known to the Host without any Session
@@ -579,38 +477,116 @@ impl Registry {
             },
         );
     }
+}
 
-    /// The Companion Device under its stable store `device_id`: the existing
-    /// record is returned as-is, so a seeded record's real `remote_addr` from
-    /// a live Session is not overwritten; a new record carries the values the
-    /// admission observed.
-    fn ensure_companion_device(
-        &mut self,
-        device_id: &str,
-        display_name: String,
-        browser: String,
-        remote_ip: String,
-    ) -> Device {
-        let existing = self.devices.get_mut(device_id);
-        if let Some(existing) = existing {
-            // The record is live: replace a seeded empty address with the
-            // address this admission came from, so the connected list reports
-            // the real one after a token reconnect (issue #94).
-            existing.remote_addr = remote_ip;
-            return existing.clone();
+/// Admits a Device and mints its Session over the maps (issue #79's re-pair
+/// identity), for [`Registry::admit_or_repair`] and
+/// [`pairing::Pairing::approve`], so the caller can pass disjoint borrows.
+pub(crate) fn admit_or_repair(
+    devices: &mut std::collections::HashMap<String, Device>,
+    sessions: &mut std::collections::HashMap<String, Session>,
+    browser: String,
+    remote_ip: String,
+    display_name: String,
+    kind: ClientKind,
+) -> (Device, Session, String) {
+    let existing = if kind == ClientKind::Web {
+        devices
+            .values()
+            .find(|device| {
+                device.kind == ClientKind::Web
+                    && device.browser == browser
+                    && device.remote_addr == remote_ip
+            })
+            .cloned()
+    } else {
+        None
+    };
+
+    let device = match existing {
+        Some(existing) => {
+            // One Session per Device: the old token becomes unknown.
+            sessions.retain(|_, session| session.device_id != existing.device_id);
+            existing
         }
-        let device = Device {
-            device_id: device_id.to_string(),
-            display_name,
-            kind: ClientKind::Companion,
-            browser,
-            remote_addr: remote_ip,
-        };
-        self.devices
-            .insert(device.device_id.clone(), device.clone());
-        device
-    }
+        None => {
+            let device = Device {
+                device_id: super::mint_id("dev_", 6),
+                display_name,
+                kind,
+                browser,
+                remote_addr: remote_ip,
+            };
+            devices.insert(device.device_id.clone(), device.clone());
+            device
+        }
+    };
 
+    let session = Session {
+        session_id: super::mint_id("ses_", 8),
+        device_id: device.device_id.clone(),
+        kind,
+    };
+    let token = super::mint_id("", 32);
+    sessions.insert(token.clone(), session.clone());
+    (device, session, token)
+}
+
+/// Admits a Companion App Device under its stable store `device_id` over the
+/// maps (issue #92), for [`Registry::admit_companion`] and
+/// [`pairing::Pairing::approve`].
+pub(crate) fn admit_companion(
+    devices: &mut std::collections::HashMap<String, Device>,
+    sessions: &mut std::collections::HashMap<String, Session>,
+    device_id: &str,
+    display_name: String,
+    browser: String,
+    remote_ip: String,
+) -> (Device, Session, String) {
+    let device = ensure_companion_device(devices, device_id, display_name, browser, remote_ip);
+
+    // One Session per Device: the old token becomes unknown.
+    sessions.retain(|_, session| session.device_id != device.device_id);
+    let session = Session {
+        session_id: super::mint_id("ses_", 8),
+        device_id: device.device_id.clone(),
+        kind: ClientKind::Companion,
+    };
+    let token = super::mint_id("", 32);
+    sessions.insert(token.clone(), session.clone());
+    (device, session, token)
+}
+
+/// The Companion Device under its stable store `device_id` in `devices`: the
+/// existing record is returned as-is, so a seeded record's real `remote_addr`
+/// from a live Session is not overwritten; a new record carries the values the
+/// admission observed.
+fn ensure_companion_device(
+    devices: &mut std::collections::HashMap<String, Device>,
+    device_id: &str,
+    display_name: String,
+    browser: String,
+    remote_ip: String,
+) -> Device {
+    if let Some(existing) = devices.get_mut(device_id) {
+        // The record is live: replace a seeded empty address with the address
+        // this admission came from, so the connected list reports the real one
+        // after a token reconnect (issue #94).
+        existing.remote_addr = remote_ip;
+        return existing.clone();
+    }
+    let device = Device {
+        device_id: device_id.to_string(),
+        display_name,
+        kind: ClientKind::Companion,
+        browser,
+        remote_addr: remote_ip,
+    };
+    devices.insert(device.device_id.clone(), device.clone());
+    device
+}
+
+impl Registry {
     /// The connected Devices (issue #79): those with a live Session, sorted by
     /// `device_id` for a stable order, each with its display name, kind and
     /// remote address.
@@ -805,134 +781,71 @@ impl Registry {
     pub(crate) fn clear_run(&mut self) {
         self.devices.clear();
         self.sessions.clear();
-        self.pairing_requests.clear();
-        self.pairing_token = None;
+        self.pairing.clear();
         self.rate_limit_buckets.clear();
         self.transfers.clear();
     }
 
-    /// Stores a held Pairing request (issue #78). It becomes pending and is
-    /// offered for approval until the expiry passes.
-    pub(crate) fn add_pairing_request(&mut self, request: PairingRequest) {
-        self.pairing_requests.push(request);
+    /// Holds a new Pairing request (issue #78), returning the pairing request id
+    /// the poll secret uses. It becomes pending and is offered for approval
+    /// until the expiry passes.
+    pub(crate) fn hold_pairing_request(
+        &mut self,
+        request: pairing::NewRequest,
+        now_ms: u64,
+    ) -> String {
+        self.pairing.hold(request, now_ms)
     }
 
-    /// The held Pairing request for `pairing_request_id`, if any, with any
-    /// lazy expiry applied first.
-    pub(crate) fn pairing_request(
+    /// The answer to a Pairing poll (docs/host-api.md §4.3): a typed outcome so
+    /// the route never reads a held request's fields. An unknown id reads as
+    /// [`PollOutcome::Unknown`].
+    pub(crate) fn poll_pairing_request(
         &mut self,
         pairing_request_id: &str,
         now_ms: u64,
-    ) -> Option<&PairingRequest> {
-        self.expire_pairing_request(pairing_request_id, now_ms);
-        self.pairing_requests
-            .iter()
-            .find(|request| request.pairing_request_id == pairing_request_id)
+    ) -> PollOutcome {
+        self.pairing.poll(pairing_request_id, now_ms)
     }
 
     /// Marks the approved poll's cookie as delivered, so a second poll does
     /// not re-mint one (docs/host-api.md §4.3), and, for a Companion App
-    /// request, the Device Token as delivered, so it is never minted twice
-    /// (issue #93).
+    /// request, whether the Device Token was delivered, so it is never minted
+    /// twice (issue #93).
     pub(crate) fn mark_delivered(&mut self, pairing_request_id: &str, token_delivered: bool) {
-        if let Some(request) = self
-            .pairing_requests
-            .iter_mut()
-            .find(|request| request.pairing_request_id == pairing_request_id)
-        {
-            request.cookie_delivered = true;
-            request.token_delivered = token_delivered;
-        }
+        self.pairing
+            .mark_delivered(pairing_request_id, token_delivered);
     }
 
     /// The pending Pairing requests in arrival order (issue #78), with any
     /// lazily expired requests left out: they are not offered for approval.
-    pub(crate) fn pending_pairing_requests(&self, now_ms: u64) -> Vec<PendingPairingRequest> {
-        self.pairing_requests
-            .iter()
-            .filter(|request| {
-                request.state == PairingState::Pending
-                    && now_ms < request.asked_ms.saturating_add(self.pairing_expiry_ms)
-            })
-            .map(|request| PendingPairingRequest {
-                pairing_request_id: request.pairing_request_id.clone(),
-                browser: request.browser.clone(),
-                remote_addr: request.remote_addr.clone(),
-                display_name: request.display_name.clone(),
-                asked_ms: request.asked_ms,
-            })
-            .collect()
+    pub(crate) fn pending_pairing_requests(&mut self, now_ms: u64) -> Vec<PendingPairingRequest> {
+        self.pairing.pending(now_ms)
     }
 
     /// Approves a pending Pairing request (issue #78): creates the Device and
     /// its Session, and moves the request to `approved`, so the next poll sets
-    /// the cookie. An already-known Web Client Device is reused and its Session
-    /// replaced (issue #79's re-pair identity); a Companion App request reuses
-    /// a known Companion Device's record by its reported identity as §4.2 does
-    /// (issue #93). The Device Token is minted by the poll, never here
-    /// (issue #93), and the approval persists nothing: if the Host stops
-    /// before the first poll, the Device pairs again from scratch — the Host
-    /// never stores a token the app was never shown. An unknown or
-    /// already-resolved id is an error, never a panic.
+    /// the cookie. The Device Token is minted by the poll, never here
+    /// (issue #93). An unknown or already-resolved id is an error, never a
+    /// panic.
+    ///
+    /// The held requests live in `self.pairing` while the Device and Session
+    /// maps stay on `Registry`; [`pairing::Pairing::approve`] takes the three as
+    /// separate `&mut` borrows, so no borrow error is "fixed" by widening
+    /// visibility or moving state back.
     pub(crate) fn approve_pairing_request(
         &mut self,
         companion_devices: &mut companion_devices::CompanionDeviceStore,
         pairing_request_id: &str,
         now_ms: u64,
     ) -> Result<(), PairingActionError> {
-        self.expire_pairing_request(pairing_request_id, now_ms);
-        let index = self
-            .pairing_requests
-            .iter()
-            .position(|request| request.pairing_request_id == pairing_request_id)
-            .ok_or(PairingActionError::NotFound)?;
-        if self.pairing_requests[index].state != PairingState::Pending {
-            return Err(PairingActionError::AlreadyResolved);
-        }
-
-        let browser = self.pairing_requests[index].browser.clone();
-        let remote_ip = self.pairing_requests[index].remote_ip.clone();
-        let display_name = self.pairing_requests[index].display_name.clone();
-        let kind = self.pairing_requests[index].kind;
-        let identity = self.pairing_requests[index].identity.clone();
-
-        // The Device and its Session are created here; the Device Token is
-        // not (issue #93): the approved poll mints it, shows it, and only
-        // then persists its hash. Nothing about the token is stored before
-        // the app has been shown it.
-        let (device, _session, token) = if kind == ClientKind::Companion {
-            // A known Companion Device re-pairs into its store record — its
-            // `device_id`, and the display name as the Host user's rename
-            // left it (§4.2); its poll mints no token. An unknown identity
-            // pairs as a new Device whose record is still only in memory;
-            // the poll persists it with the token's hash before handing the
-            // token over (issue #93).
-            let record = companion_devices.find(&identity);
-            let (device_id, display_name) = match &record {
-                Some(record) => {
-                    let display_name = self
-                        .devices
-                        .get(&record.device_id)
-                        .map(|known| known.display_name.clone())
-                        .unwrap_or_else(|| record.display_name.clone());
-                    (record.device_id.clone(), display_name)
-                }
-                None => (super::mint_id("dev_", 6), display_name.clone()),
-            };
-            let (device, session, token) =
-                self.admit_companion(&device_id, display_name, browser, remote_ip);
-            (device, session, token)
-        } else {
-            self.admit_or_repair(browser, remote_ip, display_name, kind)
-        };
-
-        let request = &mut self.pairing_requests[index];
-        request.state = PairingState::Approved;
-        request.device = Some(device);
-        request.session_token = Some(token);
-        request.cookie_delivered = false;
-        request.token_delivered = false;
-        Ok(())
+        self.pairing.approve(
+            pairing_request_id,
+            now_ms,
+            &mut self.devices,
+            &mut self.sessions,
+            companion_devices,
+        )
     }
 
     /// Denies a pending Pairing request (issue #78): the client's poll
@@ -943,42 +856,9 @@ impl Registry {
         pairing_request_id: &str,
         now_ms: u64,
     ) -> Result<(), PairingActionError> {
-        self.expire_pairing_request(pairing_request_id, now_ms);
-        let request = self
-            .pairing_requests
-            .iter_mut()
-            .find(|request| request.pairing_request_id == pairing_request_id)
-            .ok_or(PairingActionError::NotFound)?;
-        if request.state != PairingState::Pending {
-            return Err(PairingActionError::AlreadyResolved);
-        }
-        request.state = PairingState::Denied;
-        Ok(())
-    }
-
-    /// Applies lazy expiry (issue #78): a request still pending whose
-    /// `asked_ms + expiry` has passed moves to `expired`, so no background
-    /// timer is needed.
-    fn expire_pairing_request(&mut self, pairing_request_id: &str, now_ms: u64) {
-        if let Some(request) = self
-            .pairing_requests
-            .iter_mut()
-            .find(|request| request.pairing_request_id == pairing_request_id)
-        {
-            if request.state == PairingState::Pending
-                && now_ms >= request.asked_ms.saturating_add(self.pairing_expiry_ms)
-            {
-                request.state = PairingState::Expired;
-            }
-        }
+        self.pairing.deny(pairing_request_id, now_ms)
     }
 }
-
-/// The default pending-Pairing expiry: 5 minutes (docs/host-api.md §3).
-const PAIRING_EXPIRY_MS: u64 = 5 * 60 * 1000;
-
-/// The default Pairing Token validity: 2 minutes (docs/host-api.md §3).
-const PAIRING_TOKEN_EXPIRY_MS: u64 = 2 * 60 * 1000;
 
 /// The default failed-credential threshold: 5 failures within the window
 /// (docs/host-api.md §3).
