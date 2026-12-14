@@ -37,11 +37,6 @@ pub(crate) const ADAPTER_OBSERVATION_ROUNDS: u32 = 10;
 /// it changes, so the values this snapshot carries are never copied into the
 /// shell as lasting mirrors — every card reads them from here; the Devices
 /// screen (#49) extends this same snapshot with connected Devices.
-///
-/// The apply callback receives each new snapshot and must store it
-/// unchanged: the loop never re-reads the shell, so anything that wrote
-/// [`Shell::observed`] optimistically could make a later round compare
-/// equal to the last snapshot, skip the apply, and leave the shell stale.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ObservedState {
     /// Whether the Host requires Approval for a new Device while no password is
@@ -228,11 +223,21 @@ impl Observation {
         }
     }
 
-    /// Runs the loop on the background runtime. On every round the loop reads
+    /// Runs the loop on the background runtime. The first round reads at
+    /// once, so the window's first frame renders what the control face
+    /// already reports instead of `ObservedState`'s defaults; later rounds
+    /// wait `OBSERVATION_INTERVAL` between rounds. The adapters ride the
+    /// slower [`ADAPTER_OBSERVATION_ROUNDS`] cadence and refresh at once when
+    /// the refresh flag is set (issue #102). On every round the loop reads
     /// the control face under the existing lock, merges the reads into the
     /// last observed snapshot, and applies `apply` only when the snapshot
     /// differs, so every mirrored value follows what the Host reports rather
     /// than an optimistic guess (issues #84, #102).
+    ///
+    /// `apply` receives each new snapshot and must store it unchanged: the
+    /// loop never re-reads the shell, so anything that wrote `Shell::observed`
+    /// optimistically could make a later round compare equal to the last
+    /// snapshot, skip the apply, and leave the shell stale.
     pub(crate) fn spawn<T: 'static>(
         mut self,
         cx: &mut Context<T>,
@@ -241,6 +246,9 @@ impl Observation {
         let observing_host = Arc::clone(&self.host);
         let cadence = Arc::clone(&self.adapter_refresh_requested);
         cx.spawn(async move |this, cx| {
+            // Starting at 0 makes round 0 enumerate the adapters, so the
+            // first frame has a list instead of waiting
+            // `ADAPTER_OBSERVATION_ROUNDS` rounds.
             let mut next_adapter_round = 0u32;
             let mut round = 0u32;
             loop {
@@ -285,6 +293,9 @@ impl Observation {
                     break;
                 }
                 round += 1;
+                // The wait sits between rounds, after the two `host.lock()`
+                // guards have been dropped, so it never holds the lock and
+                // the Host's tasks can make progress.
                 cx.background_executor().timer(OBSERVATION_INTERVAL).await;
             }
         })
