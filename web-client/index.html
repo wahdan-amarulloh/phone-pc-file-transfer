@@ -262,12 +262,14 @@
         }
       }
 
-      // The browse view's own sub-states, the listing flip between the
-      // Shared Folder list and one folder level. Every browse render goes
-      // through here — the same single-owner pattern as show() above — so
-      // the roots side and the listing side never fight over visibility.
-      const BROWSE_STATES = ["roots", "listing"];
+      // The browse view's own sub-states, the flip between the Shared
+      // Folder list (its title with it) and one folder level. Every browse
+      // render goes through here — the same single-owner pattern as show()
+      // above — so the roots side and the listing side never fight over
+      // visibility, and the title hides with the list while browsing.
+      const BROWSE_STATES = ["rootsTitle", "roots", "listing"];
       function showBrowse(state) {
+        view.browse.hidden = false;
         for (const section of BROWSE_STATES) {
           view[section].hidden = section !== state;
         }
@@ -304,8 +306,8 @@
         view.stoppedMessage.textContent = STRINGS.stopped;
         view.rejoin.textContent = STRINGS.rejoin;
         // The navigation landmarks are labelled from STRINGS too (spec item
-        // 79); #roots also points at its visible title via aria-labelledby.
-        view.roots.ariaLabel = STRINGS.sharedFolders;
+        // 79); #roots points at its visible title via aria-labelledby, so
+        // only the breadcrumb carries a JS-set label here.
         view.breadcrumb.ariaLabel = STRINGS.breadcrumbLabel;
       }
 
@@ -679,7 +681,6 @@
         view.rootsTitle.textContent = STRINGS.sharedFolders;
         view.roots.textContent = "";
         view.listingEntries.textContent = "";
-        view.browse.hidden = false;
         showBrowse("roots");
         let response;
         try {
@@ -863,7 +864,6 @@
       async function loadListing() {
         view.listingEntries.replaceChildren();
         view.listingEmpty.hidden = true;
-        view.browse.hidden = false;
         showBrowse("listing");
         // The breadcrumb and Back render from page state before the request,
         // so a failed listing still leaves the way up usable.
@@ -943,10 +943,9 @@
 
       // Shows the error envelope's message inline in the browse view, keeping
       // whatever navigation the caller left in place (docs/host-api.md §1).
-      // The error is a direct child of #browse, so it is visible in both
-      // sub-states — including a failed GET /api/roots, which arrives with
-      // the listing hidden: only the entries are hidden here, never the
-      // error itself.
+      // showBrowse already owns entering the browse container (and this
+      // caller has just called it), so only the entries are hidden here,
+      // never the error itself.
       async function showBrowseError(response) {
         let message = STRINGS.browseFailed;
         try {
@@ -957,7 +956,6 @@
         } catch {
           // The default text above stands in for an unreadable envelope.
         }
-        view.browse.hidden = false;
         view.browseError.textContent = message;
         view.browseError.hidden = false;
       }
