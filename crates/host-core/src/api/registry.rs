@@ -27,7 +27,7 @@ use serde::Serialize;
 use super::pairing::{self, PollOutcome};
 use crate::{
     companion_devices, settings::Settings, ConnectedDevice, DeviceActionError, PairingActionError,
-    PendingPairingRequest, TransferRecord,
+    PendingPairingRequest, TransferActionError, TransferRecord,
 };
 
 /// The two clients that can hold a Session (CONTEXT.md): the Web Client, the
@@ -115,14 +115,17 @@ pub(crate) struct Session {
 /// The state of a Transfer row (issue #88): `running` while the Host writes the
 /// response body, `done` once the last byte is written, `paused` when the
 /// connection drops mid-response — the row frees its slot and resumes on the
-/// next `Range` request for the same file and Session — and `failed` when the
-/// source changed underneath the response. `queued` and `cancelled` are #54.
+/// next `Range` request for the same file and Session — `failed` when the
+/// source changed underneath the response, and `cancelled` when the Host user
+/// cancelled it from the control face (issue #119). `done` and `cancelled` are
+/// terminal (docs/host-api.md §8.1); `queued` is #12.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TransferState {
     Running,
     Done,
     Paused,
     Failed,
+    Cancelled,
 }
 
 impl TransferState {
@@ -133,9 +136,14 @@ impl TransferState {
             Self::Done => "done",
             Self::Paused => "paused",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 }
+
+/// The one `cancelled` reason a control-face cancel records (docs/host-api.md
+/// §8.1, issue #119).
+pub(crate) const REASON_CANCELLED_BY_USER: &str = "cancelled_by_user";
 
 /// One Transfer row (issue #88 for `host_to_device`, issue #113 for
 /// `device_to_host`): a download in flight or paused, or a Device→Host Partial
@@ -829,6 +837,56 @@ impl Registry {
         row.state = TransferState::Failed;
         row.reason = Some(reason);
         Some(record_of(row))
+    }
+
+    /// Cancels a running `host_to_device` Transfer from the control face (issue
+    /// #119, docs/spec.md 55, docs/host-api.md §9.3): the row becomes
+    /// `cancelled` with reason `cancelled_by_user` and keeps the bytes written
+    /// so far, and the streaming response stops at its next poll. The new record
+    /// is returned so the caller can publish the final `transfer` event.
+    ///
+    /// Only `running` moves to `cancelled` (docs/host-api.md §8.1's state set).
+    /// An id with no row is [`TransferActionError::NotFound`]; `done` and
+    /// `cancelled` are terminal and answer [`TransferActionError::Closed`]
+    /// without changing the row; a `paused` or `failed` row, or a
+    /// `device_to_host` row (whose cancel deletes its Partial, #112), cannot be
+    /// cancelled here and answers [`TransferActionError::NotCancellable`]. No
+    /// path panics.
+    pub(crate) fn cancel_transfer(
+        &mut self,
+        transfer_id: &str,
+    ) -> Result<TransferRecord, TransferActionError> {
+        let Some(row) = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.transfer_id == transfer_id)
+        else {
+            return Err(TransferActionError::NotFound);
+        };
+        match row.state {
+            // A running download is the one cancellable row: the Host owns the
+            // response that is writing it.
+            TransferState::Running if row.direction == "host_to_device" => {
+                row.state = TransferState::Cancelled;
+                row.reason = Some(REASON_CANCELLED_BY_USER);
+                Ok(record_of(row))
+            }
+            TransferState::Running => Err(TransferActionError::NotCancellable),
+            TransferState::Done | TransferState::Cancelled => Err(TransferActionError::Closed),
+            TransferState::Paused | TransferState::Failed => {
+                Err(TransferActionError::NotCancellable)
+            }
+        }
+    }
+
+    /// Whether `transfer_id` was cancelled from the control face (issue #119).
+    /// The streaming body checks this before each poll's read, so a cancelled
+    /// Transfer writes and counts no further byte.
+    pub(crate) fn is_cancelled(&self, transfer_id: &str) -> bool {
+        self.transfers
+            .iter()
+            .find(|row| row.transfer_id == transfer_id)
+            .is_some_and(|row| row.state == TransferState::Cancelled)
     }
 
     /// One Transfer row by id (issue #117), for the feed to publish the current

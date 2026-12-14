@@ -1026,6 +1026,192 @@ async fn stop_sends_host_stopped_to_every_stream_before_it_closes() {
     expect_ended_then_closed(&mut second, "host_stopped").await;
 }
 
+#[tokio::test]
+async fn a_cancelled_download_emits_one_final_transfer_event_and_leaves_the_feed() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+    // A long coalescing interval keeps the byte ticks sparse, so the frames this
+    // test reads are the state changes.
+    fixture.host.set_feed_timings(60_000, 60_000);
+
+    let mut reader = SseReader::open(fixture.host.client(), &fixture.url()).await;
+    let _retry = reader.expect_frame().await;
+    let _snapshot = reader.expect_frame().await;
+
+    // Start the download, read part of it, then cancel it from the control face
+    // mid-stream (issue #119, docs/spec.md 55).
+    let mut raw = fixture.raw_get("big.bin", None).await;
+    assert_eq!(raw.status, 200, "a full download is 200");
+    let mut head = vec![0u8; PARTIAL_READ];
+    raw.stream
+        .read_exact(&mut head)
+        .await
+        .expect("the body starts");
+    let running = fixture
+        .host
+        .transfers()
+        .into_iter()
+        .next()
+        .expect("the running download is one Transfer row");
+    assert_eq!(running.state, "running");
+    fixture
+        .host
+        .cancel_transfer(&running.transfer_id)
+        .expect("a running download is cancellable");
+
+    // The aborted response ends before its promised bytes.
+    let mut received = 0u64;
+    let mut chunk = vec![0u8; PARTIAL_READ];
+    while received < raw.content_length {
+        match raw.stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received += n as u64,
+        }
+    }
+    assert!(
+        received < raw.content_length,
+        "a cancelled download ends before its promised bytes"
+    );
+
+    // Exactly one final `transfer` event carries the cancelled state and the
+    // cancel reason.
+    let cancelled = loop {
+        let record = reader.next_event("transfer").await.json()["transfer"].clone();
+        match record["state"].as_str() {
+            Some("cancelled") => break record,
+            Some("running") => {}
+            other => panic!("unexpected state {other:?} before the cancel"),
+        }
+    };
+    assert_eq!(
+        cancelled["transfer_id"].as_str(),
+        Some(running.transfer_id.as_str()),
+        "the final event is for the cancelled Transfer"
+    );
+    assert_eq!(
+        cancelled["reason"].as_str(),
+        Some("cancelled_by_user"),
+        "the final event names the cancel reason"
+    );
+    assert_eq!(
+        cancelled["direction"].as_str(),
+        Some("host_to_device"),
+        "the direction is the download"
+    );
+    let bytes = cancelled["bytes"]
+        .as_u64()
+        .expect("the event carries its byte count");
+    assert!(
+        bytes >= PARTIAL_READ as u64 && bytes < DOWNLOAD_SIZE as u64,
+        "the event carries the bytes written so far, got {bytes}"
+    );
+
+    // Nothing follows the cancel: no `progress` tick and no second terminal
+    // event for the row (docs/host-api.md §8.3, issue #119).
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, reader.next_frame()).await {
+            Ok(Some(frame)) => match frame.event.as_deref() {
+                Some("progress") => panic!("a progress tick followed the cancel: {frame:?}"),
+                Some("transfer") => panic!("a second Transfer event followed: {frame:?}"),
+                _ => {}
+            },
+            Ok(None) => panic!("the feed ended after the cancel"),
+            Err(_) => break,
+        }
+    }
+
+    // `cancelled` is terminal: it leaves the listing and a fresh snapshot (the
+    // feed's recovery path) no longer carries it.
+    assert!(
+        fixture
+            .listed_transfers(fixture.host.client())
+            .await
+            .is_empty(),
+        "a cancelled Transfer leaves the listing"
+    );
+    let mut reopened = SseReader::open(fixture.host.client(), &fixture.url()).await;
+    let _retry = reopened.expect_frame().await;
+    let snapshot = reopened.expect_frame().await;
+    assert_eq!(
+        snapshot.event.as_deref(),
+        Some("snapshot"),
+        "a fresh connection opens with its snapshot"
+    );
+    assert_eq!(
+        snapshot.json()["transfers"],
+        serde_json::json!([]),
+        "the cancelled row is gone from the feed"
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_completed_download_emits_no_cancelled_event() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+    fixture.host.set_feed_timings(60_000, 60_000);
+
+    let mut reader = SseReader::open(fixture.host.client(), &fixture.url()).await;
+    let _retry = reader.expect_frame().await;
+    let _snapshot = reader.expect_frame().await;
+
+    // Complete a whole download first.
+    let body = fixture.fetch(fixture.host.client(), "big.bin").await;
+    assert_eq!(body.len(), DOWNLOAD_SIZE, "the whole file is served");
+    let done = loop {
+        let record = reader.next_event("transfer").await.json()["transfer"].clone();
+        if record["state"].as_str() == Some("done") {
+            break record;
+        }
+    };
+
+    // Cancelling the finished Transfer is the typed closed error, and the feed
+    // carries no `cancelled` event: a completed row is never changed, so a
+    // cancel can never be reported over a `done` (issue #119).
+    assert_eq!(
+        fixture
+            .host
+            .cancel_transfer(done["transfer_id"].as_str().unwrap()),
+        Err(host_core::TransferActionError::Closed),
+        "a done Transfer is not cancellable"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, reader.next_frame()).await {
+            Ok(Some(frame)) => assert_ne!(
+                frame.event.as_deref(),
+                Some("transfer"),
+                "a refused cancel emits no Transfer event: {frame:?}"
+            ),
+            Ok(None) => panic!("the feed ended"),
+            Err(_) => break,
+        }
+    }
+    assert_eq!(
+        fixture
+            .host
+            .transfers()
+            .into_iter()
+            .next()
+            .expect("the done row")
+            .state,
+        "done",
+        "the completed row is unchanged"
+    );
+
+    fixture.host.stop().await;
+}
+
 /// Polls the control face until the single Transfer row reaches `state`.
 async fn wait_for_state(fixture: &Fixture, state: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);

@@ -634,6 +634,365 @@ async fn a_source_that_changes_mid_response_fails_the_transfer() {
 }
 
 #[tokio::test]
+async fn cancelling_a_running_download_cancels_the_row_and_clears_the_listing() {
+    let mut fixture = Fixture::start().await;
+    let contents = vec![b'x'; DOWNLOAD_SIZE];
+    fixture.write("big.bin", &contents);
+
+    // Pause mid-body so the Transfer is observably `running`.
+    let mut response = fixture.raw_get("big.bin", None).await;
+    assert_eq!(response.status, 200, "a full download is 200");
+    let mut read_so_far = vec![0u8; PARTIAL_READ];
+    response
+        .stream
+        .read_exact(&mut read_so_far)
+        .await
+        .expect("the body starts");
+    let running = only_transfer(&fixture);
+    assert_eq!(
+        running.state, "running",
+        "the response is still being written"
+    );
+
+    // The control face cancels the running download (issue #119, docs/spec.md
+    // 55, docs/host-api.md §9.3).
+    fixture
+        .host
+        .cancel_transfer(&running.transfer_id)
+        .expect("a running download is cancellable");
+
+    let cancelled = only_transfer(&fixture);
+    assert_eq!(
+        cancelled.transfer_id, running.transfer_id,
+        "the same row is cancelled"
+    );
+    assert_eq!(cancelled.state, "cancelled", "the row is cancelled");
+    assert_eq!(
+        cancelled.reason,
+        Some("cancelled_by_user"),
+        "the cancel reason is the Host user"
+    );
+    assert_eq!(
+        cancelled.size, DOWNLOAD_SIZE as u64,
+        "the row keeps the size it recorded"
+    );
+    assert!(
+        cancelled.bytes >= PARTIAL_READ as u64 && cancelled.bytes < DOWNLOAD_SIZE as u64,
+        "a cancelled Transfer keeps the bytes written so far, got {}",
+        cancelled.bytes
+    );
+    assert_eq!(
+        cancelled.direction, "host_to_device",
+        "the download direction"
+    );
+    assert_eq!(cancelled.name, "big.bin", "the Transfer names the file");
+
+    // `cancelled` is terminal: it leaves `GET /api/transfers` (docs/host-api.md
+    // §8.1) while the control face still reports the row, exactly like `done`.
+    let (status, cache, body) = get_transfers(&fixture, fixture.host.client()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "a live Session is 200");
+    assert_eq!(
+        cache.as_deref(),
+        Some("no-store"),
+        "the listing is never cached"
+    );
+    assert!(
+        transfers_array(&body).is_empty(),
+        "a cancelled Transfer leaves the listing, got: {body}"
+    );
+    assert_eq!(
+        fixture.host.transfers().len(),
+        1,
+        "the registry keeps the cancelled row for the control face"
+    );
+
+    drop(response.stream);
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_download_ends_its_response_before_the_promised_bytes() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+
+    let mut response = fixture.raw_get("big.bin", None).await;
+    assert_eq!(response.status, 200, "a full download is 200");
+    assert_eq!(
+        response.content_length, DOWNLOAD_SIZE as u64,
+        "the response promises the whole file"
+    );
+    let mut read_so_far = vec![0u8; PARTIAL_READ];
+    response
+        .stream
+        .read_exact(&mut read_so_far)
+        .await
+        .expect("the body starts");
+    let running = only_transfer(&fixture);
+
+    fixture
+        .host
+        .cancel_transfer(&running.transfer_id)
+        .expect("a running download is cancellable");
+    let cancelled = only_transfer(&fixture);
+
+    // The body stops at its next poll: the response ends before the bytes it
+    // promised, like the `source_changed` abort (issue #119, docs/host-api.md
+    // §9.3), and no further byte is counted.
+    let mut received = 0u64;
+    let mut chunk = vec![0u8; PARTIAL_READ];
+    while received < response.content_length {
+        match response.stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received += n as u64,
+        }
+    }
+    assert!(
+        received < response.content_length,
+        "a cancelled download ends before its promised bytes, got {received} of {}",
+        response.content_length
+    );
+    let after = only_transfer(&fixture);
+    assert_eq!(
+        after.bytes, cancelled.bytes,
+        "a cancelled Transfer counts no further bytes"
+    );
+    assert_eq!(
+        after.state, "cancelled",
+        "the dropped response must not pause a cancelled row"
+    );
+    assert_eq!(
+        after.reason,
+        Some("cancelled_by_user"),
+        "the cancel reason survives the body's drop"
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_done_transfer_is_closed_and_leaves_it_alone() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+
+    // Finish a whole download: the row is `done`.
+    let mut response = fixture.raw_get("big.bin", None).await;
+    assert_eq!(response.status, 200, "a full download is 200");
+    let mut body = Vec::new();
+    response
+        .stream
+        .read_to_end(&mut body)
+        .await
+        .expect("the whole body arrives");
+    assert_eq!(body.len(), DOWNLOAD_SIZE, "the whole file is served");
+    let done = only_transfer(&fixture);
+    assert_eq!(done.state, "done", "the last byte was written");
+
+    // A completed Transfer is not cancellable: the control face answers the
+    // typed closed error and never turns the row into `cancelled` (issue #119).
+    assert_eq!(
+        fixture.host.cancel_transfer(&done.transfer_id),
+        Err(host_core::TransferActionError::Closed),
+        "a done Transfer is not cancellable"
+    );
+    let unchanged = only_transfer(&fixture);
+    assert_eq!(
+        unchanged, done,
+        "a refused cancel changes nothing about the done row"
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_twice_is_closed_the_second_time() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+
+    let mut response = fixture.raw_get("big.bin", None).await;
+    let mut read_so_far = vec![0u8; PARTIAL_READ];
+    response
+        .stream
+        .read_exact(&mut read_so_far)
+        .await
+        .expect("the body starts");
+    let running = only_transfer(&fixture);
+
+    fixture
+        .host
+        .cancel_transfer(&running.transfer_id)
+        .expect("the first cancel succeeds");
+    let cancelled = only_transfer(&fixture);
+    assert_eq!(cancelled.state, "cancelled");
+
+    // The row is terminal now: the second cancel is the typed closed error and
+    // the row is untouched (issue #119).
+    assert_eq!(
+        fixture.host.cancel_transfer(&running.transfer_id),
+        Err(host_core::TransferActionError::Closed),
+        "a second cancel is a closed Transfer"
+    );
+    assert_eq!(
+        only_transfer(&fixture),
+        cancelled,
+        "the second cancel changes nothing"
+    );
+
+    drop(response.stream);
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_an_unknown_transfer_is_not_found() {
+    let mut fixture = Fixture::start().await;
+
+    assert_eq!(
+        fixture.host.cancel_transfer("t_unknown"),
+        Err(host_core::TransferActionError::NotFound),
+        "an unknown Transfer id is a typed not-found error, never a panic"
+    );
+    assert!(
+        fixture.host.transfers().is_empty(),
+        "a refused cancel starts no row, got: {:?}",
+        fixture.host.transfers()
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_paused_transfer_is_not_cancellable() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+
+    // Drop the connection mid-response: the row settles `paused`.
+    let mut response = fixture.raw_get("big.bin", None).await;
+    let mut read_so_far = vec![0u8; PARTIAL_READ];
+    response
+        .stream
+        .read_exact(&mut read_so_far)
+        .await
+        .expect("the body starts");
+    drop(response.stream);
+    let paused = wait_for_transfer(
+        &fixture,
+        |transfer| transfer.state == "paused",
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+
+    // Only a `running` Transfer is cancellable: a paused row waits for its
+    // Device to resume it (issue #119).
+    assert_eq!(
+        fixture.host.cancel_transfer(&paused.transfer_id),
+        Err(host_core::TransferActionError::NotCancellable),
+        "a paused Transfer is not cancellable"
+    );
+    assert_eq!(
+        only_transfer(&fixture),
+        paused,
+        "the refused cancel leaves the paused row as it was"
+    );
+
+    fixture.host.stop().await;
+}
+
+/// Waits until the control face reports a row created after `before` rows
+/// existed, returning its `transfer_id`: a download's row appears before its
+/// response head is written, so a test can address it while the body streams.
+async fn wait_for_new_row(fixture: &Fixture, before: usize) -> String {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let rows = fixture.host.transfers();
+        if rows.len() > before {
+            return rows[before].transfer_id.clone();
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("no new Transfer row appeared: {rows:?}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_racing_completion_yields_exactly_one_outcome() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+
+    // Repeat the race so both orders are exercised: the cancel either reaches
+    // the row while it is `running` or only after it completed. Whichever wins,
+    // the Transfer ends in exactly one terminal state and only that state is
+    // reported — never both, and never `cancelled` over `done` (issue #119).
+    for attempt in 0..6 {
+        let before = fixture.host.transfers().len();
+        let url = format!(
+            "{}/api/files/{}/big.bin",
+            fixture.host.url(),
+            fixture.root_id
+        );
+        let client = fixture.host.client().clone();
+        let download = tokio::spawn(async move {
+            match client.get(url).send().await {
+                Ok(response) => response.bytes().await.map(|bytes| bytes.len()),
+                Err(error) => Err(error),
+            }
+        });
+
+        let transfer_id = wait_for_new_row(&fixture, before).await;
+        let cancelled = fixture.host.cancel_transfer(&transfer_id);
+        let delivered = download.await.expect("the download task finishes");
+        let row = fixture
+            .host
+            .transfers()
+            .into_iter()
+            .find(|row| row.transfer_id == transfer_id)
+            .unwrap_or_else(|| panic!("the row for {transfer_id} is still reported"));
+
+        assert!(
+            row.state == "done" || row.state == "cancelled",
+            "attempt {attempt}: the row settles in one terminal state, got: {row:?}"
+        );
+        match cancelled {
+            Ok(()) => {
+                assert_eq!(
+                    row.state, "cancelled",
+                    "attempt {attempt}: a winning cancel settles the row cancelled"
+                );
+                assert_eq!(
+                    row.reason,
+                    Some("cancelled_by_user"),
+                    "attempt {attempt}: the cancelled row carries the cancel reason"
+                );
+                assert!(
+                    match &delivered {
+                        Ok(len) => *len < DOWNLOAD_SIZE,
+                        Err(_) => true,
+                    },
+                    "attempt {attempt}: a cancelled response delivers less than it promised, got {delivered:?}"
+                );
+            }
+            Err(host_core::TransferActionError::Closed) => {
+                assert_eq!(
+                    row.state, "done",
+                    "attempt {attempt}: a cancel that lost the race leaves a done row"
+                );
+                assert_eq!(
+                    row.reason, None,
+                    "attempt {attempt}: a done row has no reason"
+                );
+                assert_eq!(
+                    delivered.ok(),
+                    Some(DOWNLOAD_SIZE),
+                    "attempt {attempt}: a done response delivered the whole file"
+                );
+            }
+            Err(other) => panic!("attempt {attempt}: unexpected cancel error: {other:?}"),
+        }
+    }
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
 async fn a_head_request_starts_no_transfer() {
     let mut fixture = Fixture::start().await;
     fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);

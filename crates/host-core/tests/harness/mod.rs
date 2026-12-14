@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use host_core::{
     AdapterEnumerator, BindSpec, BoundAddr, ConnectedDevice, DeviceActionError, Host,
     NetworkAdapter, PairingActionError, PairingToken, PeerAddressSource, PendingPairingRequest,
-    SystemAdapters,
+    SystemAdapters, TransferActionError,
 };
 use tempfile::TempDir;
 
@@ -312,6 +312,16 @@ impl TestHost {
     /// creation order: one `host_to_device` row per `GET` download.
     pub fn transfers(&self) -> Vec<host_core::TransferRecord> {
         self.host.transfers()
+    }
+
+    /// Cancels a running `host_to_device` Transfer by its opaque id through the
+    /// control face (issue #119): the in-flight response is aborted at its next
+    /// poll, the row becomes `cancelled` with reason `cancelled_by_user` and its
+    /// final `transfer` event is published. A `done` or already-`cancelled` row
+    /// is a typed `Closed` error, an id with no row is `NotFound`, and neither
+    /// ever panics.
+    pub fn cancel_transfer(&self, transfer_id: &str) -> Result<(), TransferActionError> {
+        self.host.cancel_transfer(transfer_id)
     }
 
     /// Renames a Device by `device_id` through the control face (issue #79).

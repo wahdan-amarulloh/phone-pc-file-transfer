@@ -38,7 +38,8 @@ use crate::path_safety::{self, PathError};
 use crate::settings::Settings;
 use crate::{
     machine_name, ConnectedDevice, DeviceActionError, HttpRouter, PairingActionError,
-    PeerAddressSource, PendingPairingRequest, TransferRecord, PROTOCOL_VERSION,
+    PeerAddressSource, PendingPairingRequest, TransferActionError, TransferRecord,
+    PROTOCOL_VERSION,
 };
 use registry::ClientKind;
 
@@ -235,6 +236,29 @@ pub(crate) fn connected_devices(state: &SharedRegistry) -> Vec<ConnectedDevice> 
 /// `host_to_device` row per `GET` download, for the control face to observe.
 pub(crate) fn transfers(state: &SharedRegistry) -> Vec<TransferRecord> {
     registry::lock(state).transfer_records()
+}
+
+/// Cancels a running `host_to_device` Transfer from the control face (issue
+/// #119): the registry moves the row to `cancelled` with reason
+/// `cancelled_by_user`, and the streaming body — which re-checks its row and
+/// counts its bytes under the same lock — stops at its next poll without
+/// counting more. See [`crate::Host::cancel_transfer`] for the error cases.
+///
+/// The row's one final `transfer` event is published under the registry lock,
+/// the same lock the streaming body publishes byte ticks under, so no `progress`
+/// tick can follow the cancel (docs/host-api.md §8.3, issue #119). No tick is
+/// published for the cancel itself: the row's byte count did not move, and the
+/// contract asks for the final `transfer` event only.
+pub(crate) fn cancel_transfer(
+    state: &SharedRegistry,
+    feed: &feed::SharedFeed,
+    transfer_id: &str,
+) -> Result<(), TransferActionError> {
+    let mut registry = registry::lock(state);
+    let record = registry.cancel_transfer(transfer_id)?;
+    feed.transfer(&record);
+    feed.finish(&record.transfer_id);
+    Ok(())
 }
 
 /// Renames a Device by id (issue #79): an unknown or revoked id is an error.
@@ -906,15 +930,22 @@ struct TransfersView {
     transfers: Vec<TransferView>,
 }
 
+/// Whether a Transfer row has left the listing and the feed (docs/host-api.md
+/// §8.1): `done` and `cancelled` are terminal and leave as soon as their final
+/// event has been sent, while every other state stays visible.
+fn has_left_the_listing(state: &str) -> bool {
+    matches!(state, "done" | "cancelled")
+}
+
 /// Serves `GET /api/transfers` (docs/host-api.md §8.2, issue #116): the live
 /// Session's current Transfers, in creation order. A live Session is required,
 /// using the same cookie and registry Session lookup as the other
 /// authenticated routes; without one the route answers 401 `session_required`.
 ///
 /// Only Transfers whose `device_id` is the Session's Device are visible. `done`
-/// is terminal and leaves the listing (§8.1), so it is pruned here while the
-/// registry keeps the row for the control face and the later feed slice;
-/// `failed` stays listed. The response carries `Cache-Control: no-store`.
+/// and `cancelled` are terminal and leave the listing (§8.1), so they are pruned
+/// here while the registry keeps the row for the control face; `failed` stays
+/// listed. The response carries `Cache-Control: no-store`.
 async fn transfers_listing(State(state): State<NetworkState>, headers: HeaderMap) -> Response {
     let Some(device_id) = live_device_id(&state.registry, &headers) else {
         return session_required();
@@ -922,7 +953,7 @@ async fn transfers_listing(State(state): State<NetworkState>, headers: HeaderMap
     let transfers = registry::lock(&state.registry)
         .transfer_records()
         .into_iter()
-        .filter(|record| record.device_id == device_id && record.state != "done")
+        .filter(|record| record.device_id == device_id && !has_left_the_listing(record.state))
         .map(TransferView::from_record)
         .collect();
     json(StatusCode::OK, &TransfersView { transfers })
@@ -963,7 +994,7 @@ async fn events(State(state): State<NetworkState>, headers: HeaderMap) -> Respon
         registry
             .transfer_records()
             .into_iter()
-            .filter(|record| record.device_id == device_id && record.state != "done")
+            .filter(|record| record.device_id == device_id && !has_left_the_listing(record.state))
             .map(TransferView::from_record)
             .collect()
     };
@@ -1814,6 +1845,13 @@ impl Stream for TransferBody {
         if this.remaining == 0 {
             return Poll::Ready(None);
         }
+        // A control-face cancel stops the response here: no further byte is
+        // read or counted, and the body ends before its promised
+        // `Content-Length`, the same observable as a `source_changed` abort
+        // (issue #119, docs/host-api.md §9.3).
+        if registry::lock(&this.registry).is_cancelled(&this.transfer_id) {
+            return Poll::Ready(None);
+        }
         // Every write is an opportunity to notice the source changed: the
         // re-check fails the Transfer with `source_changed` and aborts the
         // response when the size or modified time no longer matches (issue
@@ -1846,26 +1884,35 @@ impl Stream for TransferBody {
                 }
                 this.remaining -= written as u64;
                 let done = this.remaining == 0;
-                let advanced = registry::lock(&this.registry).advance_transfer(
-                    &this.transfer_id,
-                    written as u64,
-                    done,
-                );
-                if let Some(record) = advanced {
-                    if done {
-                        // The last tick always precedes the final `transfer`
-                        // event (issue #117, docs/host-api.md §8.3).
-                        settle(&this.feed, &record);
-                    } else {
-                        this.feed.progress(
-                            &record.device_id,
-                            &record.transfer_id,
-                            record.bytes,
-                            record.size,
-                            false,
-                        );
-                    }
+                // The byte count and its feed events are published under the
+                // registry lock, the same lock a control-face cancel takes, so
+                // a cancel can never be overtaken by a late `progress` tick:
+                // once its final `transfer` event is out, the row's feed is
+                // silent (issue #119).
+                let mut registry = registry::lock(&this.registry);
+                let Some(record) =
+                    registry.advance_transfer(&this.transfer_id, written as u64, done)
+                else {
+                    // The row left `running` under this poll's read: the control
+                    // face cancelled it (or a Stop cleared it). End the response
+                    // before this chunk is written, so no further byte is
+                    // counted or served (issue #119).
+                    return Poll::Ready(None);
+                };
+                if done {
+                    // The last tick always precedes the final `transfer`
+                    // event (issue #117, docs/host-api.md §8.3).
+                    settle(&this.feed, &record);
+                } else {
+                    this.feed.progress(
+                        &record.device_id,
+                        &record.transfer_id,
+                        record.bytes,
+                        record.size,
+                        false,
+                    );
                 }
+                drop(registry);
                 Poll::Ready(Some(Ok(Bytes::from(std::mem::take(&mut this.buf)))))
             }
             Poll::Ready(Err(error)) => {
@@ -1920,7 +1967,9 @@ impl Drop for TransferBody {
         // The connection ended before the last promised byte: pause the row so
         // it frees its slot and the next `Range` request for the same file and
         // Session can continue it (issue #88). A body that was fully written is
-        // already `done`, a failed row keeps its reason, and a row cleared by a
+        // already `done`, a failed row keeps its reason, a cancelled row stays
+        // `cancelled` (only a `running` row ever pauses, so this pause can never
+        // overwrite a control-face cancel, issue #119), and a row cleared by a
         // Stop is gone — all no-ops here. A row that did pause is announced on
         // the Progress Feed (issue #117).
         let record =

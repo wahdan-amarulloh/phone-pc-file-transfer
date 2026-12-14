@@ -144,10 +144,12 @@ pub struct TransferRecord {
     pub size: u64,
     /// The file position the row has reached, in bytes.
     pub bytes: u64,
-    /// The row's state: `"running"`, `"done"`, `"paused"` or `"failed"`.
+    /// The row's state: `"running"`, `"done"`, `"paused"`, `"failed"` or
+    /// `"cancelled"` (docs/host-api.md §8.1).
     pub state: &'static str,
     /// Why the row stopped: `"device_offline"` while paused, `"source_changed"`
-    /// when failed, and the contract's other reasons (docs/host-api.md §8.1).
+    /// when failed, `"cancelled_by_user"` when cancelled, and the contract's
+    /// other reasons (docs/host-api.md §8.1).
     pub reason: Option<&'static str>,
     /// The id of the Device the Transfer moves bytes with.
     pub device_id: String,
@@ -192,6 +194,42 @@ impl std::fmt::Display for DeviceActionError {
 }
 
 impl std::error::Error for DeviceActionError {}
+
+/// An error from cancelling a Transfer by id on the control face (issue #119):
+/// the id is unknown, the Transfer is already terminal, or it is not a running
+/// `host_to_device` Transfer and so changes nothing.
+///
+/// A Transfer the Host user cancels becomes `cancelled` with reason
+/// `cancelled_by_user` (docs/host-api.md §8.1); these are the cases where no
+/// cancel happens. None of them is a panic, and a row that reports an error is
+/// left exactly as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferActionError {
+    /// The `transfer_id` does not match any Transfer row the Host holds.
+    NotFound,
+    /// The Transfer is `done` or `cancelled`. Both are terminal (docs/host-api.md
+    /// §8.1), so the completed row is never changed; this is the control face's
+    /// counterpart of the contract's `transfer_closed` error. Cancelling twice
+    /// answers this for the second call.
+    Closed,
+    /// The Transfer cannot be cancelled from the control face: a `paused` row
+    /// waits for its Device to resume, a `failed` one for its retry, and a
+    /// `device_to_host` row is cancelled through its Partial, which is a later
+    /// slice. The row is left as it was.
+    NotCancellable,
+}
+
+impl std::fmt::Display for TransferActionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("the transfer id is unknown"),
+            Self::Closed => f.write_str("the transfer is already closed"),
+            Self::NotCancellable => f.write_str("the transfer cannot be cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for TransferActionError {}
 
 /// Where the Host's network face binds and how it chooses its port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -930,6 +968,27 @@ impl Host {
     /// stable order, each with its display name, kind and remote address.
     pub fn connected_devices(&self) -> Vec<ConnectedDevice> {
         api::connected_devices(&self.state)
+    }
+
+    /// Cancels a running `host_to_device` Transfer by its opaque
+    /// `transfer_id` (issue #119, docs/spec.md 55, docs/host-api.md §9.3): the
+    /// in-flight HTTP response is aborted at its next poll — no further bytes
+    /// are counted and the response ends before its promised `Content-Length` —
+    /// the row becomes `cancelled` with reason `cancelled_by_user`, keeping the
+    /// bytes written so far, and the owning Session's Progress Feed receives the
+    /// row's one final `transfer` event with that state. `cancelled` is then
+    /// terminal: the row leaves `GET /api/transfers` and the feed, while
+    /// [`Host::transfers`] keeps reporting it like `done`.
+    ///
+    /// Only a `running` row can be cancelled. A `done` or already-`cancelled`
+    /// row answers [`TransferActionError::Closed`] and is never changed; a
+    /// `paused` or `failed` row and a `device_to_host` row answer
+    /// [`TransferActionError::NotCancellable`]; an unknown id answers
+    /// [`TransferActionError::NotFound`]. None of them panics. Cancelling and
+    /// completing race under one lock, so a Transfer ends in exactly one of the
+    /// two states and only that state is ever reported.
+    pub fn cancel_transfer(&self, transfer_id: &str) -> Result<(), TransferActionError> {
+        api::cancel_transfer(&self.state, &self.feed, transfer_id)
     }
 
     /// The current Transfer rows (issue #88), in the order the Host created
