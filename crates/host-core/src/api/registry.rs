@@ -908,6 +908,9 @@ impl Registry {
     /// (issue #93). An unknown or already-resolved id is an error, never a
     /// panic.
     ///
+    /// Returns the admitted Device id and its new Session token, so the caller
+    /// can end the Device's replaced Session's stream (issue #118).
+    ///
     /// The held requests live in `self.pairing` while the Device and Session
     /// maps stay on `Registry`; [`pairing::Pairing::approve`] takes the three as
     /// separate `&mut` borrows, so no borrow error is "fixed" by widening
@@ -917,7 +920,7 @@ impl Registry {
         companion_devices: &mut companion_devices::CompanionDeviceStore,
         pairing_request_id: &str,
         now_ms: u64,
-    ) -> Result<(), PairingActionError> {
+    ) -> Result<(String, String), PairingActionError> {
         self.pairing.approve(
             pairing_request_id,
             now_ms,

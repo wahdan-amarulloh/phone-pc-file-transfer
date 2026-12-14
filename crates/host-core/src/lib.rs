@@ -24,6 +24,7 @@ pub use settings::{default_app_data_dir, APP_DATA_ENV, DEFAULT_CONCURRENCY};
 use mdns::Advertiser;
 use settings::Settings;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Protocol version carried in the Companion App handshake.
 /// Bump it on any incompatible change to the control or byte-moving protocol.
@@ -909,7 +910,12 @@ impl Host {
         &self,
         pairing_request_id: &str,
     ) -> Result<(), PairingActionError> {
-        api::approve_pairing_request(&self.state, &self.companion_devices, pairing_request_id)
+        api::approve_pairing_request(
+            &self.state,
+            &self.companion_devices,
+            &self.feed,
+            pairing_request_id,
+        )
     }
 
     /// Denies a pending Pairing request by `pairing_request_id` (issue #78):
@@ -962,11 +968,12 @@ impl Host {
     /// and the store saved atomically (issue #95, docs/host-api.md §3
     /// "Revocation"), so the token stops admitting in the same run, after a
     /// Stop → Start, and on a fresh Host over the same app-data folder; the
-    /// Device pairs again only as a fresh Pairing. An unknown or
-    /// already-revoked id is an error, never a panic; a store-save failure is
-    /// [`DeviceActionError::StoreSave`].
+    /// Device pairs again only as a fresh Pairing. The Device's open Progress
+    /// Feed stream receives `session.ended` reason `revoked` and ends (issue
+    /// #118). An unknown or already-revoked id is an error, never a panic; a
+    /// store-save failure is [`DeviceActionError::StoreSave`].
     pub fn revoke_device(&self, device_id: &str) -> Result<(), DeviceActionError> {
-        api::revoke_device(&self.state, &self.companion_devices, device_id)
+        api::revoke_device(&self.state, &self.companion_devices, &self.feed, device_id)
     }
 
     /// Persists `next` and only then hands it to the Run State, so a failed save
@@ -1121,12 +1128,36 @@ impl Host {
     /// Stops the network face, releasing the port it was bound to.
     ///
     /// Stop also ends every Session and drops every Device record, so a cookie
-    /// from before the Stop is unknown after the next Start (issue #77).
+    /// from before the Stop is unknown after the next Start (issue #77), and
+    /// every open Progress Feed stream receives `session.ended` reason
+    /// `host_stopped` and ends (issue #118, docs/host-api.md §8.3).
     pub async fn stop(&mut self) {
         api::clear_run(&self.state);
         // The Progress Feed's streams and tick clocks belong to the run too
         // (issue #117): end them with it, so no subscriber outlives Stop.
-        self.feed.clear();
+        self.feed.all_sessions_ended(api::feed::REASON_HOST_STOPPED);
+        // The `host_stopped` event must reach each stream before its
+        // connection closes, so drain the open bodies (bounded) before the
+        // server task is aborted (issue #118). Each body decrements the hub's
+        // counter once it has flushed the event and finished. The wait runs on
+        // the Host's runtime, because `stop` may be called from the window's
+        // own executor; with no open stream there is nothing to wait for.
+        if self.feed.live_streams() > 0 {
+            let feed = self.feed.clone();
+            let drain = self.runtime.spawn(async move {
+                let drained = async {
+                    while feed.live_streams() > 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(2), drained)
+                    .await
+                    .is_err()
+            });
+            if matches!(drain.await, Ok(true)) {
+                eprintln!("the Progress Feed did not drain before the Host stopped");
+            }
+        }
         if let Some(server) = self.server.take() {
             // Withdraw the mDNS advertisement along with the listener (#75).
             if let Some(advertiser) = server.advertiser {

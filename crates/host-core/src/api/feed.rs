@@ -12,6 +12,12 @@
 //! `retry` + `snapshot`. There is no `Last-Event-ID` replay; the snapshot on
 //! reconnect is the recovery path.
 //!
+//! A Session's end delivers exactly one `session.ended` with the contract's
+//! reason (`left`, `revoked`, `replaced` or `host_stopped`) to that Session's
+//! stream, then ends it (issue #118, docs/host-api.md §8.3). Streams of other
+//! Sessions are never touched. `Host::stop` waits for the open bodies to flush
+//! `host_stopped` and close before it aborts the server.
+//!
 //! Byte ticks are coalesced to at most one event per Transfer per configured
 //! interval. The last tick for a Transfer is forced out just before that
 //! Transfer's state-change event, so the client always sees the final byte
@@ -21,6 +27,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -39,6 +46,18 @@ pub(crate) const DEFAULT_PROGRESS_INTERVAL_MS: u64 = 250;
 /// The default keepalive interval (docs/host-api.md §8.3: a `: keepalive`
 /// comment every 15 s).
 pub(crate) const DEFAULT_KEEPALIVE_INTERVAL_MS: u64 = 15 * 1000;
+
+/// The `session.ended` reasons of docs/host-api.md §8.3: why a Session ended.
+///
+/// - `left`: the Device called `DELETE /api/session` (§4.6).
+/// - `revoked`: the Host user revoked the Device (§3, "Revocation").
+/// - `replaced`: a newer Session for the same Device replaced the old one (§3,
+///   "Session lifetime").
+/// - `host_stopped`: the Host stopped and ended every Session.
+pub(crate) const REASON_LEFT: &str = "left";
+pub(crate) const REASON_REVOKED: &str = "revoked";
+pub(crate) const REASON_REPLACED: &str = "replaced";
+pub(crate) const REASON_HOST_STOPPED: &str = "host_stopped";
 
 /// The hub shared by the network face and the download body (issue #117).
 pub(crate) type SharedFeed = Arc<FeedHub>;
@@ -82,6 +101,11 @@ struct Inner {
 /// The shared feed hub (issue #117).
 pub(crate) struct FeedHub {
     inner: Mutex<Inner>,
+    /// How many `GET /api/events` body streams are still open. A stream
+    /// decrements it when its body drops; `Host::stop` drains it so every
+    /// `host_stopped` event is flushed before the connection closes (issue
+    /// #118).
+    live: Arc<AtomicUsize>,
 }
 
 impl FeedHub {
@@ -93,6 +117,7 @@ impl FeedHub {
                 progress_interval: Duration::from_millis(DEFAULT_PROGRESS_INTERVAL_MS),
                 keepalive_interval: Duration::from_millis(DEFAULT_KEEPALIVE_INTERVAL_MS),
             }),
+            live: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -110,7 +135,8 @@ impl FeedHub {
     }
 
     /// Registers a new stream for `session_token` and returns the receiver it
-    /// drains, plus the keepalive interval to tick at.
+    /// drains, the keepalive interval to tick at, and the shared live-stream
+    /// counter the stream decrements when its body drops (issue #118).
     ///
     /// Any existing connection for the same Session is ended (`Close`), so the
     /// new stream replaces the old one (issue #117).
@@ -118,8 +144,13 @@ impl FeedHub {
         &self,
         session_token: &str,
         device_id: &str,
-    ) -> (mpsc::UnboundedReceiver<FeedMessage>, Duration) {
+    ) -> (
+        mpsc::UnboundedReceiver<FeedMessage>,
+        Duration,
+        Arc<AtomicUsize>,
+    ) {
         let (sender, receiver) = mpsc::unbounded_channel();
+        self.live.fetch_add(1, Ordering::SeqCst);
         let mut inner = self.lock();
         if let Some(old) = inner.subscribers.insert(
             session_token.to_string(),
@@ -130,7 +161,7 @@ impl FeedHub {
         ) {
             let _ = old.sender.send(FeedMessage::Close);
         }
-        (receiver, inner.keepalive_interval)
+        (receiver, inner.keepalive_interval, self.live.clone())
     }
 
     /// Publishes a `transfer` event for `record` to every stream whose Session
@@ -181,15 +212,62 @@ impl FeedHub {
         self.lock().progress.remove(transfer_id);
     }
 
-    /// Ends every stream and forgets every tick clock (issue #117): a Stop
-    /// drops the Run State's Transfer rows and Sessions, so no subscriber or
-    /// coalescing entry may outlive it.
-    pub(crate) fn clear(&self) {
+    /// Ends the Session `session_token` (issue #118, docs/host-api.md §8.3):
+    /// its open stream receives `session.ended` with `reason` and then ends. A
+    /// token with no open stream is a no-op; a stream of another Session is
+    /// never touched.
+    pub(crate) fn session_ended(&self, session_token: &str, reason: &'static str) {
+        let mut inner = self.lock();
+        if let Some(subscriber) = inner.subscribers.remove(session_token) {
+            end_subscriber(subscriber, reason);
+        }
+    }
+
+    /// Ends the open streams of `device_id` except the one keyed by
+    /// `keep_session_token` (issue #118): a revoked Device's Session, or every
+    /// Session a newer one replaced. A new Session's own stream is kept, so the
+    /// replacement never ends the successor; an unrelated Device's stream is
+    /// never touched.
+    pub(crate) fn device_sessions_ended(
+        &self,
+        device_id: &str,
+        keep_session_token: Option<&str>,
+        reason: &'static str,
+    ) {
+        let mut inner = self.lock();
+        let ended: Vec<String> = inner
+            .subscribers
+            .iter()
+            .filter(|(token, subscriber)| {
+                subscriber.device_id == device_id && Some(token.as_str()) != keep_session_token
+            })
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in ended {
+            if let Some(subscriber) = inner.subscribers.remove(&token) {
+                end_subscriber(subscriber, reason);
+            }
+        }
+    }
+
+    /// Ends every open stream with `reason` and forgets every tick clock
+    /// (issues #117, #118): a Stop drops the Run State's Sessions, so every
+    /// stream receives `session.ended` and ends before the server task is
+    /// aborted.
+    pub(crate) fn all_sessions_ended(&self, reason: &'static str) {
         let mut inner = self.lock();
         for (_, subscriber) in inner.subscribers.drain() {
-            let _ = subscriber.sender.send(FeedMessage::Close);
+            end_subscriber(subscriber, reason);
         }
         inner.progress.clear();
+    }
+
+    /// How many stream bodies are still open. `Host::stop` polls this after
+    /// [`FeedHub::all_sessions_ended`] so it aborts the server only once the
+    /// `host_stopped` frames were flushed and the connections closed (issue
+    /// #118).
+    pub(crate) fn live_streams(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
     }
 
     /// Sends `frame` to every stream subscribed for `device_id`. A receiver
@@ -209,6 +287,16 @@ impl FeedHub {
     }
 }
 
+/// Queues `session.ended` with `reason`, then the stream's end (issue #118,
+/// docs/host-api.md §8.3): the event is flushed by the body before it closes,
+/// because the channel delivers the frame ahead of `Close`.
+fn end_subscriber(subscriber: Subscriber, reason: &str) {
+    let _ = subscriber
+        .sender
+        .send(FeedMessage::Frame(session_ended_frame(reason)));
+    let _ = subscriber.sender.send(FeedMessage::Close);
+}
+
 /// The body of one `GET /api/events` response: the opening `retry` + `snapshot`
 /// chunk, then the queued `transfer`/`progress` frames, with a `: keepalive`
 /// comment whenever the stream has been idle for the configured interval
@@ -218,6 +306,9 @@ struct FeedStream {
     keepalive: tokio::time::Interval,
     /// The opening `retry: 3000` + `snapshot` bytes, emitted on the first poll.
     opening: Option<Bytes>,
+    /// The hub's open-stream counter, decremented when this body drops
+    /// (issue #118).
+    live: Arc<AtomicUsize>,
 }
 
 impl Stream for FeedStream {
@@ -247,12 +338,21 @@ impl Stream for FeedStream {
     }
 }
 
+impl Drop for FeedStream {
+    fn drop(&mut self) {
+        // The response body is finished or the connection went away: the hub
+        // may now count this stream as ended (issue #118).
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Builds the stream body for a newly registered Session: `retry: 3000`, one
 /// `snapshot` event, then the queued deltas and keepalives (issue #117).
 pub(crate) fn stream(
     receiver: mpsc::UnboundedReceiver<FeedMessage>,
     keepalive: Duration,
     snapshot: &[TransferView],
+    live: Arc<AtomicUsize>,
 ) -> impl Stream<Item = Result<Bytes, std::convert::Infallible>> + Send + 'static {
     let mut opening = String::from("retry: 3000\n\n");
     opening.push_str(&String::from_utf8_lossy(&snapshot_frame(snapshot)));
@@ -265,6 +365,7 @@ pub(crate) fn stream(
         // stream is not immediately followed by a comment.
         keepalive: tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive),
         opening: Some(Bytes::from(opening)),
+        live,
     }
 }
 
@@ -283,6 +384,12 @@ fn progress_frame(transfer_id: &str, bytes: u64, size: u64) -> Bytes {
         "size": size,
     });
     frame("progress", &data)
+}
+
+/// Renders a `session.ended` frame (docs/host-api.md §8.3, issue #118).
+fn session_ended_frame(reason: &str) -> Bytes {
+    let data = serde_json::json!({ "reason": reason });
+    frame("session.ended", &data)
 }
 
 /// Renders the one `snapshot` event of a connection (docs/host-api.md §8.3).

@@ -183,6 +183,10 @@ pub(crate) fn pending_pairing_requests(state: &SharedRegistry) -> Vec<PendingPai
 /// Device store, reusing a known Device's record by its reported identity
 /// (issue #93, §4.2). No token is minted here; the approved poll mints it.
 ///
+/// The newly admitted Session replaces the Device's old one (§3, "Session
+/// lifetime"), so any open stream of that Device — never the new Session's —
+/// receives `session.ended` reason `replaced` and ends (issue #118).
+///
 /// Lock order: the Run State lock is always taken before the Companion App
 /// Device store, never the reverse. Three sites nest them — `pair`,
 /// `poll_pair` and this Approval path — and all obey that order.
@@ -191,13 +195,16 @@ pub(crate) fn pending_pairing_requests(state: &SharedRegistry) -> Vec<PendingPai
 pub(crate) fn approve_pairing_request(
     state: &SharedRegistry,
     companion_devices: &SharedCompanionDevices,
+    feed: &feed::SharedFeed,
     pairing_request_id: &str,
 ) -> Result<(), PairingActionError> {
-    registry::lock(state).approve_pairing_request(
+    let (device_id, session_token) = registry::lock(state).approve_pairing_request(
         &mut companion_devices::lock(companion_devices),
         pairing_request_id,
         now_ms(),
-    )
+    )?;
+    feed.device_sessions_ended(&device_id, Some(&session_token), feed::REASON_REPLACED);
+    Ok(())
 }
 
 /// Denies a pending Pairing request (issue #78): the client's poll returns
@@ -210,6 +217,10 @@ pub(crate) fn deny_pairing_request(
 }
 
 /// Ends every Session and drops every Device record (issue #77's Stop rule).
+///
+/// The caller (`Host::stop`) then signals the Progress Feed with
+/// `host_stopped`, so each open stream receives `session.ended` and closes
+/// (issue #118).
 pub(crate) fn clear_run(state: &SharedRegistry) {
     registry::lock(state).clear_run();
 }
@@ -268,6 +279,9 @@ pub(crate) fn rename_device(
 /// §3 "Revocation"), so the Device Token stops admitting on the next Start as
 /// well; a save failure is `DeviceActionError::StoreSave`.
 ///
+/// On success the Device's open Progress Feed stream receives `session.ended`
+/// with reason `revoked` and ends (issue #118, §3 "Revocation").
+///
 /// Disk-first, mirroring the Pairing path: the store is persisted BEFORE the
 /// registry is mutated, so a failed save leaves the registry and the store
 /// exactly as they were — the Device stays, the Session lives on, and the
@@ -276,6 +290,7 @@ pub(crate) fn rename_device(
 pub(crate) fn revoke_device(
     state: &SharedRegistry,
     companion_devices: &SharedCompanionDevices,
+    feed: &feed::SharedFeed,
     device_id: &str,
 ) -> Result<(), DeviceActionError> {
     // Read-only existence check: `NotFound` for an unknown or already-revoked
@@ -295,7 +310,10 @@ pub(crate) fn revoke_device(
         })?;
     // The save succeeded (or there was nothing to delete): only now does the
     // registry change — the Session ends and the Device record drops.
-    registry::lock(state).revoke_device(device_id)
+    registry::lock(state).revoke_device(device_id)?;
+    // The Session is gone: tell its open stream why it ended (issue #118).
+    feed.device_sessions_ended(device_id, None, feed::REASON_REVOKED);
+    Ok(())
 }
 
 /// The Web Client page served at `GET /` (issue #47).
@@ -493,15 +511,26 @@ async fn pair(
             device,
             session_token,
             device_token,
-        } => json_with_cookie(
-            StatusCode::OK,
-            &PairApproved {
-                status: "approved",
-                device,
-                device_token,
-            },
-            cookies::session_cookie(&session_token),
-        ),
+        } => {
+            // One Session per Device (§3, "Session lifetime"): the new Session
+            // replaces any old one, whose open stream — never the new
+            // Session's — receives `session.ended` reason `replaced` and ends
+            // (issue #118).
+            state.feed.device_sessions_ended(
+                &device.device_id,
+                Some(&session_token),
+                feed::REASON_REPLACED,
+            );
+            json_with_cookie(
+                StatusCode::OK,
+                &PairApproved {
+                    status: "approved",
+                    device,
+                    device_token,
+                },
+                cookies::session_cookie(&session_token),
+            )
+        }
         admission::Admission::Held { pairing_request_id } => json(
             StatusCode::ACCEPTED,
             &PairPending {
@@ -815,6 +844,9 @@ async fn session(State(state): State<NetworkState>, headers: HeaderMap) -> Respo
 }
 
 /// Serves `DELETE /api/session`: ends the Session and clears the cookie, or 401.
+///
+/// The ended Session's open Progress Feed stream receives `session.ended` with
+/// reason `left` and then closes (issue #118, docs/host-api.md §4.6).
 async fn delete_session(State(state): State<NetworkState>, headers: HeaderMap) -> Response {
     let Some(token) = cookies::session_token(&headers) else {
         return session_required();
@@ -823,6 +855,7 @@ async fn delete_session(State(state): State<NetworkState>, headers: HeaderMap) -
     if !ended {
         return session_required();
     }
+    state.feed.session_ended(&token, feed::REASON_LEFT);
     Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header(header::CACHE_CONTROL, "no-store")
@@ -907,7 +940,8 @@ async fn transfers_listing(State(state): State<NetworkState>, headers: HeaderMap
 /// every state change and coalesced `progress` byte ticks, with a `: keepalive`
 /// comment on idle. Registering for the Session replaces any previous stream
 /// (issue #117); there is no `Last-Event-ID` replay, so the snapshot is the
-/// recovery path.
+/// recovery path. When the Session ends, the stream receives one
+/// `session.ended` with the reason and then closes (issue #118).
 async fn events(State(state): State<NetworkState>, headers: HeaderMap) -> Response {
     let Some(token) = cookies::session_token(&headers) else {
         return session_required();
@@ -923,7 +957,7 @@ async fn events(State(state): State<NetworkState>, headers: HeaderMap) -> Respon
         };
         session.device_id.clone()
     };
-    let (receiver, keepalive) = state.feed.register(&token, &device_id);
+    let (receiver, keepalive, live) = state.feed.register(&token, &device_id);
     let snapshot: Vec<TransferView> = {
         let registry = registry::lock(&state.registry);
         registry
@@ -933,7 +967,7 @@ async fn events(State(state): State<NetworkState>, headers: HeaderMap) -> Respon
             .map(TransferView::from_record)
             .collect()
     };
-    let body = axum::body::Body::from_stream(feed::stream(receiver, keepalive, &snapshot));
+    let body = axum::body::Body::from_stream(feed::stream(receiver, keepalive, &snapshot, live));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
@@ -2083,6 +2117,14 @@ async fn post_session(
                 remote.ip().to_string(),
             );
             drop(registry);
+            // The new Session replaces the Device's old one (§3, "Session
+            // lifetime"): its stream, never the new one's, is ended with
+            // reason `replaced` (issue #118).
+            state.feed.device_sessions_ended(
+                &device.device_id,
+                Some(&token),
+                feed::REASON_REPLACED,
+            );
             let view = SessionView {
                 session_id: session.session_id,
                 device,
@@ -2113,6 +2155,9 @@ async fn post_session(
     let mut registry = registry::lock(&state.registry);
     let (device, session, token) = registry.admit_or_repair(browser, remote_ip, display_name, kind);
     drop(registry);
+    state
+        .feed
+        .device_sessions_ended(&device.device_id, Some(&token), feed::REASON_REPLACED);
 
     let view = SessionView {
         session_id: session.session_id,

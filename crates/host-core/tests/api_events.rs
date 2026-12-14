@@ -812,6 +812,220 @@ async fn events_never_cross_sessions() {
     fixture.host.stop().await;
 }
 
+/// Fetches `/api/events` presenting `token` as the `host_session` cookie on a
+/// bare client (no jar), so a dead Session's cookie is probed independently of
+/// any cookie jar.
+async fn events_with_token(fixture: &Fixture, token: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("{}/api/events", fixture.url()))
+        .header(reqwest::header::COOKIE, format!("host_session={token}"))
+        .send()
+        .await
+        .expect("the bare client reaches the Host")
+}
+
+/// The `device_id` of the Session `client` holds, from `GET /api/session`.
+async fn session_device_id(fixture: &Fixture, client: &reqwest::Client) -> String {
+    let body = client
+        .get(format!("{}/api/session", fixture.url()))
+        .send()
+        .await
+        .expect("GET /api/session reaches the Host")
+        .json::<Value>()
+        .await
+        .expect("the session body is JSON");
+    body["device"]["device_id"]
+        .as_str()
+        .expect("the Session object carries its Device")
+        .to_string()
+}
+
+/// Reads until a `session.ended` frame arrives, asserts its reason, then reads
+/// to EOF — failing unless the stream ends and exactly one `session.ended` was
+/// delivered (docs/host-api.md §8.3: the event once, then the stream closes).
+async fn expect_ended_then_closed(reader: &mut SseReader, reason: &str) {
+    let frame = reader.next_event("session.ended").await;
+    assert_eq!(
+        frame.event.as_deref(),
+        Some("session.ended"),
+        "the stream carries the lifecycle event"
+    );
+    assert_eq!(
+        frame.json()["reason"].as_str(),
+        Some(reason),
+        "the event names the contract's reason"
+    );
+
+    let mut extra = 0;
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = reader.next_frame().await {
+            if frame.event.as_deref() == Some("session.ended") {
+                extra += 1;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the stream should end after session.ended");
+    assert_eq!(extra, 0, "session.ended is delivered exactly once");
+}
+
+/// Reads `reader` for `window`, failing if it ever receives a `session.ended`
+/// or ends: an unrelated Session's stream must survive another Session's end.
+async fn expect_no_session_ended(reader: &mut SseReader, window: Duration) {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match tokio::time::timeout(remaining, reader.next_frame()).await {
+            Ok(Some(frame)) => assert_ne!(
+                frame.event.as_deref(),
+                Some("session.ended"),
+                "an unrelated Session received session.ended: {frame:?}"
+            ),
+            Ok(None) => panic!("an unrelated Session's stream ended"),
+            Err(_) => return,
+        }
+    }
+}
+
+#[tokio::test]
+async fn delete_session_sends_left_then_closes_and_the_cookie_is_dead() {
+    let mut fixture = Fixture::start().await;
+
+    let mut reader = SseReader::open(fixture.host.client(), &fixture.url()).await;
+    let _retry = reader.expect_frame().await;
+    let _snapshot = reader.expect_frame().await;
+
+    let response = fixture
+        .host
+        .client()
+        .delete(format!("{}/api/session", fixture.url()))
+        .send()
+        .await
+        .expect("DELETE /api/session reaches the Host");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "ending the Session is 204"
+    );
+
+    expect_ended_then_closed(&mut reader, "left").await;
+
+    // After the end, the now-dead cookie is 401 `session_required`.
+    let response = events_with_token(&fixture, &fixture.session_cookie).await;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a dead cookie cannot open the feed"
+    );
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some("session_required"),
+        "the body carries the contract's error code"
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn revoking_the_devices_control_face_sends_revoked_and_closes() {
+    let mut fixture = Fixture::start().await;
+    let device_id = session_device_id(&fixture, fixture.host.client()).await;
+
+    let mut reader = SseReader::open(fixture.host.client(), &fixture.url()).await;
+    let _retry = reader.expect_frame().await;
+    let _snapshot = reader.expect_frame().await;
+
+    fixture
+        .host
+        .revoke_device(&device_id)
+        .expect("revoking a connected Device succeeds");
+
+    expect_ended_then_closed(&mut reader, "revoked").await;
+
+    let response = events_with_token(&fixture, &fixture.session_cookie).await;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a revoked Session's cookie cannot open the feed"
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn a_repair_sends_replaced_only_to_the_replaced_sessions_stream() {
+    let mut fixture = Fixture::start().await;
+    // A short keepalive keeps the "no event" reads bounded.
+    fixture.host.set_feed_timings(250, 50);
+    let _second_cookie = pair_second(&fixture).await;
+
+    let mut replaced = SseReader::open(fixture.host.client(), &fixture.url()).await;
+    let _retry = replaced.expect_frame().await;
+    let _snapshot = replaced.expect_frame().await;
+    let mut other = SseReader::open(fixture.host.second_client(), &fixture.url()).await;
+    let _retry = other.expect_frame().await;
+    let _snapshot = other.expect_frame().await;
+
+    // The same browser and address re-pairs: the old Session is replaced.
+    let response = fixture
+        .host
+        .client()
+        .post(format!("{}/api/pair", fixture.url()))
+        .json(&serde_json::json!({ "client": "web" }))
+        .send()
+        .await
+        .expect("the re-pair reaches the Host");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::OK,
+        "the re-pair is admitted"
+    );
+
+    expect_ended_then_closed(&mut replaced, "replaced").await;
+
+    // The new Session's stream opens fresh and is not the ended one.
+    let mut fresh = SseReader::open(fixture.host.client(), &fixture.url()).await;
+    let _retry = fresh.expect_frame().await;
+    let _snapshot = fresh.expect_frame().await;
+
+    // Revoking the second Device ends only that Session's stream.
+    let second_device_id = session_device_id(&fixture, fixture.host.second_client()).await;
+    fixture
+        .host
+        .revoke_device(&second_device_id)
+        .expect("revoking the second Device succeeds");
+    expect_ended_then_closed(&mut other, "revoked").await;
+
+    expect_no_session_ended(&mut fresh, Duration::from_millis(400)).await;
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn stop_sends_host_stopped_to_every_stream_before_it_closes() {
+    let mut fixture = Fixture::start().await;
+    fixture.host.set_feed_timings(250, 50);
+    let _second_cookie = pair_second(&fixture).await;
+
+    let mut first = SseReader::open(fixture.host.client(), &fixture.url()).await;
+    let _retry = first.expect_frame().await;
+    let _snapshot = first.expect_frame().await;
+    let mut second = SseReader::open(fixture.host.second_client(), &fixture.url()).await;
+    let _retry = second.expect_frame().await;
+    let _snapshot = second.expect_frame().await;
+
+    // Stop flushes `host_stopped` to every open stream, then closes them; the
+    // event is observed before the connection closes.
+    fixture.host.stop().await;
+
+    expect_ended_then_closed(&mut first, "host_stopped").await;
+    expect_ended_then_closed(&mut second, "host_stopped").await;
+}
+
 /// Polls the control face until the single Transfer row reaches `state`.
 async fn wait_for_state(fixture: &Fixture, state: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);

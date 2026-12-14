@@ -185,6 +185,9 @@ impl Pairing {
     /// minted by the poll, never here. An unknown or already-resolved id is an
     /// error. The three maps are separate borrows so the caller's `Pairing` is
     /// not held across the Device/Session mutation.
+    ///
+    /// Returns the admitted Device id and its Session token, so the caller can
+    /// end the Device's replaced Session's stream (issue #118).
     pub(crate) fn approve(
         &mut self,
         id: &str,
@@ -192,7 +195,7 @@ impl Pairing {
         devices: &mut HashMap<String, Device>,
         sessions: &mut HashMap<String, Session>,
         companion: &mut CompanionDeviceStore,
-    ) -> Result<(), PairingActionError> {
+    ) -> Result<(String, String), PairingActionError> {
         self.sweep(now_ms);
         let index = self
             .requests
@@ -245,11 +248,12 @@ impl Pairing {
 
         let request = &mut self.requests[index];
         request.state = PairingState::Approved;
+        let device_id = device.device_id.clone();
         request.device = Some(device);
-        request.session_token = Some(token);
+        request.session_token = Some(token.clone());
         request.cookie_delivered = false;
         request.token_delivered = false;
-        Ok(())
+        Ok((device_id, token))
     }
 
     /// Denies a pending request (issue #78): the client's poll returns denied
