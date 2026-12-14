@@ -35,6 +35,7 @@ use crate::{
     machine_name, ConnectedDevice, DeviceActionError, HttpRouter, PairingActionError,
     PeerAddressSource, PendingPairingRequest, TransferRecord, PROTOCOL_VERSION,
 };
+use registry::ClientKind;
 
 /// The registry shared by the network and control faces under a lock.
 pub(crate) type SharedRegistry = Arc<Mutex<registry::Registry>>;
@@ -397,10 +398,9 @@ async fn pair(
         Ok(request) => request,
         Err(_) => return invalid_request("The body must be a JSON pair request."),
     };
-    let kind = match request.client.as_str() {
-        "web" => "web",
-        "companion" => "companion",
-        _ => return invalid_request("The client must be \"web\" or \"companion\"."),
+    let kind = match ClientKind::try_from(request.client.as_str()) {
+        Ok(kind) => kind,
+        Err(_) => return invalid_request("The client must be \"web\" or \"companion\"."),
     };
     // The §2 gate runs before any credential check or Pairing state, so a
     // wrong version never counts as a failed credential (issue #91).
@@ -512,7 +512,7 @@ async fn pair(
             // App request carries its reported identity so the approval
             // reuses a known Device's record as §4.2 does; a Web Client
             // request needs none.
-            identity: if kind == "companion" {
+            identity: if kind == ClientKind::Companion {
                 companion_identity(&request, user_agent, &remote_ip)
             } else {
                 String::new()
@@ -541,7 +541,7 @@ async fn pair(
     // token is returned exactly once, only its hash is stored, and the store
     // save must succeed BEFORE the token leaves the Host — a failed write
     // answers 500 `server_error` and admits nothing.
-    if kind == "companion" {
+    if kind == ClientKind::Companion {
         let identity = companion_identity(&request, user_agent, &remote_ip);
         let known = companion_devices::lock(&state.companion_devices).find(&identity);
         let (device, device_token, session_token) = match known {
@@ -651,7 +651,7 @@ async fn poll_pair(
                 .device
                 .clone()
                 .expect("an approved request carries its Device");
-            let is_companion = device.kind == "companion";
+            let is_companion = device.kind == ClientKind::Companion;
             let minted = request.token_delivered;
             if request.cookie_delivered {
                 drop(registry);
@@ -735,13 +735,13 @@ async fn poll_pair(
 /// or the browser family and remote address for a Web Client
 /// (docs/host-api.md §3, "Pairing").
 fn derive_display_name(
-    kind: &str,
+    kind: ClientKind,
     request: &PairRequest,
     user_agent: &str,
     remote_ip: &str,
 ) -> String {
     match kind {
-        "companion" => request
+        ClientKind::Companion => request
             .device_name
             .as_deref()
             .or(request.model.as_deref())
@@ -749,7 +749,7 @@ fn derive_display_name(
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| user_agent::display_name(user_agent, remote_ip)),
-        _ => user_agent::display_name(user_agent, remote_ip),
+        ClientKind::Web => user_agent::display_name(user_agent, remote_ip),
     }
 }
 
@@ -790,8 +790,8 @@ fn kept_display_name(
 ///
 /// Runs before any credential check, so a wrong version never counts as a
 /// failed credential (docs/host-api.md §2, §3).
-fn gate_protocol_version(kind: &str, protocol_version: Option<u32>) -> Result<(), Response> {
-    if kind != "companion" {
+fn gate_protocol_version(kind: ClientKind, protocol_version: Option<u32>) -> Result<(), Response> {
+    if kind != ClientKind::Companion {
         return Ok(());
     }
     match protocol_version {
@@ -834,7 +834,7 @@ fn incompatible_protocol(sent: u32) -> Response {
 struct SessionView {
     session_id: String,
     device: registry::Device,
-    kind: &'static str,
+    kind: ClientKind,
     host_protocol_version: u32,
 }
 
@@ -1571,10 +1571,9 @@ async fn post_session(
         Ok(request) => request,
         Err(_) => return invalid_request("The body must be a JSON session request."),
     };
-    let kind = match request.client.as_str() {
-        "web" => "web",
-        "companion" => "companion",
-        _ => return invalid_request("The client must be \"web\" or \"companion\"."),
+    let kind = match ClientKind::try_from(request.client.as_str()) {
+        Ok(kind) => kind,
+        Err(_) => return invalid_request("The client must be \"web\" or \"companion\"."),
     };
     // The §2 gate runs before any credential check — including the rate
     // limit — so a wrong version never counts as a failed credential
@@ -1606,7 +1605,7 @@ async fn post_session(
     // no slow hashing, and an unknown or revoked token is 401
     // `invalid_credential`, never a server error. A presented token bypasses
     // the password branch entirely; no token keeps today's behavior below.
-    if kind == "companion" {
+    if kind == ClientKind::Companion {
         let presented_token = request.device_token.as_deref().map(str::trim);
         if let Some(presented) = presented_token.filter(|token| !token.is_empty()) {
             let hash = companion_devices::token_hash(presented);

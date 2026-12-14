@@ -23,17 +23,70 @@ use crate::{
     PendingPairingRequest, TransferRecord,
 };
 
+/// The two clients that can hold a Session (CONTEXT.md): the Web Client, the
+/// page a Device opens in its browser, and the Companion App, the Android app
+/// running on the Device.
+///
+/// A `Device`, a `Session` and the held `PairingRequest` carry this instead of
+/// a bare string (issue #97), so the kind is compared as a type; only
+/// [`ClientKind::as_str`] knows the wire spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientKind {
+    /// The Web Client: a page in a Device's browser, with no Device Storage.
+    Web,
+    /// The Companion App: the Android app, whose Device Storage the Host may
+    /// browse.
+    Companion,
+}
+
+impl ClientKind {
+    /// The contract's spelling for this kind, `"web"` or `"companion"`
+    /// (docs/host-api.md §4.2, §4.5). This is the single wire-spelling site:
+    /// serialization derives from it, and [`ClientKind::try_from`] reads it
+    /// back.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Companion => "companion",
+        }
+    }
+}
+
+impl TryFrom<&str> for ClientKind {
+    type Error = ();
+
+    /// The inverse of [`ClientKind::as_str`]: parses a client's `client` field
+    /// and rejects anything but the two kinds, which the network face answers
+    /// as an invalid request (issue #97).
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        if value == Self::Web.as_str() {
+            Ok(Self::Web)
+        } else if value == Self::Companion.as_str() {
+            Ok(Self::Companion)
+        } else {
+            Err(())
+        }
+    }
+}
+
+impl Serialize for ClientKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// A Device known to the Host for this run.
 ///
-/// `kind` is `"web"` or `"companion"`. A Web Client Device is identified for
-/// re-pairing by its browser family plus remote IP (issue #79); `browser` and
-/// `remote_addr` are not serialized — the contract's Device object carries
-/// only `device_id`, `display_name` and `kind` (docs/host-api.md §4).
+/// `kind` names the client: the Web Client or the Companion App. A Web Client
+/// Device is identified for re-pairing by its browser family plus remote IP
+/// (issue #79); `browser` and `remote_addr` are not serialized — the
+/// contract's Device object carries only `device_id`, `display_name` and
+/// `kind` (docs/host-api.md §4).
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct Device {
     pub(crate) device_id: String,
     pub(crate) display_name: String,
-    pub(crate) kind: &'static str,
+    pub(crate) kind: ClientKind,
     /// The browser family, so a later pair from the same browser and remote IP
     /// reuses this record (re-pair identity, issue #79).
     #[serde(skip)]
@@ -49,7 +102,7 @@ pub(crate) struct Device {
 pub(crate) struct Session {
     pub(crate) session_id: String,
     pub(crate) device_id: String,
-    pub(crate) kind: &'static str,
+    pub(crate) kind: ClientKind,
 }
 
 /// The state of a held Pairing request (issue #78).
@@ -83,8 +136,8 @@ pub(crate) struct PairingRequest {
     pub(crate) remote_ip: String,
     /// The display name derived for the Device-to-be.
     pub(crate) display_name: String,
-    /// `"web"` or `"companion"`, carried to the Device creation on approval.
-    pub(crate) kind: &'static str,
+    /// The client kind, carried to the Device creation on approval.
+    pub(crate) kind: ClientKind,
     /// The reported identity the request will admit (issue #93): for a
     /// Companion App request, `device_name` else `model`, the same string the
     /// store keys its records on, so the approval can reuse a known Device's
@@ -427,13 +480,13 @@ impl Registry {
         browser: String,
         remote_ip: String,
         display_name: String,
-        kind: &'static str,
+        kind: ClientKind,
     ) -> (Device, Session, String) {
-        let existing = if kind == "web" {
+        let existing = if kind == ClientKind::Web {
             self.devices
                 .values()
                 .find(|device| {
-                    device.kind == "web"
+                    device.kind == ClientKind::Web
                         && device.browser == browser
                         && device.remote_addr == remote_ip
                 })
@@ -496,7 +549,7 @@ impl Registry {
         let session = Session {
             session_id: super::mint_id("ses_", 8),
             device_id: device.device_id.clone(),
-            kind: "companion",
+            kind: ClientKind::Companion,
         };
         let token = super::mint_id("", 32);
         self.sessions.insert(token.clone(), session.clone());
@@ -521,7 +574,7 @@ impl Registry {
             Device {
                 device_id: device_id.to_string(),
                 display_name,
-                kind: "companion",
+                kind: ClientKind::Companion,
                 browser: String::new(),
                 remote_addr: String::new(),
             },
@@ -550,7 +603,7 @@ impl Registry {
         let device = Device {
             device_id: device_id.to_string(),
             display_name,
-            kind: "companion",
+            kind: ClientKind::Companion,
             browser,
             remote_addr: remote_ip,
         };
@@ -572,7 +625,7 @@ impl Registry {
                     .map(|device| ConnectedDevice {
                         device_id: device.device_id.clone(),
                         display_name: device.display_name.clone(),
-                        kind: device.kind.to_string(),
+                        kind: device.kind.as_str().to_string(),
                         remote_addr: device.remote_addr.clone(),
                     })
             })
@@ -843,7 +896,7 @@ impl Registry {
         // not (issue #93): the approved poll mints it, shows it, and only
         // then persists its hash. Nothing about the token is stored before
         // the app has been shown it.
-        let (device, _session, token) = if kind == "companion" {
+        let (device, _session, token) = if kind == ClientKind::Companion {
             // A known Companion Device re-pairs into its store record — its
             // `device_id`, and the display name as the Host user's rename
             // left it (§4.2); its poll mints no token. An unknown identity
@@ -939,4 +992,17 @@ pub(crate) fn lock(state: &super::SharedRegistry) -> MutexGuard<'_, Registry> {
     state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClientKind;
+
+    #[test]
+    fn client_kind_round_trips_and_rejects_unknown() {
+        for kind in [ClientKind::Web, ClientKind::Companion] {
+            assert_eq!(ClientKind::try_from(kind.as_str()), Ok(kind));
+        }
+        assert!(ClientKind::try_from("browser").is_err());
+    }
 }
