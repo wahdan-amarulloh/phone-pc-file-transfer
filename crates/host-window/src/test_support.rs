@@ -1,7 +1,8 @@
 //! The shared GPUI test harness for the Host window (issue #107).
 //!
-//! TestShell and the helpers around it live here so a screen module can
-//! test itself without reaching into mod tests in lib.rs.
+//! TestShell and the helpers around it live here so more than one module can
+//! test itself without reaching into another module's `#[cfg(test)] mod tests`:
+//! the screens have their own, and the window-level ones are in `shell.rs`.
 
 use super::*;
 use crate::screens::password::PASSWORD_SET_PILL;

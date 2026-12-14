@@ -48,11 +48,10 @@ pub(crate) const SECURITY_SUMMARY_OFF: &str = "No password · Approval off";
 /// The first-Start explanation of the Windows Firewall prompt (issue #40): the
 /// user should allow access on Private networks, or a phone on the LAN cannot
 /// reach the Host (docs/roadmap.md, manual checklist).
-pub(crate) const FIREWALL_EXPLANATION: &str = "Windows may ask to allow the Host through the firewall. Allow access on Private networks so your phone can reach it.";
+const FIREWALL_EXPLANATION: &str = "Windows may ask to allow the Host through the firewall. Allow access on Private networks so your phone can reach it.";
 
 /// The plain-HTTP notice pinned to the sidebar bottom (ADR 0001).
-pub(crate) const PLAIN_HTTP_NOTICE: &str =
-    "Plain HTTP in v1. Traffic on this network is not encrypted.";
+const PLAIN_HTTP_NOTICE: &str = "Plain HTTP in v1. Traffic on this network is not encrypted.";
 
 /// The window width, in pixels (docs/design/README.md).
 pub const WINDOW_WIDTH: f32 = 1440.;
@@ -127,7 +126,7 @@ fn display_url(bound: &BoundAddr) -> String {
 pub struct Shell {
     pub(crate) host: SharedHost,
     pub(crate) server: ServerState,
-    pub(crate) screen: Screen,
+    screen: Screen,
     /// The Connection screen's own state (issue #103): the adapter menu, the
     /// port draft and its error, and the QR the card last drew.
     pub(crate) connection: screens::connection::ConnectionScreen,
@@ -135,10 +134,10 @@ pub struct Shell {
     /// Start, a Stop, a new selection, the adapter menu opening) and cleared
     /// by the observation loop, which then re-reads them on its next round
     /// instead of waiting out [`ADAPTER_OBSERVATION_ROUNDS`] (issue #102).
-    pub(crate) adapter_refresh_requested: Arc<AtomicBool>,
+    adapter_refresh_requested: Arc<AtomicBool>,
     /// Whether to show the first-Start Windows Firewall explanation, set on the
     /// first successful Start while the persisted flag was unseen (issue #40).
-    pub(crate) firewall_tip_visible: bool,
+    firewall_tip_visible: bool,
     /// The control-face state the whole window renders from, filled by the
     /// observation poll (issues #84, #102): the Approval state, the pending
     /// Pairing requests, the Shared Folders, the Receive Folder, the Transfer
@@ -694,11 +693,7 @@ pub fn run() {
 }
 
 /// Registers the quit handler that stops the Host before the process exits.
-pub(crate) fn stop_host_on_quit(
-    cx: &mut App,
-    runtime: Arc<tokio::runtime::Runtime>,
-    host: SharedHost,
-) {
+fn stop_host_on_quit(cx: &mut App, runtime: Arc<tokio::runtime::Runtime>, host: SharedHost) {
     // Detached: the observer lives until the App itself is torn down at quit.
     cx.on_app_quit(move |_| {
         let runtime = Arc::clone(&runtime);
