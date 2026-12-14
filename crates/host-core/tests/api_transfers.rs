@@ -689,3 +689,393 @@ async fn a_get_without_a_live_session_starts_no_transfer() {
 
     fixture.host.stop().await;
 }
+
+/// The eleven fields of the §8.1 Transfer object, the exact set a listing item
+/// carries: `final_folder` belongs to the receive responses, never this route.
+const TRANSFER_FIELDS: [&str; 11] = [
+    "transfer_id",
+    "direction",
+    "name",
+    "final_name",
+    "size",
+    "bytes",
+    "state",
+    "reason",
+    "device_id",
+    "folder_transfer_id",
+    "created_ms",
+];
+
+/// `GET /api/transfers` through `client`, returning the status, its
+/// `Cache-Control` value and the JSON body.
+async fn get_transfers(
+    fixture: &Fixture,
+    client: &reqwest::Client,
+) -> (reqwest::StatusCode, Option<String>, Value) {
+    let response = client
+        .get(format!("{}/api/transfers", fixture.host.url()))
+        .send()
+        .await
+        .expect("GET /api/transfers reaches the Host");
+    let status = response.status();
+    let cache = response
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let body = response
+        .json::<Value>()
+        .await
+        .expect("the transfers listing body is JSON");
+    (status, cache, body)
+}
+
+/// Asserts one listing item carries exactly the §8.1 fields and no
+/// `final_folder` (docs/host-api.md §8.1, §8.2).
+fn assert_transfer_object(item: &Value) {
+    let object = item
+        .as_object()
+        .expect("each listing item is a JSON object");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut expected = TRANSFER_FIELDS;
+    expected.sort_unstable();
+    assert_eq!(
+        keys, expected,
+        "the item carries exactly the §8.1 fields, with no final_folder"
+    );
+}
+
+/// The `transfers` array of a listing body.
+fn transfers_array(body: &Value) -> &[Value] {
+    body["transfers"]
+        .as_array()
+        .expect("the listing body carries a transfers array")
+        .as_slice()
+}
+
+#[tokio::test]
+async fn a_transfer_listing_requires_a_live_session_and_is_empty_when_idle() {
+    let mut fixture = Fixture::start().await;
+
+    // The second client never paired, so it presents no Session cookie: the
+    // route is 401 `session_required` (docs/host-api.md §4, §8.2).
+    let (status, _, body) = get_transfers(&fixture, fixture.host.second_client()).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a listing without a live Session is 401"
+    );
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some("session_required"),
+        "the body carries the contract's error code"
+    );
+
+    // A live Session with no Transfers gets an empty array, `no-store`.
+    let (status, cache, body) = get_transfers(&fixture, fixture.host.client()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "a live Session is 200");
+    assert_eq!(
+        cache.as_deref(),
+        Some("no-store"),
+        "the listing is never cached"
+    );
+    assert!(
+        transfers_array(&body).is_empty(),
+        "nothing has moved yet, got: {body}"
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn a_running_download_is_listed_for_its_session() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+    let device_id = fixture.paired_device_id();
+
+    // Pause mid-body so the Host is still writing: the row is `running`.
+    let mut response = fixture.raw_get("big.bin", None).await;
+    assert_eq!(response.status, 200, "a full download is 200");
+    let mut read_so_far = vec![0u8; PARTIAL_READ];
+    response
+        .stream
+        .read_exact(&mut read_so_far)
+        .await
+        .expect("the body starts");
+
+    let (status, cache, body) = get_transfers(&fixture, fixture.host.client()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "a live Session is 200");
+    assert_eq!(
+        cache.as_deref(),
+        Some("no-store"),
+        "the listing is never cached"
+    );
+    let transfers = transfers_array(&body);
+    assert_eq!(
+        transfers.len(),
+        1,
+        "the running download is the one Transfer, got: {body}"
+    );
+    let item = &transfers[0];
+    assert_transfer_object(item);
+    assert_eq!(
+        item["direction"].as_str(),
+        Some("host_to_device"),
+        "the download direction"
+    );
+    assert_eq!(item["name"].as_str(), Some("big.bin"), "the file's name");
+    assert_eq!(
+        item["final_name"].as_str(),
+        Some("big.bin"),
+        "the finished file keeps the name"
+    );
+    assert_eq!(
+        item["size"].as_u64(),
+        Some(DOWNLOAD_SIZE as u64),
+        "the Transfer knows the size"
+    );
+    let bytes = item["bytes"]
+        .as_u64()
+        .expect("a Transfer item carries its byte count");
+    assert!(
+        bytes >= PARTIAL_READ as u64 && bytes < DOWNLOAD_SIZE as u64,
+        "bytes report what the Host has written so far, got {bytes}"
+    );
+    assert_eq!(
+        item["state"].as_str(),
+        Some("running"),
+        "the response is still being written"
+    );
+    assert!(item["reason"].is_null(), "a running Transfer has no reason");
+    assert_eq!(
+        item["device_id"].as_str(),
+        Some(device_id.as_str()),
+        "the Transfer belongs to the live Session's Device"
+    );
+    assert!(
+        item["folder_transfer_id"].is_null(),
+        "a single-file Transfer carries no folder_transfer_id"
+    );
+    let control = only_transfer(&fixture);
+    assert_eq!(
+        item["transfer_id"].as_str(),
+        Some(control.transfer_id.as_str()),
+        "the listing names the row the control face holds"
+    );
+    assert_eq!(
+        item["created_ms"].as_u64(),
+        Some(control.created_ms),
+        "the listing reports the row's creation time"
+    );
+
+    drop(response.stream);
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn a_paused_download_is_listed_with_device_offline() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+
+    // Read part of the body, then drop the connection: the Host pauses the row.
+    let mut response = fixture.raw_get("big.bin", None).await;
+    assert_eq!(response.status, 200, "a full download is 200");
+    let mut read_so_far = vec![0u8; PARTIAL_READ];
+    response
+        .stream
+        .read_exact(&mut read_so_far)
+        .await
+        .expect("the body starts");
+    drop(response.stream);
+    wait_for_transfer(
+        &fixture,
+        |transfer| transfer.state == "paused",
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+
+    let (status, _, body) = get_transfers(&fixture, fixture.host.client()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "a live Session is 200");
+    let transfers = transfers_array(&body);
+    assert_eq!(
+        transfers.len(),
+        1,
+        "a paused Transfer stays listed, got: {body}"
+    );
+    let item = &transfers[0];
+    assert_transfer_object(item);
+    assert_eq!(
+        item["state"].as_str(),
+        Some("paused"),
+        "the dropped connection paused the row"
+    );
+    assert_eq!(
+        item["reason"].as_str(),
+        Some("device_offline"),
+        "the paused reason is the dropped Device"
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn a_source_change_failure_is_listed_with_source_changed() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+
+    // Start the download, then rewrite the source mid-response so the Host
+    // fails the row with `source_changed` (issue #88, docs/host-api.md §5.3).
+    let mut response = fixture.raw_get("big.bin", None).await;
+    assert_eq!(response.status, 200, "a full download is 200");
+    let mut read_so_far = vec![0u8; PARTIAL_READ];
+    response
+        .stream
+        .read_exact(&mut read_so_far)
+        .await
+        .expect("the body starts");
+    fixture.write("big.bin", &vec![b'y'; DOWNLOAD_SIZE / 4]);
+    let mut received = 0u64;
+    let mut chunk = vec![0u8; PARTIAL_READ];
+    while received < response.content_length {
+        match response.stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => received += n as u64,
+        }
+    }
+    wait_for_transfer(
+        &fixture,
+        |transfer| transfer.state == "failed",
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+
+    let (status, _, body) = get_transfers(&fixture, fixture.host.client()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "a live Session is 200");
+    let transfers = transfers_array(&body);
+    assert_eq!(
+        transfers.len(),
+        1,
+        "a failed Transfer stays listed, got: {body}"
+    );
+    let item = &transfers[0];
+    assert_transfer_object(item);
+    assert_eq!(
+        item["state"].as_str(),
+        Some("failed"),
+        "the source change failed the row"
+    );
+    assert_eq!(
+        item["reason"].as_str(),
+        Some("source_changed"),
+        "the failed reason is the changed source"
+    );
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn a_completed_download_leaves_the_listing_but_stays_on_the_control_face() {
+    let mut fixture = Fixture::start().await;
+    let contents = vec![b'x'; DOWNLOAD_SIZE];
+    fixture.write("big.bin", &contents);
+
+    // Finish a whole download: the row is `done`.
+    let mut response = fixture.raw_get("big.bin", None).await;
+    assert_eq!(response.status, 200, "a full download is 200");
+    let mut body = Vec::new();
+    response
+        .stream
+        .read_to_end(&mut body)
+        .await
+        .expect("the whole body arrives");
+    assert_eq!(body.len(), DOWNLOAD_SIZE, "the whole file is served");
+    let control = only_transfer(&fixture);
+    assert_eq!(control.state, "done", "the last byte was written");
+
+    // `done` is terminal and leaves the HTTP list (docs/host-api.md §8.1).
+    let (status, cache, body) = get_transfers(&fixture, fixture.host.client()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "a live Session is 200");
+    assert_eq!(
+        cache.as_deref(),
+        Some("no-store"),
+        "the listing is never cached"
+    );
+    assert!(
+        transfers_array(&body).is_empty(),
+        "a done Transfer leaves the listing, got: {body}"
+    );
+
+    // The control face still reports the row: an existing #88 behavior the
+    // window and later feed slices rely on.
+    let rows = fixture.host.transfers();
+    assert_eq!(rows.len(), 1, "the registry keeps the done row: {rows:?}");
+    assert_eq!(rows[0].state, "done", "the kept row is done");
+
+    fixture.host.stop().await;
+}
+
+#[tokio::test]
+async fn a_transfer_is_only_visible_to_its_own_devices_session() {
+    let mut fixture = Fixture::start().await;
+    fixture.write("big.bin", &vec![b'x'; DOWNLOAD_SIZE]);
+    let first_device_id = fixture.paired_device_id();
+
+    // A second, distinct Web Client pairs, so it holds its own Session and
+    // Device (distinct User-Agent, docs/spec.md "Device names").
+    let paired = fixture
+        .host
+        .second_client()
+        .post(format!("{}/api/pair", fixture.host.url()))
+        .json(&serde_json::json!({ "client": "web" }))
+        .send()
+        .await
+        .expect("POST /api/pair reaches the Host");
+    assert_eq!(
+        paired.status(),
+        reqwest::StatusCode::OK,
+        "the second client pairs"
+    );
+
+    // A paused Transfer belongs to the first client's Device.
+    let mut response = fixture.raw_get("big.bin", None).await;
+    assert_eq!(response.status, 200, "a full download is 200");
+    let mut read_so_far = vec![0u8; PARTIAL_READ];
+    response
+        .stream
+        .read_exact(&mut read_so_far)
+        .await
+        .expect("the body starts");
+    drop(response.stream);
+    wait_for_transfer(
+        &fixture,
+        |transfer| transfer.state == "paused",
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+
+    // The owning Session sees it.
+    let (status, _, body) = get_transfers(&fixture, fixture.host.client()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "a live Session is 200");
+    let transfers = transfers_array(&body);
+    assert_eq!(
+        transfers.len(),
+        1,
+        "the owning Session sees its Transfer, got: {body}"
+    );
+    assert_eq!(
+        transfers[0]["device_id"].as_str(),
+        Some(first_device_id.as_str()),
+        "it belongs to the first Device"
+    );
+
+    // The other Device's Session never sees another Device's Transfer.
+    let (status, _, body) = get_transfers(&fixture, fixture.host.second_client()).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "a live Session is 200");
+    assert!(
+        transfers_array(&body).is_empty(),
+        "another Device's Transfer must not be visible, got: {body}"
+    );
+
+    fixture.host.stop().await;
+}

@@ -310,6 +310,7 @@ pub(crate) fn router(
             get(session).post(post_session).delete(delete_session),
         )
         .route("/api/roots", get(roots))
+        .route("/api/transfers", get(transfers_listing))
         .route("/api/list/{root_id}", get(list))
         .route("/api/files/{root_id}", get(files))
         .route("/api/files/{root_id}/{*path}", get(files))
@@ -807,6 +808,70 @@ async fn delete_session(State(state): State<NetworkState>, headers: HeaderMap) -
         .header(header::SET_COOKIE, cookies::clear_cookie())
         .body(Body::empty())
         .expect("a static header set builds")
+}
+
+/// One item in the `GET /api/transfers` response (docs/host-api.md §8.1):
+/// exactly the §8.1 Transfer object, with no `final_folder` (that field belongs
+/// to the receive responses, not this route). Built from [`TransferRecord`].
+#[derive(Serialize)]
+struct TransferView {
+    transfer_id: String,
+    direction: &'static str,
+    name: String,
+    final_name: String,
+    size: u64,
+    bytes: u64,
+    state: &'static str,
+    reason: Option<&'static str>,
+    device_id: String,
+    folder_transfer_id: Option<String>,
+    created_ms: u64,
+}
+
+impl TransferView {
+    fn from_record(record: TransferRecord) -> Self {
+        Self {
+            transfer_id: record.transfer_id,
+            direction: record.direction,
+            name: record.name,
+            final_name: record.final_name,
+            size: record.size,
+            bytes: record.bytes,
+            state: record.state,
+            reason: record.reason,
+            device_id: record.device_id,
+            folder_transfer_id: record.folder_transfer_id,
+            created_ms: record.created_ms,
+        }
+    }
+}
+
+/// The `GET /api/transfers` response body (docs/host-api.md §8.2).
+#[derive(Serialize)]
+struct TransfersView {
+    transfers: Vec<TransferView>,
+}
+
+/// Serves `GET /api/transfers` (docs/host-api.md §8.2, issue #116): the live
+/// Session's current Transfers, in creation order. A live Session is required,
+/// using the same cookie and registry Session lookup as the other
+/// authenticated routes; without one the route answers 401 `session_required`.
+///
+/// Only Transfers whose `device_id` is the Session's Device are visible. `done`
+/// is terminal and leaves the listing (§8.1), so it is pruned here while the
+/// registry keeps the row for the control face and the later feed slice;
+/// `failed` stays listed. The response carries `Cache-Control: no-store`.
+async fn transfers_listing(State(state): State<NetworkState>, headers: HeaderMap) -> Response {
+    let Some(device_id) = live_device_id(&state.registry, &headers) else {
+        return session_required();
+    };
+    let transfers = registry::lock(&state.registry)
+        .transfer_records()
+        .into_iter()
+        .filter(|record| record.device_id == device_id && record.state != "done")
+        .map(TransferView::from_record)
+        .collect();
+    json(StatusCode::OK, &TransfersView { transfers })
 }
 
 /// One root in the `GET /api/roots` response (docs/host-api.md §5.1): the
