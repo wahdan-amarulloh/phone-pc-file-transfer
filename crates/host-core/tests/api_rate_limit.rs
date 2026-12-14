@@ -24,9 +24,15 @@ const MAX_FAILURES: u32 = 5;
 /// The failure-counting window, short for tests but far longer than any one
 /// test's run so no failure is pruned mid-test.
 const WINDOW_MS: u64 = 10_000;
-/// The block duration, short for tests so the expiry test does not wait a
-/// minute.
-const BLOCK_MS: u64 = 500;
+/// The block duration for every test that asserts "still blocked": 60 s, far
+/// longer than any plausible scheduling gap between the requests such a test
+/// makes, so the block cannot expire mid-test. Not merely "short for tests" —
+/// the window must dwarf the machine's jitter (issue #111).
+const BLOCK_MS: u64 = 60_000;
+/// The block duration for the expiry test alone, which genuinely needs a
+/// window it can outlast quickly; it must not share a constant sized for a
+/// "still blocked" assertion (issue #111).
+const EXPIRY_BLOCK_MS: u64 = 300;
 
 /// A `PeerAddressSource` that gives the harness's two cookie-jar clients
 /// distinct source addresses by their distinct User-Agents. Both reach the Host
@@ -162,7 +168,7 @@ async fn a_block_expires_and_the_correct_password_signs_in() {
     host.start().await;
     host.set_password(PASSWORD)
         .expect("setting the password should persist");
-    host.set_rate_limit(MAX_FAILURES, WINDOW_MS, BLOCK_MS);
+    host.set_rate_limit(MAX_FAILURES, WINDOW_MS, EXPIRY_BLOCK_MS);
 
     for _ in 0..MAX_FAILURES {
         let response = sign_in(
@@ -182,7 +188,7 @@ async fn a_block_expires_and_the_correct_password_signs_in() {
     assert_rate_limited(response).await;
 
     // Wait past the shortened block, then the correct password signs in.
-    tokio::time::sleep(std::time::Duration::from_millis(BLOCK_MS + 300)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(EXPIRY_BLOCK_MS + 300)).await;
 
     let response = sign_in(
         &host,
