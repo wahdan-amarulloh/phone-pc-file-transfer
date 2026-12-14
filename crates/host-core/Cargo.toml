@@ -52,7 +52,7 @@ mime_guess = "=2.0.5"
 # not window-toolkit dependencies; the guardrail test (tests/guardrail.rs)
 # checks only the [dependencies] section above.
 [dev-dependencies]
-reqwest = { version = "=0.12.24", default-features = false, features = ["cookies", "json"] }
+reqwest = { version = "=0.12.24", default-features = false, features = ["cookies", "json", "stream"] }
 tempfile = "=3.27.0"
 # The settings tests spell their expected canonical paths the same way the Host
 # stores them (tests/settings.rs, issue #50).

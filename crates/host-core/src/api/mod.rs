@@ -7,6 +7,7 @@
 //! and the held Pairing requests.
 
 pub(crate) mod admission;
+pub(crate) mod feed;
 pub(crate) mod pairing;
 pub(crate) mod receive;
 pub(crate) mod registry;
@@ -64,11 +65,28 @@ pub(crate) struct NetworkState {
     /// holds this across its disk work. It is per run; a restart has no
     /// concurrent opens to lose.
     receive_lock: Arc<Mutex<()>>,
+    /// The Progress Feed hub shared with the streaming download bodies (issue
+    /// #117): the routes register one subscriber per Session and the bodies
+    /// publish byte ticks and state changes.
+    feed: feed::SharedFeed,
 }
 
 /// Creates the empty registry a Host holds from construction to drop.
 pub(crate) fn new_registry() -> SharedRegistry {
     Arc::new(Mutex::new(registry::Registry::new()))
+}
+
+/// Creates the Progress Feed hub a Host holds from construction to drop (issue
+/// #117).
+pub(crate) fn new_feed() -> feed::SharedFeed {
+    feed::new_feed()
+}
+
+/// Sets the feed's test-only coalescing and keepalive timings (issue #117). The
+/// defaults are the contract's 250 ms / 15 s; the control face shortens them so
+/// a seam-1 test observes byte ticks and keepalives quickly.
+pub(crate) fn set_feed_timings(feed: &feed::SharedFeed, progress_ms: u64, keepalive_ms: u64) {
+    feed.set_timings(progress_ms, keepalive_ms);
 }
 
 /// Whether a new Device needs Approval when no password is set (issue #77).
@@ -293,12 +311,14 @@ pub(crate) fn router(
     registry: SharedRegistry,
     companion_devices: SharedCompanionDevices,
     peer_address: Arc<dyn PeerAddressSource + Send + Sync>,
+    feed: feed::SharedFeed,
 ) -> HttpRouter {
     let state = NetworkState {
         registry,
         companion_devices,
         peer_address,
         receive_lock: Arc::new(Mutex::new(())),
+        feed,
     };
     axum::Router::<NetworkState>::new()
         .route("/", get(web_client_page))
@@ -311,6 +331,7 @@ pub(crate) fn router(
         )
         .route("/api/roots", get(roots))
         .route("/api/transfers", get(transfers_listing))
+        .route("/api/events", get(events))
         .route("/api/list/{root_id}", get(list))
         .route("/api/files/{root_id}", get(files))
         .route("/api/files/{root_id}/{*path}", get(files))
@@ -814,7 +835,7 @@ async fn delete_session(State(state): State<NetworkState>, headers: HeaderMap) -
 /// exactly the §8.1 Transfer object, with no `final_folder` (that field belongs
 /// to the receive responses, not this route). Built from [`TransferRecord`].
 #[derive(Serialize)]
-struct TransferView {
+pub(crate) struct TransferView {
     transfer_id: String,
     direction: &'static str,
     name: String,
@@ -872,6 +893,53 @@ async fn transfers_listing(State(state): State<NetworkState>, headers: HeaderMap
         .map(TransferView::from_record)
         .collect();
     json(StatusCode::OK, &TransfersView { transfers })
+}
+
+/// Serves `GET /api/events` (docs/host-api.md §4, §8.3; issue #117): the
+/// Progress Feed for the Web Client.
+///
+/// A live Session is required; without one the route answers 401
+/// `session_required` in the JSON error envelope. With one, the route answers
+/// 200 `text/event-stream`, `Cache-Control: no-store`, and a stream that opens
+/// with `retry: 3000` and exactly one `snapshot` event carrying the Session's
+/// current non-terminal Transfers (the same visibility rule as `GET
+/// /api/transfers`) and an empty `offers` array. Deltas follow: `transfer` on
+/// every state change and coalesced `progress` byte ticks, with a `: keepalive`
+/// comment on idle. Registering for the Session replaces any previous stream
+/// (issue #117); there is no `Last-Event-ID` replay, so the snapshot is the
+/// recovery path.
+async fn events(State(state): State<NetworkState>, headers: HeaderMap) -> Response {
+    let Some(token) = cookies::session_token(&headers) else {
+        return session_required();
+    };
+    // Resolve the Session's Device and register the stream before taking the
+    // snapshot: an event published while the snapshot is built is queued behind
+    // it, never lost. The registry guard is released before registering, so a
+    // slow subscriber never stalls the control face.
+    let device_id = {
+        let registry = registry::lock(&state.registry);
+        let Some(session) = registry.session(&token) else {
+            return session_required();
+        };
+        session.device_id.clone()
+    };
+    let (receiver, keepalive) = state.feed.register(&token, &device_id);
+    let snapshot: Vec<TransferView> = {
+        let registry = registry::lock(&state.registry);
+        registry
+            .transfer_records()
+            .into_iter()
+            .filter(|record| record.device_id == device_id && record.state != "done")
+            .map(TransferView::from_record)
+            .collect()
+    };
+    let body = axum::body::Body::from_stream(feed::stream(receiver, keepalive, &snapshot));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .expect("a static event-stream header set builds")
 }
 
 /// One root in the `GET /api/roots` response (docs/host-api.md §5.1): the
@@ -1637,21 +1705,31 @@ async fn files(
     // start, and the streaming body counts it up as the Host writes. A
     // `Range` request continues the paused row when one matches this file and
     // Session. `HEAD` never reaches here, and a zero-length body started no row.
-    let transfer_id = registry::lock(&state.registry).start_transfer(&registry::TransferStart {
-        device_id: &device_id,
-        root: &root,
-        path: &resolved.normalized,
-        name,
-        size,
-        modified_ms,
-        start,
-        resume,
-        created_ms: now_ms(),
-    });
+    let transfer_id = {
+        let mut registry = registry::lock(&state.registry);
+        let transfer_id = registry.start_transfer(&registry::TransferStart {
+            device_id: &device_id,
+            root: &root,
+            path: &resolved.normalized,
+            name,
+            size,
+            modified_ms,
+            start,
+            resume,
+            created_ms: now_ms(),
+        });
+        // Announce the `running` state on the Session's Progress Feed before
+        // any byte tick (issue #117, docs/host-api.md §8.3).
+        if let Some(record) = registry.transfer_record(&transfer_id) {
+            state.feed.transfer(&record);
+        }
+        transfer_id
+    };
     let body = Body::from_stream(TransferBody {
         file,
         source: resolved.path.clone(),
         registry: state.registry.clone(),
+        feed: state.feed.clone(),
         transfer_id,
         remaining: content_length,
         source_size: size,
@@ -1679,6 +1757,9 @@ struct TransferBody {
     /// The canonical source path, re-stat'ed every poll.
     source: PathBuf,
     registry: SharedRegistry,
+    /// The Progress Feed hub the body publishes byte ticks and state changes to
+    /// (issue #117).
+    feed: feed::SharedFeed,
     transfer_id: String,
     /// Bytes still to write in this response.
     remaining: u64,
@@ -1708,12 +1789,12 @@ impl Stream for TransferBody {
                 if metadata.len() == this.source_size
                     && modified_ms(&metadata) == this.source_modified_ms => {}
             Ok(_) => {
-                registry::lock(&this.registry).fail_transfer(&this.transfer_id, "source_changed");
+                this.settle("source_changed");
                 return Poll::Ready(Some(Err(source_changed())));
             }
             Err(error) => {
                 // The source vanished or became unreadable mid-response.
-                registry::lock(&this.registry).fail_transfer(&this.transfer_id, "source_changed");
+                this.settle("source_changed");
                 return Poll::Ready(Some(Err(error)));
             }
         }
@@ -1726,29 +1807,69 @@ impl Stream for TransferBody {
                 if written == 0 {
                     // The source ended before the promised bytes: it changed
                     // mid-response, between the re-check above and this read.
-                    registry::lock(&this.registry)
-                        .fail_transfer(&this.transfer_id, "source_changed");
+                    this.settle("source_changed");
                     return Poll::Ready(Some(Err(source_changed())));
                 }
                 this.remaining -= written as u64;
                 let done = this.remaining == 0;
-                registry::lock(&this.registry).advance_transfer(
+                let advanced = registry::lock(&this.registry).advance_transfer(
                     &this.transfer_id,
                     written as u64,
                     done,
                 );
+                if let Some(record) = advanced {
+                    if done {
+                        // The last tick always precedes the final `transfer`
+                        // event (issue #117, docs/host-api.md §8.3).
+                        settle(&this.feed, &record);
+                    } else {
+                        this.feed.progress(
+                            &record.device_id,
+                            &record.transfer_id,
+                            record.bytes,
+                            record.size,
+                            false,
+                        );
+                    }
+                }
                 Poll::Ready(Some(Ok(Bytes::from(std::mem::take(&mut this.buf)))))
             }
             Poll::Ready(Err(error)) => {
                 // A read error means the source is no longer what the response
                 // promised: fail the row with the closest contract reason
                 // (docs/host-api.md §8.1) and surface the error.
-                registry::lock(&this.registry).fail_transfer(&this.transfer_id, "source_changed");
+                this.settle("source_changed");
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Pending => Poll::Pending,
         }
     }
+}
+
+impl TransferBody {
+    /// Fails this Transfer with `reason` (issue #88) and, if the row actually
+    /// changed, publishes its final `progress` tick and its `transfer` event on
+    /// the Progress Feed (issue #117).
+    fn settle(&self, reason: &'static str) {
+        let record = registry::lock(&self.registry).fail_transfer(&self.transfer_id, reason);
+        if let Some(record) = record {
+            settle(&self.feed, &record);
+        }
+    }
+}
+
+/// Publishes a settled Transfer's last `progress` tick and its final `transfer`
+/// event, then forgets its coalescing clock (issue #117, docs/host-api.md §8.3).
+fn settle(feed: &feed::SharedFeed, record: &TransferRecord) {
+    feed.progress(
+        &record.device_id,
+        &record.transfer_id,
+        record.bytes,
+        record.size,
+        true,
+    );
+    feed.transfer(record);
+    feed.finish(&record.transfer_id);
 }
 
 /// The error a mid-response source change surfaces (issue #88): the response
@@ -1766,8 +1887,13 @@ impl Drop for TransferBody {
         // it frees its slot and the next `Range` request for the same file and
         // Session can continue it (issue #88). A body that was fully written is
         // already `done`, a failed row keeps its reason, and a row cleared by a
-        // Stop is gone — all no-ops here.
-        registry::lock(&self.registry).pause_transfer(&self.transfer_id, "device_offline");
+        // Stop is gone — all no-ops here. A row that did pause is announced on
+        // the Progress Feed (issue #117).
+        let record =
+            registry::lock(&self.registry).pause_transfer(&self.transfer_id, "device_offline");
+        if let Some(record) = record {
+            settle(&self.feed, &record);
+        }
     }
 }
 

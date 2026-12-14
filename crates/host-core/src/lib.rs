@@ -459,6 +459,9 @@ pub struct Host {
     /// Lock order when both are held: `state` before `companion_devices`, never
     /// the reverse (see `api::approve_pairing_request`).
     companion_devices: api::SharedCompanionDevices,
+    /// The Progress Feed hub (issue #117), shared with the network face and the
+    /// streaming download bodies.
+    feed: api::feed::SharedFeed,
 }
 
 struct RunningServer {
@@ -581,6 +584,7 @@ impl Host {
             app_data_dir,
             state,
             companion_devices,
+            feed: api::new_feed(),
         }
     }
 
@@ -877,6 +881,16 @@ impl Host {
         api::set_rate_limit(&self.state, max_failures, window_ms, block_ms);
     }
 
+    /// Sets the Progress Feed's coalescing and keepalive intervals in
+    /// milliseconds (issue #117). The defaults are the contract's 250 ms per
+    /// Transfer for `progress` and 15 s for `: keepalive` (docs/host-api.md
+    /// §8.3); the Host window and seam-1 tests alike use this hook so a test
+    /// observes byte ticks and keepalives without waiting out the real
+    /// keepalive. In-memory only.
+    pub fn set_feed_timings(&self, progress_ms: u64, keepalive_ms: u64) {
+        api::set_feed_timings(&self.feed, progress_ms, keepalive_ms);
+    }
+
     /// The pending Pairing requests (issue #78) in arrival order: the id,
     /// browser, remote address, derived display name and `asked_ms` the Host
     /// user needs to judge each request. A request whose expiry has passed is
@@ -1001,6 +1015,7 @@ impl Host {
             self.state.clone(),
             self.companion_devices.clone(),
             self.peer_address.clone(),
+            self.feed.clone(),
         );
         let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
         let task = self.runtime.spawn(async move {
@@ -1109,6 +1124,9 @@ impl Host {
     /// from before the Stop is unknown after the next Start (issue #77).
     pub async fn stop(&mut self) {
         api::clear_run(&self.state);
+        // The Progress Feed's streams and tick clocks belong to the run too
+        // (issue #117): end them with it, so no subscriber outlives Stop.
+        self.feed.clear();
         if let Some(server) = self.server.take() {
             // Withdraw the mDNS advertisement along with the listener (#75).
             if let Some(advertiser) = server.advertiser {

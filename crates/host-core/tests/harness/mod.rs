@@ -255,6 +255,14 @@ impl TestHost {
         self.host.set_rate_limit(max_failures, window_ms, block_ms)
     }
 
+    /// Sets the Progress Feed's coalescing and keepalive intervals in
+    /// milliseconds (issue #117). A normal config hook on the control face, used
+    /// by seam-1 tests to observe byte ticks and keepalives without waiting out
+    /// the real 15 s keepalive.
+    pub fn set_feed_timings(&self, progress_ms: u64, keepalive_ms: u64) {
+        self.host.set_feed_timings(progress_ms, keepalive_ms)
+    }
+
     /// The current Pairing Token (issue #58): the value it would put in the QR
     /// code and the time it expires, or `None` while no password is set, the
     /// token has expired, or it was spent.

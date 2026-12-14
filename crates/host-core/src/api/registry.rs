@@ -761,77 +761,89 @@ impl Registry {
     /// Counts the bytes a streaming body has written for `transfer_id` (issue
     /// #88), moving the row to `done` when the last byte of the response has
     /// been written. A row that is no longer `running` — cleared by a Stop or
-    /// already settled — is left alone.
-    pub(crate) fn advance_transfer(&mut self, transfer_id: &str, written: u64, done: bool) {
-        if let Some(row) = self
+    /// already settled — is left alone (returning `None`); the new Transfer
+    /// record is returned so the Progress Feed can publish the `progress` and
+    /// `transfer` events (issue #117).
+    pub(crate) fn advance_transfer(
+        &mut self,
+        transfer_id: &str,
+        written: u64,
+        done: bool,
+    ) -> Option<TransferRecord> {
+        let row = self
             .transfers
             .iter_mut()
-            .find(|row| row.transfer_id == transfer_id)
-        {
-            if row.state == TransferState::Running {
-                row.bytes += written;
-                if done {
-                    row.state = TransferState::Done;
-                }
-            }
+            .find(|row| row.transfer_id == transfer_id)?;
+        if row.state != TransferState::Running {
+            return None;
         }
+        row.bytes += written;
+        if done {
+            row.state = TransferState::Done;
+        }
+        Some(record_of(row))
     }
 
     /// Pauses `transfer_id` (issue #88): the connection dropped mid-response,
     /// so the row leaves `running` — freeing its concurrency slot — and waits
     /// for the next `Range` request for the same file and Session to continue
     /// it (docs/host-api.md §5.3). A row that is not `running` (already done,
-    /// failed, or cleared by a Stop) is left alone.
-    pub(crate) fn pause_transfer(&mut self, transfer_id: &str, reason: &'static str) {
-        if let Some(row) = self
+    /// failed, or cleared by a Stop) is left alone and returns `None`; the new
+    /// record is returned so the Progress Feed can publish the `transfer` event
+    /// (issue #117).
+    pub(crate) fn pause_transfer(
+        &mut self,
+        transfer_id: &str,
+        reason: &'static str,
+    ) -> Option<TransferRecord> {
+        let row = self
             .transfers
             .iter_mut()
-            .find(|row| row.transfer_id == transfer_id)
-        {
-            if row.state == TransferState::Running {
-                row.state = TransferState::Paused;
-                row.reason = Some(reason);
-            }
+            .find(|row| row.transfer_id == transfer_id)?;
+        if row.state != TransferState::Running {
+            return None;
         }
+        row.state = TransferState::Paused;
+        row.reason = Some(reason);
+        Some(record_of(row))
     }
 
     /// Fails `transfer_id` (issue #88): the source changed while the Host was
     /// serving, so the row leaves `running` with the given reason and keeps the
     /// bytes written so far (docs/host-api.md §8.1). A row that is not `running`
-    /// — already done, paused, or cleared by a Stop — is left alone.
-    pub(crate) fn fail_transfer(&mut self, transfer_id: &str, reason: &'static str) {
-        if let Some(row) = self
+    /// — already done, paused, or cleared by a Stop — is left alone and returns
+    /// `None`; the new record is returned so the Progress Feed can publish the
+    /// `transfer` event (issue #117).
+    pub(crate) fn fail_transfer(
+        &mut self,
+        transfer_id: &str,
+        reason: &'static str,
+    ) -> Option<TransferRecord> {
+        let row = self
             .transfers
             .iter_mut()
-            .find(|row| row.transfer_id == transfer_id)
-        {
-            if row.state == TransferState::Running {
-                row.state = TransferState::Failed;
-                row.reason = Some(reason);
-            }
+            .find(|row| row.transfer_id == transfer_id)?;
+        if row.state != TransferState::Running {
+            return None;
         }
+        row.state = TransferState::Failed;
+        row.reason = Some(reason);
+        Some(record_of(row))
+    }
+
+    /// One Transfer row by id (issue #117), for the feed to publish the current
+    /// record after a state change.
+    pub(crate) fn transfer_record(&self, transfer_id: &str) -> Option<TransferRecord> {
+        self.transfers
+            .iter()
+            .find(|row| row.transfer_id == transfer_id)
+            .map(record_of)
     }
 
     /// The Transfer rows in creation order (issue #88), as the control face
     /// reports them.
     pub(crate) fn transfer_records(&self) -> Vec<TransferRecord> {
-        self.transfers
-            .iter()
-            .map(|row| TransferRecord {
-                transfer_id: row.transfer_id.clone(),
-                direction: row.direction,
-                name: row.name.clone(),
-                final_name: row.final_name.clone(),
-                final_folder: row.final_folder.clone(),
-                size: row.size,
-                bytes: row.bytes,
-                state: row.state.as_str(),
-                reason: row.reason,
-                device_id: row.device_id.clone(),
-                folder_transfer_id: row.folder_transfer_id.clone(),
-                created_ms: row.created_ms,
-            })
-            .collect()
+        self.transfers.iter().map(record_of).collect()
     }
 
     /// Ends every Session, drops every Device record and every Pairing request,
@@ -924,6 +936,25 @@ impl Registry {
         now_ms: u64,
     ) -> Result<(), PairingActionError> {
         self.pairing.deny(pairing_request_id, now_ms)
+    }
+}
+
+/// The public Transfer record for one row (issue #88), the shape the control
+/// face reports and the Progress Feed publishes (issue #117).
+fn record_of(row: &TransferRow) -> TransferRecord {
+    TransferRecord {
+        transfer_id: row.transfer_id.clone(),
+        direction: row.direction,
+        name: row.name.clone(),
+        final_name: row.final_name.clone(),
+        final_folder: row.final_folder.clone(),
+        size: row.size,
+        bytes: row.bytes,
+        state: row.state.as_str(),
+        reason: row.reason,
+        device_id: row.device_id.clone(),
+        folder_transfer_id: row.folder_transfer_id.clone(),
+        created_ms: row.created_ms,
     }
 }
 
