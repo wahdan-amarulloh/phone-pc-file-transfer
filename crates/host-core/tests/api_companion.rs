@@ -814,6 +814,81 @@ async fn a_failed_store_write_answers_server_error_and_mints_nothing() {
     host.stop().await;
 }
 
+/// A failed store write on the approved poll must not hand the app a token
+/// either (issue #99, §4.3): the poll answers 500 `server_error` with no cookie
+/// and no `device_token`, and nothing was ever delivered — the Host never
+/// persisted a token the app was never shown, so the same approved request
+/// polls again and mints exactly one then.
+#[tokio::test]
+async fn a_failed_store_write_on_the_approved_poll_answers_server_error_and_delivers_nothing() {
+    let mut host = TestHost::new();
+    host.start().await;
+
+    let pairing_request_id = pending_request_id(
+        pair(
+            &host,
+            host.client(),
+            companion_pair_body(Some("Pixel 6a"), Some("Pixel 6a")),
+        )
+        .await,
+    )
+    .await;
+    host.approve_pairing_request(&pairing_request_id)
+        .expect("the approval succeeds");
+
+    // Squat on the store's path with a directory: the atomic save's rename
+    // over the target then fails on every OS, deterministically. (No store
+    // file exists yet here: the approval minted no token.)
+    std::fs::create_dir(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the store path can be squatted with a directory");
+
+    let response = poll(&host, host.client(), &pairing_request_id).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "a failed store write is 500, not a delivered token"
+    );
+    let cookie = set_cookie(&response);
+    assert!(
+        cookie.is_none(),
+        "no session cookie for a delivery that did not happen"
+    );
+    let body = body_json(response).await;
+    assert_eq!(
+        body["error"]["code"], "server_error",
+        "the code is stable (docs/host-api.md §1): {body}"
+    );
+    assert!(
+        body.get("device_token").is_none(),
+        "no token is delivered when the store could not be saved: {body}"
+    );
+
+    // Restore the store and poll again: the request is still approved, and
+    // because nothing was delivered by the failed poll the poll mints exactly
+    // one token now — a second delivery would mean the failure had leaked one.
+    std::fs::remove_dir(host.app_data().join(COMPANION_DEVICES_FILE))
+        .expect("the squatted directory can be removed");
+    let retry = poll(&host, host.client(), &pairing_request_id).await;
+    assert_eq!(
+        retry.status(),
+        StatusCode::OK,
+        "the approved request polls again after the failure"
+    );
+    let body = body_json(retry).await;
+    assert_eq!(body["status"], "approved", "{body}");
+    let token = body["device_token"]
+        .as_str()
+        .expect("the restored poll delivers a token exactly once")
+        .to_string();
+    assert!(
+        token.starts_with("dt_"),
+        "the fresh token carries the reader-only dt_ prefix: {token}"
+    );
+    assert_no_app_data_bytes_contain(&host, &token);
+
+    host.stop().await;
+}
+
 /// A companion pair while a password is set stays on #56's branch: the password
 /// gate decides, no Device Token is minted on that path (issue #92).
 #[tokio::test]

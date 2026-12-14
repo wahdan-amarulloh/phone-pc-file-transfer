@@ -6,6 +6,7 @@
 //! face and the window agree on the Approval toggle, the Devices, the Sessions
 //! and the held Pairing requests.
 
+pub(crate) mod admission;
 pub(crate) mod pairing;
 pub(crate) mod registry;
 
@@ -38,6 +39,8 @@ use crate::{
     PeerAddressSource, PendingPairingRequest, TransferRecord, PROTOCOL_VERSION,
 };
 use registry::ClientKind;
+
+use self::admission::mint_and_persist;
 
 /// The registry shared by the network and control faces under a lock.
 pub(crate) type SharedRegistry = Arc<Mutex<registry::Registry>>;
@@ -408,11 +411,6 @@ async fn pair(
         Ok(kind) => kind,
         Err(_) => return invalid_request("The client must be \"web\" or \"companion\"."),
     };
-    // The §2 gate runs before any credential check or Pairing state, so a
-    // wrong version never counts as a failed credential (issue #91).
-    if let Err(response) = gate_protocol_version(kind, request.protocol_version) {
-        return response;
-    }
 
     let user_agent = headers
         .get(header::USER_AGENT)
@@ -420,197 +418,68 @@ async fn pair(
         .unwrap_or("");
     let remote_ip = remote.ip().to_string();
     let source_addr = state.peer_address.peer_address(remote, user_agent);
-    let display_name = derive_display_name(kind, &request, user_agent, &remote_ip);
 
-    // The password gate: while a password is set it decides admission, with no
-    // Approval step. The hash is copied out and the lock released before the
-    // memory-hard check runs off the async worker, so a slow hash never stalls
-    // the runtime.
-    let stored_hash = registry::lock(&state.registry).password_hash();
-    if let Some(hash) = stored_hash {
-        // The rate limit is checked *before* any credential is verified, so a
-        // blocked Device learns nothing about whether its guess was right
-        // (issue #57, docs/host-api.md §3). A Pairing Token counts in the same
-        // bucket as a password (issue #58).
-        let blocked = {
-            let registry = registry::lock(&state.registry);
-            registry.check_rate_limited(&source_addr, now_ms())
-        };
-        if let Some(retry_after_seconds) = blocked {
-            return rate_limited(retry_after_seconds);
-        }
-
-        // A `pair_token` is the alternative to the password (issue #58). An
-        // empty value is treated as absent, so a client may send `null` or `""`.
-        let presented_token = request.pair_token.as_deref().map(str::trim);
-        let presented_password = request.password;
-
-        if let Some(pair_token) = presented_token.filter(|token| !token.is_empty()) {
-            // Spend the token: only the current, unexpired value admits, and it
-            // is removed here so it admits exactly once.
-            let spent = {
-                let mut registry = registry::lock(&state.registry);
-                registry.spend_pairing_token(pair_token, now_ms())
-            };
-            if !spent {
-                // A used, expired, regenerated or unknown token counts as a
-                // failed credential (issue #58, in #57's bucket).
-                registry::lock(&state.registry).record_failed_credential(&source_addr, now_ms());
-                return invalid_pair_token();
-            }
-            // A success resets the counter (issue #57).
-            registry::lock(&state.registry).reset_rate_limit(&source_addr);
-
-            let browser = user_agent::browser_family(user_agent).to_string();
-            let mut registry = registry::lock(&state.registry);
-            let (admitted, _session, token) =
-                registry.admit_or_repair(browser, remote_ip, display_name, kind);
-            drop(registry);
-            return json_with_cookie(
-                StatusCode::OK,
-                &PairApproved {
-                    status: "approved",
-                    device: admitted,
-                    device_token: None,
-                },
-                cookies::session_cookie(&token),
-            );
-        }
-
-        if !verify_off_worker(hash, presented_password).await {
-            registry::lock(&state.registry).record_failed_credential(&source_addr, now_ms());
-            return invalid_credential("The password is wrong or missing.");
-        }
-        // A success resets the counter (issue #57).
-        registry::lock(&state.registry).reset_rate_limit(&source_addr);
-
-        let browser = user_agent::browser_family(user_agent).to_string();
-        let mut registry = registry::lock(&state.registry);
-        let (admitted, _session, token) =
-            registry.admit_or_repair(browser, remote_ip, display_name, kind);
-        drop(registry);
-        return json_with_cookie(
+    // One admission call decides the Pairing (issue #99): the §2 protocol
+    // gate, the password or the Pairing Token with its failed-credential rate
+    // limit, the hold for Approval, the Companion App store identity and the
+    // one-time Device Token. The handler only reads the wire and maps the
+    // typed outcome onto the contract's responses; one `now_ms` reading drives
+    // the rate-limit check, the record and the token spend inside the call.
+    let admission = admission::admit(
+        &state.registry,
+        &state.companion_devices,
+        admission::AdmissionRequest {
+            kind,
+            protocol_version: request.protocol_version,
+            password: request.password,
+            pair_token: request.pair_token,
+            device_name: request.device_name,
+            model: request.model,
+            user_agent: user_agent.to_string(),
+            remote_addr: remote.to_string(),
+            remote_ip,
+            source_addr,
+            now_ms: now_ms(),
+        },
+    )
+    .await;
+    match admission {
+        admission::Admission::Admitted {
+            device,
+            session_token,
+            device_token,
+        } => json_with_cookie(
             StatusCode::OK,
             &PairApproved {
                 status: "approved",
-                device: admitted,
-                device_token: None,
+                device,
+                device_token,
             },
-            cookies::session_cookie(&token),
-        );
-    }
-
-    // No password: the Approval path involves no credential check, so a
-    // pending/approved/denied/expired Pairing request never counts against the
-    // rate limit (issue #57).
-    let mut registry = registry::lock(&state.registry);
-    if registry.approval_required() {
-        // The request is now stored and pollable (issue #78); no Device or
-        // Session exists until the Host user approves.
-        let pairing_request_id = registry.hold_pairing_request(
-            pairing::NewRequest {
-                browser: user_agent::browser_family(user_agent).to_string(),
-                remote_addr: remote.to_string(),
-                remote_ip: remote_ip.clone(),
-                display_name,
-                kind,
-                // The identity the request will admit (issue #93): a Companion
-                // App request carries its reported identity so the approval
-                // reuses a known Device's record as §4.2 does; a Web Client
-                // request needs none.
-                identity: if kind == ClientKind::Companion {
-                    companion_identity(&request, user_agent, &remote_ip)
-                } else {
-                    String::new()
-                },
-            },
-            now_ms(),
-        );
-        drop(registry);
-        return json(
+            cookies::session_cookie(&session_token),
+        ),
+        admission::Admission::Held { pairing_request_id } => json(
             StatusCode::ACCEPTED,
             &PairPending {
                 status: "pending_approval",
                 pairing_request_id,
                 poll_after_ms: 2000,
             },
-        );
+        ),
+        admission::Admission::RateLimited {
+            retry_after_seconds,
+        } => rate_limited(retry_after_seconds),
+        admission::Admission::InvalidCredential => {
+            invalid_credential("The password is wrong or missing.")
+        }
+        admission::Admission::InvalidPairToken => invalid_pair_token(),
+        admission::Admission::MissingProtocolVersion => {
+            invalid_request("The Companion App must send its protocol_version.")
+        }
+        admission::Admission::IncompatibleProtocol { sent } => incompatible_protocol(sent),
+        admission::Admission::StoreError => {
+            server_error("Pairing could not be recorded; try again.")
+        }
     }
-
-    // A Companion App under Approval-off is admitted at once and, on first
-    // Pairing, minted a Device Token (issue #92, docs/host-api.md §4.2): the
-    // token is returned exactly once, only its hash is stored, and the store
-    // save must succeed BEFORE the token leaves the Host — a failed write
-    // answers 500 `server_error` and admits nothing.
-    if kind == ClientKind::Companion {
-        let identity = companion_identity(&request, user_agent, &remote_ip);
-        let known = companion_devices::lock(&state.companion_devices).find(&identity);
-        let (device, device_token, session_token) = match known {
-            // Known Device: re-pairing. Same `device_id`, no token (§4.2); the
-            // Host user's rename, if any, is kept.
-            Some(record) => {
-                let display_name = kept_display_name(&registry, &record);
-                let (device, _session, token) = registry.admit_companion(
-                    &record.device_id,
-                    display_name,
-                    user_agent::browser_family(user_agent).to_string(),
-                    remote_ip,
-                );
-                (device, None, token)
-            }
-            None => {
-                let device_token = mint_id("dt_", 32);
-                let record = companion_devices::CompanionDeviceRecord {
-                    device_id: mint_id("dev_", 6),
-                    identity,
-                    display_name,
-                    token_hash: companion_devices::token_hash(&device_token),
-                };
-                // Persist first (issue #92): a failed write must not hand the
-                // app a token the Host will forget after Start.
-                let admitted =
-                    companion_devices::lock(&state.companion_devices).admit(record.clone());
-                if let Err(error) = admitted {
-                    drop(registry);
-                    eprintln!("saving the Companion Device store failed: {error}");
-                    return server_error("Pairing could not be recorded; try again.");
-                }
-                let (device, _session, token) = registry.admit_companion(
-                    &record.device_id,
-                    record.display_name,
-                    user_agent::browser_family(user_agent).to_string(),
-                    remote_ip,
-                );
-                (device, Some(device_token), token)
-            }
-        };
-        drop(registry);
-        let body = PairApproved {
-            status: "approved",
-            device,
-            device_token,
-        };
-        return json_with_cookie(
-            StatusCode::OK,
-            &body,
-            cookies::session_cookie(&session_token),
-        );
-    }
-
-    let browser = user_agent::browser_family(user_agent).to_string();
-    let (admitted, _session, token) =
-        registry.admit_or_repair(browser, remote_ip, display_name, kind);
-    drop(registry);
-
-    json_with_cookie(
-        StatusCode::OK,
-        &PairApproved {
-            status: "approved",
-            device: admitted,
-            device_token: None,
-        },
-        cookies::session_cookie(&token),
-    )
 }
 
 /// Serves `GET /api/pair/{pairing_request_id}` (docs/host-api.md §4.3, issue
@@ -683,29 +552,41 @@ async fn poll_pair(
             // and the delivered mark (issue #98): dropping it between the poll
             // and the mark would let a second poll see the token as
             // undelivered and mint a second one. The mark happens only after
-            // the persist succeeds.
+            // the persist succeeds. (The mint and the persist themselves are
+            // the shared `mint_and_persist` over the locked store, issue #99;
+            // the guard discipline is why the store is locked here, inside the
+            // already-held registry guard — registry-before-store, and no
+            // guard ever held across an `.await`.)
+            //
+            // Unlike the immediate path (issue #99's criterion 4 taken
+            // literally), the Device and its Session were already created at
+            // the approval: a failed store write here answers 500
+            // `server_error` while that Device and its undelivered Session
+            // token exist in the registry. Nothing is handed out — the poll
+            // carries no cookie and no token, `mark_delivered` never runs, and
+            // the next poll mints again — so the Device is never answered with
+            // a credential, which is the rule this slice keeps.
             let device_token = if is_companion && device_token_pending {
                 let known = companion_devices::lock(&state.companion_devices).find(&identity);
                 match known {
                     // Known Device: no token on the approved poll.
                     Some(_) => None,
                     None => {
-                        let device_token = mint_id("dt_", 32);
-                        let record = companion_devices::CompanionDeviceRecord {
-                            device_id: device.device_id.clone(),
-                            identity,
-                            display_name: device.display_name.clone(),
-                            token_hash: companion_devices::token_hash(&device_token),
-                        };
                         // Persist before returning (issue #92's rule, on the
                         // poll path): a failed write hands out nothing.
-                        let persisted =
-                            companion_devices::lock(&state.companion_devices).admit(record);
-                        if let Err(error) = persisted {
-                            eprintln!("saving the Companion Device store failed: {error}");
-                            return server_error("Pairing could not be recorded; try again.");
+                        let persisted = mint_and_persist(
+                            &mut companion_devices::lock(&state.companion_devices),
+                            &device.device_id,
+                            &identity,
+                            &device.display_name,
+                        );
+                        match persisted {
+                            Ok(device_token) => Some(device_token),
+                            Err(error) => {
+                                eprintln!("saving the Companion Device store failed: {error}");
+                                return server_error("Pairing could not be recorded; try again.");
+                            }
                         }
-                        Some(device_token)
                     }
                 }
             } else {
@@ -729,18 +610,18 @@ async fn poll_pair(
 
 /// The display name for the Device-to-be: the Companion App's reported name,
 /// or the browser family and remote address for a Web Client
-/// (docs/host-api.md §3, "Pairing").
-fn derive_display_name(
+/// (docs/host-api.md §3, "Pairing"). Takes the wire's fields as their parts so
+/// the admission module (issue #99) can share it without seeing `PairRequest`.
+fn derive_display_name_parts(
     kind: ClientKind,
-    request: &PairRequest,
+    device_name: Option<&str>,
+    model: Option<&str>,
     user_agent: &str,
     remote_ip: &str,
 ) -> String {
     match kind {
-        ClientKind::Companion => request
-            .device_name
-            .as_deref()
-            .or(request.model.as_deref())
+        ClientKind::Companion => device_name
+            .or(model)
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_string)
@@ -753,12 +634,17 @@ fn derive_display_name(
 /// `model`, trimmed. Re-pairing matches on this, so a later rename of the
 /// mutable `display_name` never stops the Host recognising the Device. When
 /// neither is reported the identity falls back to today's User-Agent naming,
-/// the same string the Device's `display_name` then starts from.
-fn companion_identity(request: &PairRequest, user_agent: &str, remote_ip: &str) -> String {
-    request
-        .device_name
-        .as_deref()
-        .or(request.model.as_deref())
+/// the same string the Device's `display_name` then starts from. Takes the
+/// wire's fields as their parts so the admission module (issue #99) can share
+/// it without seeing `PairRequest`.
+fn companion_identity_parts(
+    device_name: Option<&str>,
+    model: Option<&str>,
+    user_agent: &str,
+    remote_ip: &str,
+) -> String {
+    device_name
+        .or(model)
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_string)
@@ -785,7 +671,9 @@ fn kept_display_name(
 /// the exact §2 body. The Web Client sends no version and is never gated.
 ///
 /// Runs before any credential check, so a wrong version never counts as a
-/// failed credential (docs/host-api.md §2, §3).
+/// failed credential (docs/host-api.md §2, §3). `POST /api/pair`'s copy of this
+/// rule moved into the admission module with the rest of its policy
+/// (issue #99); the session route keeps this one.
 fn gate_protocol_version(kind: ClientKind, protocol_version: Option<u32>) -> Result<(), Response> {
     if kind != ClientKind::Companion {
         return Ok(());
