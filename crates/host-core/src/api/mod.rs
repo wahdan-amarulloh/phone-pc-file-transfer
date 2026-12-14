@@ -8,6 +8,7 @@
 
 pub(crate) mod admission;
 pub(crate) mod pairing;
+pub(crate) mod receive;
 pub(crate) mod registry;
 
 mod cookies;
@@ -58,6 +59,11 @@ pub(crate) struct NetworkState {
     registry: SharedRegistry,
     companion_devices: SharedCompanionDevices,
     peer_address: Arc<dyn PeerAddressSource + Send + Sync>,
+    /// Serializes Receive Folder opens (issue #113): a resume scan and a fresh
+    /// create must never both mint a Partial for one identity, so the open path
+    /// holds this across its disk work. It is per run; a restart has no
+    /// concurrent opens to lose.
+    receive_lock: Arc<Mutex<()>>,
 }
 
 /// Creates the empty registry a Host holds from construction to drop.
@@ -85,6 +91,20 @@ pub(crate) fn settings(state: &SharedRegistry) -> Settings {
 /// Called only after a successful save, so a failed write never reaches here.
 pub(crate) fn set_settings(state: &SharedRegistry, next: Settings) {
     registry::lock(state).set_settings(next);
+}
+
+/// The Run State's Receive Folder (issue #113): the explicitly chosen one, or,
+/// while no choice is stored, `<first Shared Folder>\Received` — the one copy
+/// of the rule, shared with `Host::receive_folder` on the control face.
+pub(crate) fn receive_folder(state: &SharedRegistry) -> Option<PathBuf> {
+    let settings = settings(state);
+    if let Some(explicit) = &settings.receive_folder {
+        return Some(explicit.clone());
+    }
+    settings
+        .shared_folders
+        .first()
+        .map(|first| first.join(crate::settings::RECEIVE_SUBFOLDER))
 }
 
 /// Whether a password is currently set (issue #56).
@@ -278,6 +298,7 @@ pub(crate) fn router(
         registry,
         companion_devices,
         peer_address,
+        receive_lock: Arc::new(Mutex::new(())),
     };
     axum::Router::<NetworkState>::new()
         .route("/", get(web_client_page))
@@ -292,6 +313,8 @@ pub(crate) fn router(
         .route("/api/list/{root_id}", get(list))
         .route("/api/files/{root_id}", get(files))
         .route("/api/files/{root_id}/{*path}", get(files))
+        .route("/api/receive", post(open_receive))
+        .route("/api/receive/resume", get(receive_resume))
         .with_state(state)
 }
 
@@ -930,6 +953,311 @@ fn path_query_param(query: Option<&str>) -> &str {
     ""
 }
 
+/// The parsed identity of a `GET /api/receive/resume` query
+/// (docs/host-api.md §6.2), owned so it outlives the query string and can be
+/// borrowed field-by-field into a [`receive::Identity`].
+struct ResumeQuery {
+    name: String,
+    size: u64,
+    modified_ms: u64,
+    source_path: Option<String>,
+    /// The normalized destination folder, `/`-joined; empty at the root.
+    folder: String,
+    /// Its validated segments.
+    segments: Vec<String>,
+}
+
+/// The `GET /api/receive/resume` response: the matching Partial, or `null`
+/// (docs/host-api.md §6.2). No match is not an error.
+#[derive(Serialize)]
+struct ResumeView {
+    #[serde(rename = "match")]
+    matched: Option<ResumeMatchView>,
+}
+
+/// One matched Partial in the resume query's response.
+#[derive(Serialize)]
+struct ResumeMatchView {
+    transfer_id: String,
+    bytes: u64,
+    final_name: String,
+}
+
+/// The JSON body of `POST /api/receive` (docs/host-api.md §6.3). Only the
+/// fields this slice reads are declared; unknown fields are ignored (§1).
+#[derive(Deserialize)]
+struct ReceiveRequest {
+    name: String,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    modified_ms: Option<u64>,
+    /// The Device-side source path, opaque and never canonicalized on the Host.
+    #[serde(default)]
+    source_path: Option<String>,
+    /// The destination folder under the Receive Folder; absent or empty is its
+    /// root.
+    #[serde(default)]
+    folder: Option<String>,
+    /// The Host-issued binding (§6.3). Host-issued `transfer.send` is #70, so
+    /// for now an unrecognised id is treated as absent.
+    #[serde(default, rename = "transfer_id")]
+    _transfer_id: Option<String>,
+}
+
+/// The `POST /api/receive` success body: the §8.1 Transfer object plus
+/// `final_folder` and `poll_after_ms` (docs/host-api.md §6.3). `poll_after_ms`
+/// is always `null` here: queueing is #12.
+#[derive(Serialize)]
+struct ReceiveTransferView {
+    transfer_id: String,
+    direction: &'static str,
+    name: String,
+    final_name: String,
+    size: u64,
+    bytes: u64,
+    state: &'static str,
+    reason: Option<&'static str>,
+    device_id: String,
+    folder_transfer_id: Option<String>,
+    created_ms: u64,
+    final_folder: String,
+    poll_after_ms: Option<u32>,
+}
+
+/// Serves `GET /api/receive/resume` (docs/host-api.md §6.2, issue #113): the
+/// byte query for a Device→Host Transfer. A live Session is required; all
+/// parameters are optional except `name`, `size` and `modified_ms`. A `folder`
+/// that escapes the Receive Folder is 403 `outside_root` and bad segments are
+/// 400 `invalid_path`; no matching Partial is `{"match":null}`, not an error.
+async fn receive_resume(
+    State(state): State<NetworkState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let Some(device_id) = live_device_id(&state.registry, &headers) else {
+        return session_required();
+    };
+    let parsed = match parse_resume_query(query.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    if !receive::valid_name(&parsed.name) {
+        return invalid_request("The name must be a single plain file name.");
+    }
+    let Some(root) = receive_folder(&state.registry) else {
+        return json(StatusCode::OK, &ResumeView { matched: None });
+    };
+
+    let identity = receive::Identity {
+        device_id: &device_id,
+        name: &parsed.name,
+        source_path: parsed.source_path.as_deref(),
+        size: parsed.size,
+        modified_ms: parsed.modified_ms,
+        folder: &parsed.folder,
+    };
+    let _guard = receive_guard(&state);
+    match receive::find(&root, &parsed.segments, &identity) {
+        Ok(found) => json(
+            StatusCode::OK,
+            &ResumeView {
+                matched: found.map(|found| ResumeMatchView {
+                    transfer_id: found.transfer_id,
+                    bytes: found.bytes,
+                    final_name: found.final_name,
+                }),
+            },
+        ),
+        Err(receive::ReceiveError::InvalidPath) => invalid_path(),
+        Err(receive::ReceiveError::OutsideRoot) => outside_root(),
+        Err(receive::ReceiveError::Storage) => storage_full(),
+    }
+}
+
+/// Serves `POST /api/receive` (docs/host-api.md §6.3, issue #113): opens a
+/// fresh Transfer or resumes the matching Partial. A fresh Transfer is 201; a
+/// resume is 200. Both carry the §8.1 object plus `final_folder` and
+/// `poll_after_ms`. The destination folder is created when missing, every path
+/// is canonicalized and refused outside the Receive Folder, and an existing
+/// file is never overwritten — the response reports the assigned `final_name`.
+async fn open_receive(
+    State(state): State<NetworkState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(device_id) = live_device_id(&state.registry, &headers) else {
+        return session_required();
+    };
+    let body = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_else(|_| Bytes::new());
+    let request: ReceiveRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => return invalid_request("The body must be a JSON receive request."),
+    };
+    if !receive::valid_name(&request.name) {
+        return invalid_request("The name must be a single plain file name.");
+    }
+    let (Some(size), Some(modified_ms)) = (request.size, request.modified_ms) else {
+        return invalid_request("The body must carry size and modified_ms.");
+    };
+    let segments = match path_safety::parse_decoded(request.folder.as_deref().unwrap_or("")) {
+        Ok(segments) => segments,
+        Err(PathError::InvalidPath) => return invalid_path(),
+        Err(_) => return invalid_path(),
+    };
+    let folder = segments.join("/");
+
+    let Some(root) = receive_folder(&state.registry) else {
+        return storage_full();
+    };
+
+    let identity = receive::Identity {
+        device_id: &device_id,
+        name: &request.name,
+        source_path: request.source_path.as_deref(),
+        size,
+        modified_ms,
+        folder: &folder,
+    };
+    // Serialize the scan-and-create so two concurrent requests cannot both
+    // mint a Partial for one identity (issue #113).
+    let _guard = receive_guard(&state);
+    let opened = match receive::open(&root, &segments, &identity, now_ms()) {
+        Ok(opened) => opened,
+        Err(receive::ReceiveError::InvalidPath) => return invalid_path(),
+        Err(receive::ReceiveError::OutsideRoot) => return outside_root(),
+        Err(receive::ReceiveError::Storage) => return storage_full(),
+    };
+
+    // Opening or resuming puts the row in the registry, so the control face's
+    // transfers list it (issue #113).
+    registry::lock(&state.registry).open_receive_transfer(&registry::ReceiveStart {
+        transfer_id: &opened.transfer_id,
+        device_id: &device_id,
+        name: &opened.name,
+        final_name: &opened.final_name,
+        final_folder: &opened.folder,
+        size,
+        bytes: opened.bytes,
+        modified_ms,
+        created_ms: opened.created_ms,
+    });
+
+    let status = if opened.fresh {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    json(
+        status,
+        &ReceiveTransferView {
+            transfer_id: opened.transfer_id,
+            direction: "device_to_host",
+            name: opened.name,
+            final_name: opened.final_name,
+            size,
+            bytes: opened.bytes,
+            state: "running",
+            reason: None,
+            device_id,
+            folder_transfer_id: None,
+            created_ms: opened.created_ms,
+            final_folder: opened.folder,
+            poll_after_ms: None,
+        },
+    )
+}
+
+/// The live Session's `device_id` for `token`, or `None` (401
+/// `session_required`). The registry guard is released before the caller does
+/// its disk work.
+fn live_device_id(registry: &SharedRegistry, headers: &HeaderMap) -> Option<String> {
+    let token = cookies::session_token(headers)?;
+    let registry = registry::lock(registry);
+    registry
+        .session(&token)
+        .map(|session| session.device_id.clone())
+}
+
+/// Holds the per-run Receive Folder open lock (issue #113).
+fn receive_guard(state: &NetworkState) -> std::sync::MutexGuard<'_, ()> {
+    state
+        .receive_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The raw query pairs as `(key, value)`, the key percent-decoded and the value
+/// left encoded so each consumer decodes it the way it needs. Malformed
+/// percent-encoding is [`PathError::InvalidPath`].
+fn query_pairs(query: Option<&str>) -> Result<Vec<(String, String)>, PathError> {
+    let Some(query) = query else {
+        return Ok(Vec::new());
+    };
+    let mut pairs = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        pairs.push((path_safety::decode_percent(key)?, value.to_string()));
+    }
+    Ok(pairs)
+}
+
+/// The first raw value for `key`, if present.
+fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs
+        .iter()
+        .find(|(pair_key, _)| pair_key == key)
+        .map(|(_, value)| value.as_str())
+}
+
+/// Parses the resume identity query (docs/host-api.md §6.2): `name`, `size` and
+/// `modified_ms` required; `source_path` and `folder` optional. Bad
+/// percent-encoding is 400 `invalid_path`; a missing or non-numeric required
+/// field is 400 `invalid_request`.
+fn parse_resume_query(query: Option<&str>) -> Result<ResumeQuery, Response> {
+    let pairs = query_pairs(query).map_err(|_| invalid_path())?;
+    let Some(raw_name) = query_value(&pairs, "name") else {
+        return Err(invalid_request(
+            "The query must carry name, size and modified_ms.",
+        ));
+    };
+    let name = path_safety::decode_percent(raw_name).map_err(|_| invalid_path())?;
+    let size = required_u64(&pairs, "size")?;
+    let modified_ms = required_u64(&pairs, "modified_ms")?;
+    let source_path = match query_value(&pairs, "source_path") {
+        Some(raw) => Some(path_safety::decode_percent(raw).map_err(|_| invalid_path())?),
+        None => None,
+    };
+    let folder_raw = query_value(&pairs, "folder").unwrap_or("");
+    let segments = path_safety::parse(folder_raw).map_err(|_| invalid_path())?;
+    let folder = segments.join("/");
+    Ok(ResumeQuery {
+        name,
+        size,
+        modified_ms,
+        source_path,
+        folder,
+        segments,
+    })
+}
+
+/// A required, non-negative integer query parameter.
+fn required_u64(pairs: &[(String, String)], key: &str) -> Result<u64, Response> {
+    let Some(raw) = query_value(pairs, key) else {
+        return Err(invalid_request(
+            "The query must carry name, size and modified_ms.",
+        ));
+    };
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| invalid_request("The query's size and modified_ms must be integers."))
+}
+
 /// Why reading a directory failed, split by the contract's response.
 enum ReadEntriesError {
     /// The path exists but is not a folder (404 `not_found`).
@@ -1232,6 +1560,7 @@ async fn files(
         modified_ms,
         start,
         resume,
+        created_ms: now_ms(),
     });
     let body = Body::from_stream(TransferBody {
         file,
@@ -1594,6 +1923,7 @@ const RANGE_NOT_SATISFIABLE: &str = "range_not_satisfiable";
 const RATE_LIMITED: &str = "rate_limited";
 const INCOMPATIBLE_PROTOCOL: &str = "incompatible_protocol";
 const SERVER_ERROR: &str = "server_error";
+const STORAGE_FULL: &str = "storage_full";
 
 /// A 400 `invalid_request` error in the contract's error envelope.
 fn invalid_request(message: &str) -> Response {
@@ -1605,6 +1935,17 @@ fn invalid_request(message: &str) -> Response {
 /// save that failed, so no token is handed out before the Host can remember it.
 fn server_error(message: &str) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, SERVER_ERROR, message)
+}
+
+/// A 507 `storage_full` error in the contract's error envelope (issue #113,
+/// docs/host-api.md §6.3): the Host could not write — the Receive Folder, a
+/// destination folder, the Partial file or its sidecar.
+fn storage_full() -> Response {
+    error(
+        StatusCode::INSUFFICIENT_STORAGE,
+        STORAGE_FULL,
+        "The Host could not write the file.",
+    )
 }
 
 /// A 400 `invalid_path` error in the contract's error envelope (issue #90):

@@ -350,6 +350,14 @@ impl TestHost {
         self.receive_folder.path()
     }
 
+    /// Sets the Receive Folder through the real control face (issue #113), so a
+    /// seam-1 test configures the temporary Receive Folder (or reuses one across
+    /// a restart) without writing `settings.json` itself. The path is stored as
+    /// its canonical absolute path; `None` clears the explicit choice.
+    pub fn set_receive_folder(&mut self, folder: Option<&Path>) -> std::io::Result<()> {
+        self.host.set_receive_folder(folder)
+    }
+
     /// The local network adapters the Host's control face reports, through
     /// the Host's injected (or real) adapter enumerator.
     pub fn list_adapters(&self) -> std::io::Result<Vec<NetworkAdapter>> {

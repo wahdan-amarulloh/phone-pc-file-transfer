@@ -137,17 +137,27 @@ impl TransferState {
     }
 }
 
-/// One `host_to_device` Transfer row (issue #88): a file download in flight or
-/// paused, as the control face reports it.
+/// One Transfer row (issue #88 for `host_to_device`, issue #113 for
+/// `device_to_host`): a download in flight or paused, or a Device→Host Partial
+/// opened on the network face.
 ///
-/// `root`, `path`, `size` and `modified_ms` are the resume identity: a later
-/// request for the same file and Session continues this row while the source's
-/// size and modified time still match (docs/host-api.md §5.3). `bytes` is the
-/// file position the Host has reached, starting at the requested range start.
+/// For a `host_to_device` row, `root`, `path`, `size` and `modified_ms` are the
+/// resume identity: a later request for the same file and Session continues
+/// this row while the source's size and modified time still match
+/// (docs/host-api.md §5.3). `bytes` is the file position the Host has reached,
+/// starting at the requested range start. For a `device_to_host` row the
+/// identity lives in the sidecar on disk; the row only mirrors it
+/// (docs/host-api.md §6.3).
 pub(crate) struct TransferRow {
     pub(crate) transfer_id: String,
     pub(crate) direction: &'static str,
     pub(crate) name: String,
+    /// The name the finished file lands under (issue #113): the source's name
+    /// for a download, the assigned final name for a Device→Host Partial.
+    pub(crate) final_name: String,
+    /// The normalized destination folder under the Receive Folder for a
+    /// Device→Host Partial; empty at its root (issue #113).
+    pub(crate) final_folder: String,
     pub(crate) size: u64,
     pub(crate) bytes: u64,
     pub(crate) state: TransferState,
@@ -160,6 +170,12 @@ pub(crate) struct TransferRow {
     /// The source's modified time at row creation, in milliseconds since the
     /// Unix epoch — the ETag's second half.
     pub(crate) modified_ms: u64,
+    /// The Folder Transfer group id, `None` for a single-file Transfer
+    /// (issue #113).
+    pub(crate) folder_transfer_id: Option<String>,
+    /// When the row was created, in milliseconds since the Unix epoch
+    /// (issue #113).
+    pub(crate) created_ms: u64,
 }
 
 /// What the network face hands [`Registry::start_transfer`] to start or
@@ -175,6 +191,23 @@ pub(crate) struct TransferStart<'a> {
     pub(crate) modified_ms: u64,
     pub(crate) start: u64,
     pub(crate) resume: bool,
+    /// When the row is created, in milliseconds since the Unix epoch.
+    pub(crate) created_ms: u64,
+}
+
+/// What the network face hands [`Registry::open_receive_transfer`] to open or
+/// resume a Device→Host Transfer (issue #113): the facts the sidecar recorded
+/// and the row mirrors.
+pub(crate) struct ReceiveStart<'a> {
+    pub(crate) transfer_id: &'a str,
+    pub(crate) device_id: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) final_name: &'a str,
+    pub(crate) final_folder: &'a str,
+    pub(crate) size: u64,
+    pub(crate) bytes: u64,
+    pub(crate) modified_ms: u64,
+    pub(crate) created_ms: u64,
 }
 
 /// The registry behind [`super::SharedRegistry`].
@@ -670,6 +703,8 @@ impl Registry {
             transfer_id: transfer_id.clone(),
             direction: "host_to_device",
             name: start.name.to_string(),
+            final_name: start.name.to_string(),
+            final_folder: String::new(),
             size: start.size,
             bytes: start.start,
             state: TransferState::Running,
@@ -678,8 +713,48 @@ impl Registry {
             root: start.root.to_path_buf(),
             path: start.path.to_string(),
             modified_ms: start.modified_ms,
+            folder_transfer_id: None,
+            created_ms: start.created_ms,
         });
         transfer_id
+    }
+
+    /// Opens or resumes a `device_to_host` Transfer row for the Receive Folder
+    /// (issue #113): a fresh open pushes a `running` row with the sidecar's
+    /// fresh values, and a resume rehydrates the row the sidecar names,
+    /// preserving its `transfer_id`, `bytes` and `created_ms`. A row the run
+    /// already holds (a second POST with the same identity) is re-pointed at
+    /// the sidecar's values and never duplicated.
+    pub(crate) fn open_receive_transfer(&mut self, start: &ReceiveStart<'_>) {
+        if let Some(row) = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.transfer_id == start.transfer_id)
+        {
+            row.state = TransferState::Running;
+            row.bytes = start.bytes;
+            row.reason = None;
+            return;
+        }
+        self.transfers.push(TransferRow {
+            transfer_id: start.transfer_id.to_string(),
+            direction: "device_to_host",
+            name: start.name.to_string(),
+            final_name: start.final_name.to_string(),
+            final_folder: start.final_folder.to_string(),
+            size: start.size,
+            bytes: start.bytes,
+            state: TransferState::Running,
+            reason: None,
+            device_id: start.device_id.to_string(),
+            // A Device→Host row carries no Shared Folder source; the identity
+            // lives in the sidecar, and this row mirrors it (issue #113).
+            root: PathBuf::new(),
+            path: String::new(),
+            modified_ms: start.modified_ms,
+            folder_transfer_id: None,
+            created_ms: start.created_ms,
+        });
     }
 
     /// Counts the bytes a streaming body has written for `transfer_id` (issue
@@ -745,11 +820,15 @@ impl Registry {
                 transfer_id: row.transfer_id.clone(),
                 direction: row.direction,
                 name: row.name.clone(),
+                final_name: row.final_name.clone(),
+                final_folder: row.final_folder.clone(),
                 size: row.size,
                 bytes: row.bytes,
                 state: row.state.as_str(),
                 reason: row.reason,
                 device_id: row.device_id.clone(),
+                folder_transfer_id: row.folder_transfer_id.clone(),
+                created_ms: row.created_ms,
             })
             .collect()
     }

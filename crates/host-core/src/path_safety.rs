@@ -46,7 +46,20 @@ pub(crate) struct ResolvedPath {
 /// carry a Windows drive or UNC prefix either, so `PathBuf::push` can never
 /// replace the root.
 pub(crate) fn parse(raw: &str) -> Result<Vec<String>, PathError> {
-    let decoded = percent_decode(raw)?;
+    parse_decoded(&decode_percent(raw)?)
+}
+
+/// Parses an already-percent-decoded, `/`-separated path into validated
+/// segments.
+///
+/// The Receive Folder's `POST /api/receive` body carries its `folder` as plain
+/// JSON (docs/host-api.md §6.3), already decoded; the URL routes carry it
+/// percent-encoded and go through [`parse`]. Both share this one segment rule:
+/// an empty path is the root and yields no segments, and any empty, `.`, `..`,
+/// backslash or control-character segment is [`PathError::InvalidPath`]. A
+/// segment may not carry a Windows drive or UNC prefix either, so
+/// `PathBuf::push` can never replace the root.
+pub(crate) fn parse_decoded(decoded: &str) -> Result<Vec<String>, PathError> {
     if decoded.is_empty() {
         return Ok(Vec::new());
     }
@@ -111,7 +124,11 @@ fn has_windows_prefix(segment: &str) -> bool {
 /// Decodes percent-encoded bytes (`%XX`) into UTF-8, leaving every other byte
 /// as it is. `+` is literal in a path, not a space. Bad hex or bytes that are
 /// not UTF-8 after decoding are [`PathError::InvalidPath`].
-fn percent_decode(input: &str) -> Result<String, PathError> {
+///
+/// Exposed to the network face for the resume query's non-path values (`name`,
+/// `source_path`), so the one decoder handles every percent-encoded input
+/// (issue #113).
+pub(crate) fn decode_percent(input: &str) -> Result<String, PathError> {
     let bytes = input.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;

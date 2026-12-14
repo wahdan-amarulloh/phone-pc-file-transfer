@@ -111,35 +111,52 @@ pub struct ConnectedDevice {
     pub remote_addr: String,
 }
 
-/// A Transfer row as the control face reports it (issue #88): one `GET`
-/// download of a file from a Shared Folder to one Device.
+/// A Transfer row as the control face reports it (issue #88): one Transfer in
+/// flight, in either direction.
 ///
-/// Rows live for the Host run only, are created by `GET` on a Shared Folder
-/// file (`HEAD` starts none), and carry enough to answer the Transfer object of
-/// docs/host-api.md §8.1 later (#54). `bytes` is the file position the Host has
-/// reached — it starts at the requested range start and reaches `size` when the
-/// row is `done`. A `running` row holds one of the settings store's concurrency
-/// slots (#50); queueing, the network listing and cancel are #54.
+/// `host_to_device` rows are created by `GET` on a Shared Folder file (`HEAD`
+/// starts none); `device_to_host` rows are opened by `POST /api/receive`
+/// (issue #113). Rows live for the Host run only and carry enough to answer the
+/// Transfer object of docs/host-api.md §8.1. `bytes` is the position the row
+/// has reached — the range start the Host writes from, or the bytes the Host
+/// holds for a Device→Host Partial — and reaches `size` when the row is `done`.
+/// A `running` row holds one of the settings store's concurrency slots (#50);
+/// queueing, the network listing and cancel are #54.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferRecord {
     /// The opaque Transfer id, minted like every other id; clients may not
     /// parse it (docs/host-api.md §1).
     pub transfer_id: String,
-    /// The Transfer direction: `"host_to_device"` in this slice.
+    /// The Transfer direction: `"host_to_device"` or `"device_to_host"`
+    /// (docs/host-api.md §8.1).
     pub direction: &'static str,
-    /// The file's name under its Shared Folder.
+    /// The file's name under its Shared Folder (or the Device's source name).
     pub name: String,
+    /// The name the finished file lands under: the source's name for a
+    /// `host_to_device` Transfer, the assigned final name for a Device→Host
+    /// Transfer (docs/host-api.md §6.3).
+    pub final_name: String,
+    /// The normalized destination folder under the Receive Folder for a
+    /// Device→Host Transfer; empty at its root (docs/host-api.md §6.3).
+    pub final_folder: String,
     /// The file's size in bytes, as the source reported it at request time.
     pub size: u64,
-    /// The file position the Host has reached, in bytes.
+    /// The file position the row has reached, in bytes.
     pub bytes: u64,
     /// The row's state: `"running"`, `"done"`, `"paused"` or `"failed"`.
     pub state: &'static str,
     /// Why the row stopped: `"device_offline"` while paused, `"source_changed"`
     /// when failed, and the contract's other reasons (docs/host-api.md §8.1).
     pub reason: Option<&'static str>,
-    /// The id of the Device the file is being sent to.
+    /// The id of the Device the Transfer moves bytes with.
     pub device_id: String,
+    /// The Folder Transfer group id, `None` for a single-file Transfer
+    /// (docs/host-api.md §8.1).
+    pub folder_transfer_id: Option<String>,
+    /// When the row was created, in milliseconds since the Unix epoch. For a
+    /// resumed Device→Host Transfer this is the sidecar's `created_ms`
+    /// (docs/host-api.md §6.3).
+    pub created_ms: u64,
 }
 
 /// An error from renaming or revoking a Device by id (issue #79): the id is
@@ -628,16 +645,10 @@ impl Host {
     /// The folder where incoming Transfers land: the explicitly chosen Receive
     /// Folder, or, while no choice is stored, `<first Shared Folder>\Received`
     /// (docs/spec.md). `None` while there is no choice and no Shared Folder to
-    /// default from.
+    /// default from. Reads the one Run State value the network face serves
+    /// from, never a second copy (issue #100, #113).
     pub fn receive_folder(&self) -> Option<PathBuf> {
-        let settings = api::settings(&self.state);
-        if let Some(explicit) = &settings.receive_folder {
-            return Some(explicit.clone());
-        }
-        settings
-            .shared_folders
-            .first()
-            .map(|first| first.join(settings::RECEIVE_SUBFOLDER))
+        api::receive_folder(&self.state)
     }
 
     /// Sets the Receive Folder to `folder`, stored as its canonical absolute
