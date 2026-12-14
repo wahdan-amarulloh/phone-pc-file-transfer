@@ -134,6 +134,11 @@ pub(crate) fn pending_pairing_requests(state: &SharedRegistry) -> Vec<PendingPai
 /// (issue #93). A Companion App request is admitted through the Companion
 /// Device store, reusing a known Device's record by its reported identity
 /// (issue #93, §4.2). No token is minted here; the approved poll mints it.
+///
+/// Lock order: the Run State lock is always taken before the Companion App
+/// Device store, never the reverse. This function is the one place holding
+/// both; `Host::assemble` and `Host::start` obey the same order by copying the
+/// store records out and releasing that guard before taking the Run State.
 pub(crate) fn approve_pairing_request(
     state: &SharedRegistry,
     companion_devices: &SharedCompanionDevices,

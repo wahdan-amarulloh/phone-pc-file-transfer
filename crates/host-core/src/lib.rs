@@ -429,9 +429,15 @@ pub struct Host {
     settings: Settings,
     /// The registry shared with the network face: the Approval toggle, the
     /// Device records and the Sessions (issue #77).
+    ///
+    /// Lock order when both are held: `state` before `companion_devices`, never
+    /// the reverse (see `api::approve_pairing_request`).
     state: api::SharedRegistry,
     /// The persisted store of known Companion App Devices (issue #92), shared
     /// with the network face.
+    ///
+    /// Lock order when both are held: `state` before `companion_devices`, never
+    /// the reverse (see `api::approve_pairing_request`).
     companion_devices: api::SharedCompanionDevices,
 }
 
@@ -536,10 +542,16 @@ impl Host {
         // Start. Device records only — no Session is minted, so nothing is
         // connected before any request: the device_token is not a Session
         // (docs/host-api.md §3), and Sessions still end on Stop.
+        //
+        // Lock order: Run State before the Device store (see
+        // `api::approve_pairing_request`). Copy the records out and release the
+        // store guard first, so the order is never inverted. The snapshot can
+        // go stale before seeding, which is harmless: the Host is not yet
+        // shared.
+        let records = companion_devices::lock(&companion_devices).records();
         {
-            let store = companion_devices::lock(&companion_devices);
             let mut registry = api::registry::lock(&state);
-            for record in store.records() {
+            for record in &records {
                 registry.seed_companion_device(&record.device_id, record.display_name.clone());
             }
         }
@@ -962,10 +974,15 @@ impl Host {
         // known Companion Devices device-only, so the same Host after a
         // Stop → Start recognises them exactly like a fresh Host does
         // (issue #94). No Session is minted: Sessions still end on Stop.
+        //
+        // Lock order: Run State before the Device store (see
+        // `api::approve_pairing_request`). Copy the records out and release the
+        // store guard first, so the order is never inverted. Staleness is
+        // harmless: `&mut self` holds while stopped.
+        let records = companion_devices::lock(&self.companion_devices).records();
         {
-            let store = companion_devices::lock(&self.companion_devices);
             let mut registry = api::registry::lock(&self.state);
-            for record in store.records() {
+            for record in &records {
                 registry.seed_companion_device(&record.device_id, record.display_name.clone());
             }
         }
