@@ -21,7 +21,6 @@ use super::mint_id;
 use super::registry::{self, ClientKind, Device};
 use super::SharedCompanionDevices;
 use crate::companion_devices::{self, CompanionDeviceStore};
-use crate::PROTOCOL_VERSION;
 
 /// The registry shared by the network and control faces under a lock (the
 /// type alias `super::SharedRegistry`, named here for the parameter type).
@@ -92,15 +91,16 @@ pub(crate) async fn admit(
 ) -> Admission {
     let now_ms = request.now_ms;
 
-    // The §2 protocol-version gate for a `companion` request (issue #91):
-    // `protocol_version` is required and must match `PROTOCOL_VERSION` exactly
-    // (the rule for v1 is an exact match; v1 fails closed). The Web Client
-    // sends no version and is never gated.
-    if request.kind == ClientKind::Companion {
-        match request.protocol_version {
-            None => return Admission::MissingProtocolVersion,
-            Some(version) if version == PROTOCOL_VERSION => {}
-            Some(sent) => return Admission::IncompatibleProtocol { sent },
+    // The §2 protocol-version gate for a `companion` request (issue #91): the
+    // rule itself lives in `super::protocol_problem`, the one place the
+    // contract strings are compared (the session route calls it too); this
+    // only maps its typed answers onto [`Admission`]. The Web Client sends no
+    // version and is never gated.
+    match super::protocol_problem(request.kind, request.protocol_version) {
+        None => {}
+        Some(super::ProtocolProblem::Missing) => return Admission::MissingProtocolVersion,
+        Some(super::ProtocolProblem::Incompatible { sent }) => {
+            return Admission::IncompatibleProtocol { sent };
         }
     }
 
@@ -197,7 +197,7 @@ pub(crate) async fn admit(
             // Known Device: re-pairing. Same `device_id`, no token (§4.2); the
             // Host user's rename, if any, is kept.
             Some(record) => {
-                let display_name = kept_display_name(&registry, &record);
+                let display_name = super::kept_display_name(&registry, &record);
                 let (device, _session, session_token) = registry.admit_companion(
                     &record.device_id,
                     display_name,
@@ -223,7 +223,8 @@ pub(crate) async fn admit(
                     &display_name,
                 ) {
                     Ok(device_token) => device_token,
-                    Err(_error) => {
+                    Err(error) => {
+                        eprintln!("saving the Companion Device store failed: {error}");
                         return Admission::StoreError;
                     }
                 };
@@ -327,20 +328,6 @@ fn companion_identity(request: &AdmissionRequest) -> String {
         &request.user_agent,
         &request.remote_ip,
     )
-}
-
-/// The display name a known Companion Device keeps on re-pairing (issue #92):
-/// the Host user's rename wins, and only a Device never renamed falls back to
-/// its original display name. Read through the registry guard the caller
-/// already holds.
-fn kept_display_name(
-    registry: &registry::Registry,
-    record: &companion_devices::CompanionDeviceRecord,
-) -> String {
-    registry
-        .device(&record.device_id)
-        .map(|device| device.display_name.clone())
-        .unwrap_or_else(|| record.display_name.clone())
 }
 
 /// The browser family behind the request's User-Agent, for the Device name.

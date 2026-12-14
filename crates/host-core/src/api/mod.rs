@@ -664,26 +664,55 @@ fn kept_display_name(
         .unwrap_or_else(|| record.display_name.clone())
 }
 
-/// The §2 protocol-version gate for a `companion` request (issue #91):
-/// `protocol_version` is required and must match `PROTOCOL_VERSION` exactly
-/// (the rule for v1 is an exact match; v1 fails closed). A missing version is
-/// 400 `invalid_request`; any other value is 426 `incompatible_protocol` with
-/// the exact §2 body. The Web Client sends no version and is never gated.
+/// How a request of `kind` falls short of the §2 protocol-version rule
+/// (issue #91): a Companion App must send `protocol_version` and it must equal
+/// `PROTOCOL_VERSION` exactly (the rule for v1 is an exact match; v1 fails
+/// closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtocolProblem {
+    /// The Companion App sent no `protocol_version`.
+    Missing,
+    /// The Companion App sent a version other than the Host's.
+    Incompatible { sent: u32 },
+}
+
+/// The one §2 protocol-version comparison (issue #91): `None` when the request
+/// may proceed, otherwise how it fell short. A Web Client sends no version and
+/// is never gated.
+///
+/// The single copy of the rule, called by both faces that enforce it — the
+/// session route's [`gate_protocol_version`] and the admission policy behind
+/// `POST /api/pair` (issue #99) — so the two can never drift.
+pub(crate) fn protocol_problem(
+    kind: ClientKind,
+    protocol_version: Option<u32>,
+) -> Option<ProtocolProblem> {
+    if kind != ClientKind::Companion {
+        return None;
+    }
+    match protocol_version {
+        None => Some(ProtocolProblem::Missing),
+        Some(sent) if sent == PROTOCOL_VERSION => None,
+        Some(sent) => Some(ProtocolProblem::Incompatible { sent }),
+    }
+}
+
+/// The §2 protocol-version gate for a `companion` request (issue #91): a
+/// missing version is 400 `invalid_request`; any other value is 426
+/// `incompatible_protocol` with the exact §2 body. The rule itself lives in
+/// [`protocol_problem`]; this only maps it to the contract's responses.
 ///
 /// Runs before any credential check, so a wrong version never counts as a
 /// failed credential (docs/host-api.md §2, §3). `POST /api/pair`'s copy of this
 /// rule moved into the admission module with the rest of its policy
 /// (issue #99); the session route keeps this one.
 fn gate_protocol_version(kind: ClientKind, protocol_version: Option<u32>) -> Result<(), Response> {
-    if kind != ClientKind::Companion {
-        return Ok(());
-    }
-    match protocol_version {
-        None => Err(invalid_request(
+    match protocol_problem(kind, protocol_version) {
+        None => Ok(()),
+        Some(ProtocolProblem::Missing) => Err(invalid_request(
             "The Companion App must send its protocol_version.",
         )),
-        Some(version) if version == PROTOCOL_VERSION => Ok(()),
-        Some(sent) => Err(incompatible_protocol(sent)),
+        Some(ProtocolProblem::Incompatible { sent }) => Err(incompatible_protocol(sent)),
     }
 }
 
