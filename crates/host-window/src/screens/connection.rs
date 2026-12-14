@@ -17,7 +17,7 @@
 use crate::colors;
 use crate::qr;
 use crate::widgets;
-use crate::{NetworkAdapter, Shell, DEFAULT_PORT};
+use crate::{NetworkAdapter, Shell};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::{
@@ -25,6 +25,7 @@ use gpui_kit::{
     KeyDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window,
 };
+use host_core::DEFAULT_PORT;
 use std::sync::Arc;
 
 /// The port field's maximum length, enough for `65535`.

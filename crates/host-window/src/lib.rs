@@ -30,10 +30,9 @@ pub(crate) mod screens;
 pub(crate) mod snapshot;
 pub mod widgets;
 
-#[cfg(not(test))]
 pub(crate) use snapshot::ObservedState;
 #[cfg(test)]
-pub(crate) use snapshot::{ObservedState, ADAPTER_OBSERVATION_ROUNDS, OBSERVATION_INTERVAL};
+pub(crate) use snapshot::{ADAPTER_OBSERVATION_ROUNDS, OBSERVATION_INTERVAL};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -44,7 +43,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TaskExt as _, TestSupportExt as _, Window,
     WindowBounds, WindowOptions,
 };
-use host_core::{BindSpec, BoundAddr, Host, NetworkAdapter, PendingPairingRequest, DEFAULT_PORT};
+use host_core::{BindSpec, BoundAddr, Host, NetworkAdapter, PendingPairingRequest};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -184,7 +183,7 @@ pub struct Shell {
 
 impl Shell {
     /// Builds the shell around the given stopped Host. The constructor seeds
-    /// nothing: [`ObservedState`] starts empty and the observation loop
+    /// nothing: `ObservedState` starts empty and the observation loop
     /// started by [`Shell::with_folder_picker`] fills it from the control
     /// face — the adapter list, the persisted preferred port and selected
     /// adapter included — so the poll is the window's only refresh path

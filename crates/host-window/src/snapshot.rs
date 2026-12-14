@@ -37,53 +37,58 @@ pub(crate) const ADAPTER_OBSERVATION_ROUNDS: u32 = 10;
 /// it changes, so the values this snapshot carries are never copied into the
 /// shell as lasting mirrors — every card reads them from here; the Devices
 /// screen (#49) extends this same snapshot with connected Devices.
+///
+/// The apply callback receives each new snapshot and must store it
+/// unchanged: the loop never re-reads the shell, so anything that wrote
+/// [`Shell::observed`] optimistically could make a later round compare
+/// equal to the last snapshot, skip the apply, and leave the shell stale.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ObservedState {
+pub(crate) struct ObservedState {
     /// Whether the Host requires Approval for a new Device while no password is
     /// set, as the control face reports it. A fresh Host run starts with
     /// Approval on; the value is in-memory only and survives Stop.
-    pub approval_required: bool,
+    pub(crate) approval_required: bool,
     /// The pending Pairing requests, in the order the control face reports
     /// them (issue #78). Empty while the Host is stopped: `Host::stop` clears
     /// the run's Pairing requests (issue #58).
-    pub pending_pairing_requests: Vec<PendingPairingRequest>,
+    pub(crate) pending_pairing_requests: Vec<PendingPairingRequest>,
     /// The Shared Folders as the control face reports them (issue #81), the
     /// list the Settings card renders rows from. Settings outlive the run, so
     /// the list keeps showing while the Host is stopped.
-    pub shared_folders: Vec<PathBuf>,
+    pub(crate) shared_folders: Vec<PathBuf>,
     /// The Receive Folder as the control face reports it (issue #82): the
     /// explicitly chosen folder, or the control face's default
     /// `<first Shared Folder>\Received` while no choice is stored. `None` only
     /// when there is also no Shared Folder, and that renders the card's unset
     /// state.
-    pub receive_folder: Option<PathBuf>,
+    pub(crate) receive_folder: Option<PathBuf>,
     /// The concurrency limit as the control face reports it (issue #82).
-    pub concurrency: u32,
+    pub(crate) concurrency: u32,
     /// Whether a password is currently set, from the control face's
     /// `password_required` (issue #60).
-    pub password_set: bool,
+    pub(crate) password_set: bool,
     /// The current Pairing Token (issue #61), `None` while no password is
     /// set, after the token is spent or expired, or after a Stop cleared the
     /// run. The window never expires it itself: a spent or expired token
     /// simply stops admitting host-side until Regenerate mints a fresh one.
-    pub pairing_token: Option<PairingToken>,
+    pub(crate) pairing_token: Option<PairingToken>,
     /// The Connection card's adapter list as the control face reports it
     /// (issue #45), empty before the first poll.
-    pub adapters: Vec<NetworkAdapter>,
+    pub(crate) adapters: Vec<NetworkAdapter>,
     /// The adapter the picker shows (issue #45): the control face's stored
     /// selection re-resolved against `adapters` by its IPv4 identity, falling
     /// back to the private-LAN default while no stored selection matches.
     /// `None` when `adapters` is empty.
-    pub selected_adapter: Option<NetworkAdapter>,
+    pub(crate) selected_adapter: Option<NetworkAdapter>,
     /// The preferred port applied on the next Start (issue #45), as the
     /// control face reports it: the stored port, or [`DEFAULT_PORT`] while
     /// none is stored.
-    pub preferred_port: u16,
+    pub(crate) preferred_port: u16,
     /// The selected adapter's URL on the running Host (`url_for`, #41), `None`
     /// while the Host is stopped or no adapter is selected. It is composed by
     /// the poll from the control face (issue #102): it is never a separate
     /// `Shell` field, and the poll is the only thing that ever writes it.
-    pub connection_url: Option<String>,
+    pub(crate) connection_url: Option<String>,
 }
 
 impl Default for ObservedState {
@@ -223,27 +228,11 @@ impl Observation {
         }
     }
 
-    /// Runs the loop on the background runtime. The first round reads at
-    /// once, so the window's first frame renders what the control face
-    /// already reports instead of the defaults; later rounds wait
-    /// [`OBSERVATION_INTERVAL`]. This replaces every load-time seed: the loop
-    /// is the only refresh path (issues #84, #102).
-    ///
-    /// The adapter values (`adapters`, `selected_adapter`,
-    /// `connection_url`) do not ride every round (issue #102): their read
-    /// is a blocking OS enumeration, so it runs on the slower
-    /// [`ADAPTER_OBSERVATION_ROUNDS`] cadence and whenever an event can change
-    /// the values — a successful Start, a Stop, a new selection, the
-    /// adapter menu opening — sets `adapter_refresh_requested`, which the
-    /// next round honours at once.
-    ///
-    /// On every round the loop reads the control face under the existing
-    /// lock, merges the reads into the last observed snapshot, and applies
-    /// `apply` only when the snapshot differs, so every mirrored value
-    /// follows what the Host reports rather than an optimistic guess. It
-    /// runs whether the Host is running or stopped: while stopped the control
-    /// face reports the Approval value, the settings' Shared Folders and
-    /// Receive Folder, and no pending Pairing requests.
+    /// Runs the loop on the background runtime. On every round the loop reads
+    /// the control face under the existing lock, merges the reads into the
+    /// last observed snapshot, and applies `apply` only when the snapshot
+    /// differs, so every mirrored value follows what the Host reports rather
+    /// than an optimistic guess (issues #84, #102).
     pub(crate) fn spawn<T: 'static>(
         mut self,
         cx: &mut Context<T>,
@@ -252,11 +241,6 @@ impl Observation {
         let observing_host = Arc::clone(&self.host);
         let cadence = Arc::clone(&self.adapter_refresh_requested);
         cx.spawn(async move |this, cx| {
-            // The first round reads at once, so the window's first frame
-            // renders what the control face already reports instead of the
-            // defaults; later rounds wait OBSERVATION_INTERVAL. This replaces
-            // every load-time seed: the loop is the only refresh path
-            // (issues #84, #102).
             let mut next_adapter_round = 0u32;
             let mut round = 0u32;
             loop {
