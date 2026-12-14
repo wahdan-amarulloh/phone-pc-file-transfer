@@ -165,15 +165,15 @@
         <p><span id="connected-label"></span> <span id="device-name"></span></p>
         <button id="sign-out" type="button"></button>
         <section id="browse" hidden>
-          <p class="browse-title" id="roots-title"></p>
-          <nav id="roots" aria-label="Shared Folders"></nav>
+          <p id="roots-title"></p>
+          <nav id="roots" aria-labelledby="roots-title"></nav>
           <section id="listing" hidden>
-            <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+            <nav id="breadcrumb"></nav>
             <button id="breadcrumb-back" type="button"></button>
             <p id="listing-empty" class="empty-note" hidden></p>
             <ul id="listing-entries"></ul>
-            <p id="browse-error" role="alert" hidden></p>
           </section>
+          <p id="browse-error" role="alert" hidden></p>
         </section>
       </section>
 
@@ -212,8 +212,8 @@
         backToRoots: "Shared Folders",
         upOneLevel: "Back",
         emptyFolder: "This folder is empty.",
+        breadcrumbLabel: "Breadcrumb",
         browseFailed: "The folder could not be read.",
-        sizeUnavailable: "",
       };
 
       const SECTIONS = ["loading", "join", "pending", "connected", "stopped"];
@@ -262,6 +262,20 @@
         }
       }
 
+      // The browse view's own sub-states, the listing flip between the
+      // Shared Folder list and one folder level. Every browse render goes
+      // through here — the same single-owner pattern as show() above — so
+      // the roots side and the listing side never fight over visibility.
+      const BROWSE_STATES = ["roots", "listing"];
+      function showBrowse(state) {
+        for (const section of BROWSE_STATES) {
+          view[section].hidden = section !== state;
+        }
+        // The error clears on every state change; the caller that has one
+        // shows it after (see showBrowseError).
+        view.browseError.hidden = true;
+      }
+
       function stopPolling() {
         if (pollTimer !== null) {
           clearTimeout(pollTimer);
@@ -289,6 +303,10 @@
         view.signOut.textContent = STRINGS.signOut;
         view.stoppedMessage.textContent = STRINGS.stopped;
         view.rejoin.textContent = STRINGS.rejoin;
+        // The navigation landmarks are labelled from STRINGS too (spec item
+        // 79); #roots also points at its visible title via aria-labelledby.
+        view.roots.ariaLabel = STRINGS.sharedFolders;
+        view.breadcrumb.ariaLabel = STRINGS.breadcrumbLabel;
       }
 
       // The Host is the only server (ADR 0002), so every call is same-origin.
@@ -651,20 +669,18 @@
         await renderRoots();
       }
 
-      // Browse view: the Shared Folders from GET /api/roots, in the Host's
-      // order (docs/host-api.md §5.1). A 401 means the Session is gone and
-      // returns to the join view.
+      // Browse view, Shared Folder list state: the Shared Folders from
+      // GET /api/roots, in the Host's order (docs/host-api.md §5.1). A 401
+      // means the Session is gone and returns to the join view.
       async function renderRoots() {
         browseState.rootId = null;
         browseState.rootName = "";
         browseState.path = "";
         view.rootsTitle.textContent = STRINGS.sharedFolders;
         view.roots.textContent = "";
-        view.listing.hidden = true;
-        view.browseError.hidden = true;
         view.listingEntries.textContent = "";
         view.browse.hidden = false;
-        view.rootsTitle.hidden = false;
+        showBrowse("roots");
         let response;
         try {
           response = await request("/api/roots");
@@ -778,7 +794,7 @@
       // Human-readable size, binary units; folders show none.
       function humanSize(size) {
         if (typeof size !== "number" || !Number.isFinite(size)) {
-          return STRINGS.sizeUnavailable;
+          return "";
         }
         const units = ["B", "KB", "MB", "GB", "TB"];
         let value = size;
@@ -845,12 +861,10 @@
       // message inline and leaves navigation usable; a 401 returns to the
       // join view; only a network failure is the Host-stopped view.
       async function loadListing() {
-        view.browseError.hidden = true;
         view.listingEntries.replaceChildren();
         view.listingEmpty.hidden = true;
         view.browse.hidden = false;
-        view.rootsTitle.hidden = true;
-        view.listing.hidden = false;
+        showBrowse("listing");
         // The breadcrumb and Back render from page state before the request,
         // so a failed listing still leaves the way up usable.
         renderBreadcrumb();
@@ -929,6 +943,10 @@
 
       // Shows the error envelope's message inline in the browse view, keeping
       // whatever navigation the caller left in place (docs/host-api.md §1).
+      // The error is a direct child of #browse, so it is visible in both
+      // sub-states — including a failed GET /api/roots, which arrives with
+      // the listing hidden: only the entries are hidden here, never the
+      // error itself.
       async function showBrowseError(response) {
         let message = STRINGS.browseFailed;
         try {

@@ -97,6 +97,14 @@ async fn start_serves_the_web_client_page_over_http() {
         );
     }
 
+    // Spec item 79: every user-facing string lives in the page's STRINGS
+    // object and is applied by its script, so the served markup itself
+    // carries no hard-coded label text.
+    assert!(
+        !page.contains("aria-label=\""),
+        "the Web Client page's markup carries no hard-coded aria-label, got: {page}"
+    );
+
     host.stop().await;
 }
 
