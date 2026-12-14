@@ -3,9 +3,11 @@
 //!
 //! One operation owns each concern. Every entry point first sweeps the held
 //! requests, so the pending list and the poll apply one expiry comparison and
-//! cannot disagree whatever order they are called in. The Pairing Token is
-//! swept the same way. `poll` answers a typed [`PollOutcome`] instead of a
-//! state a caller must interpret.
+//! cannot disagree whatever order they are called in. The Pairing Token's
+//! expiry is decided by one shared comparison too ([`Pairing::token_is_live`]);
+//! nothing sweeps the token — an expired token is simply never returned or
+//! spent. `poll` answers a typed [`PollOutcome`] instead of a state a caller
+//! must interpret.
 //!
 //! The module owns no Device, Session or store: [`Pairing::approve`] writes
 //! into the maps and store it is handed, so those stay where they are.
@@ -13,7 +15,7 @@
 use std::collections::HashMap;
 
 use super::mint_id;
-use super::registry::{self, ClientKind, Device, PairingState, Session};
+use super::registry::{self, ClientKind, Device, Session};
 use crate::companion_devices::CompanionDeviceStore;
 use crate::{PairingActionError, PendingPairingRequest};
 
@@ -53,6 +55,20 @@ pub(crate) enum PollOutcome {
     Denied,
     Expired,
     Unknown,
+}
+
+/// The state of a held Pairing request (issue #78).
+///
+/// `pending` is the only mutable-from state: it moves to `approved` (the
+/// control face approved, creating the Device and its Session), `denied` (the
+/// control face denied) or `expired` (in [`Pairing::sweep`], at the entry of
+/// the next operation once `asked_ms + expiry` has passed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairingState {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
 }
 
 /// A Pairing request held while Approval is on (issue #78).
@@ -301,7 +317,7 @@ impl Pairing {
     /// absent and is dropped, so the QR never shows one that no longer admits.
     pub(crate) fn token(&mut self, now_ms: u64) -> Option<(String, u64)> {
         let (token, expires_at_ms) = self.token.clone()?;
-        if now_ms >= expires_at_ms {
+        if !self.token_is_live(now_ms) {
             self.token = None;
             return None;
         }
@@ -313,10 +329,10 @@ impl Pairing {
     /// once. Any other value — used, expired, regenerated or unknown — is
     /// `false` and leaves no valid token behind.
     pub(crate) fn spend_token(&mut self, presented: &str, now_ms: u64) -> bool {
-        let Some((token, expires_at_ms)) = self.token.clone() else {
+        let Some((token, _expires_at_ms)) = self.token.clone() else {
             return false;
         };
-        if now_ms >= expires_at_ms {
+        if !self.token_is_live(now_ms) {
             self.token = None;
             return false;
         }
@@ -325,6 +341,13 @@ impl Pairing {
             return true;
         }
         false
+    }
+
+    /// The one expiry comparison for the Pairing Token: it is live only while
+    /// `now_ms` is before its `expires_at_ms`. Both the read and the spend use
+    /// it, so they cannot disagree.
+    fn token_is_live(&self, now_ms: u64) -> bool {
+        matches!(&self.token, Some((_, expires_at_ms)) if now_ms < *expires_at_ms)
     }
 
     pub(crate) fn clear_token(&mut self) {
@@ -428,10 +451,54 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_request_polls_as_expired_and_cannot_be_approved() {
+    fn an_expired_request_polls_as_expired() {
         let mut pairing = Pairing::new();
         let id = pairing.hold(request(""), 1_000);
         let later = 1_000 + PAIRING_EXPIRY_MS + 1;
+        // No `pending` call in between: the poll's own sweep must have
+        // resolved the request before the answer is read.
+        assert!(matches!(pairing.poll(&id, later), PollOutcome::Expired));
+    }
+
+    #[test]
+    fn an_expired_request_cannot_be_approved() {
+        let mut pairing = Pairing::new();
+        let id = pairing.hold(request(""), 1_000);
+        let later = 1_000 + PAIRING_EXPIRY_MS + 1;
+        let mut devices = HashMap::new();
+        let mut sessions = HashMap::new();
+        let mut store = disposable_store();
+        // No `pending` or `poll` call in between: `approve`'s own sweep must
+        // resolve the request before its pending check, or a request the Host
+        // user never saw would be approved here.
+        assert_eq!(
+            pairing.approve(&id, later, &mut devices, &mut sessions, &mut store),
+            Err(PairingActionError::AlreadyResolved)
+        );
+        assert!(devices.is_empty());
+        assert!(sessions.is_empty());
+    }
+
+    #[test]
+    fn the_pending_list_sweeps_on_its_own() {
+        let mut pairing = Pairing::new();
+        let id = pairing.hold(request(""), 1_000);
+        let later = 1_000 + PAIRING_EXPIRY_MS + 1;
+        // No poll before the list: the list's own sweep must drop the request,
+        // and the poll afterwards must agree.
+        assert!(pairing.pending(later).is_empty());
+        assert!(matches!(pairing.poll(&id, later), PollOutcome::Expired));
+    }
+
+    #[test]
+    fn repeat_calls_stay_consistent_after_expiry() {
+        let mut pairing = Pairing::new();
+        let id = pairing.hold(request(""), 1_000);
+        let later = 1_000 + PAIRING_EXPIRY_MS + 1;
+
+        // Poll, then list, then poll again: every call reads the request as
+        // expired, and the approval still refuses it.
+        assert!(matches!(pairing.poll(&id, later), PollOutcome::Expired));
         assert!(pairing.pending(later).is_empty());
         assert!(matches!(pairing.poll(&id, later), PollOutcome::Expired));
 
@@ -444,24 +511,5 @@ mod tests {
         );
         assert!(devices.is_empty());
         assert!(sessions.is_empty());
-    }
-
-    #[test]
-    fn pending_and_poll_agree_on_expiry_in_either_order() {
-        let mut pairing = Pairing::new();
-        let id = pairing.hold(request(""), 1_000);
-        let later = 1_000 + PAIRING_EXPIRY_MS + 1;
-
-        // Poll first, then list: the list must still agree.
-        assert!(matches!(pairing.poll(&id, later), PollOutcome::Expired));
-        assert!(pairing.pending(later).is_empty());
-
-        // List first, then poll: the poll must agree too.
-        let second = pairing.hold(request(""), later);
-        assert!(pairing.pending(later + PAIRING_EXPIRY_MS + 1).is_empty());
-        assert!(matches!(
-            pairing.poll(&second, later + PAIRING_EXPIRY_MS + 1),
-            PollOutcome::Expired
-        ));
     }
 }

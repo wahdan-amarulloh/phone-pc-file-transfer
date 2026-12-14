@@ -14,9 +14,10 @@
 //! faces read at runtime, handed over by the control face only after it was
 //! saved, so the settings file is merely the adapter that persists it.
 //!
-//! Expiry is evaluated lazily (issue #78): a pending request whose
-//! `asked_ms + expiry` has passed reads as `expired` on the poll and on the
-//! pending list, and is not offered for approval; no background timer runs.
+//! Expiry is evaluated by [`pairing::Pairing`]: every entry point there sweeps
+//! (issue #78), so a pending request whose `asked_ms + expiry` has passed reads
+//! as `expired` on the poll and on the pending list, and is not offered for
+//! approval; no background timer runs.
 
 use std::path::{Path, PathBuf};
 use std::sync::MutexGuard;
@@ -33,7 +34,7 @@ use crate::{
 /// page a Device opens in its browser, and the Companion App, the Android app
 /// running on the Device.
 ///
-/// A `Device`, a `Session` and the held `PairingRequest` carry this instead of
+/// A `Device` and a `Session` carry this instead of
 /// a bare string (issue #97), so the kind is compared as a type; only
 /// [`ClientKind::as_str`] knows the wire spelling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,20 +110,6 @@ pub(crate) struct Session {
     pub(crate) session_id: String,
     pub(crate) device_id: String,
     pub(crate) kind: ClientKind,
-}
-
-/// The state of a held Pairing request (issue #78).
-///
-/// `pending` is the only mutable-from state: it moves to `approved` (the
-/// control face approved, creating the Device and its Session), `denied` (the
-/// control face denied) or `expired` (lazily, once `asked_ms + expiry` has
-/// passed).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PairingState {
-    Pending,
-    Approved,
-    Denied,
-    Expired,
 }
 
 /// The state of a Transfer row (issue #88): `running` while the Host writes the
