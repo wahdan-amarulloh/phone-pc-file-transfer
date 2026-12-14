@@ -80,6 +80,22 @@ async fn start_serves_the_web_client_page_over_http() {
             "the Web Client page has the {element} element, got: {page}"
         );
     }
+    // The connected view also carries the browse markup of issue #120: the
+    // Shared Folders section with its roots list, the listing section for one
+    // folder level, a breadcrumb/back control and the inline error element.
+    for element in [
+        "id=\"browse\"",
+        "id=\"roots\"",
+        "id=\"listing\"",
+        "id=\"listing-entries\"",
+        "id=\"breadcrumb-back\"",
+        "id=\"browse-error\"",
+    ] {
+        assert!(
+            page.contains(element),
+            "the Web Client page has the browse {element} element, got: {page}"
+        );
+    }
 
     host.stop().await;
 }

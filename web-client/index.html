@@ -70,6 +70,69 @@
         opacity: 0.5;
         cursor: not-allowed;
       }
+      #listing-entries {
+        display: grid;
+        gap: 0.5rem;
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .entry {
+        display: grid;
+        grid-template-columns: 1fr auto auto;
+        gap: 0.75rem;
+        align-items: baseline;
+      }
+      .entry-name {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      a.entry-name {
+        font-weight: inherit;
+        color: inherit;
+        text-decoration: underline;
+      }
+      .entry-size,
+      .entry-modified {
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      button.entry-name {
+        font: inherit;
+        font-weight: 600;
+        padding: 0;
+        border: none;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        text-align: left;
+        overflow-wrap: anywhere;
+        justify-self: start;
+      }
+      button.entry-name:hover {
+        background: transparent;
+        text-decoration: underline;
+      }
+      #roots {
+        display: grid;
+        gap: 0.5rem;
+        justify-items: start;
+      }
+      #breadcrumb {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.25rem;
+        align-items: baseline;
+      }
+      #breadcrumb .sep {
+        opacity: 0.6;
+      }
+      #breadcrumb a {
+        color: inherit;
+      }
+      .empty-note {
+        opacity: 0.75;
+      }
     </style>
   </head>
   <body>
@@ -101,6 +164,17 @@
       <section id="connected" hidden>
         <p><span id="connected-label"></span> <span id="device-name"></span></p>
         <button id="sign-out" type="button"></button>
+        <section id="browse" hidden>
+          <p class="browse-title" id="roots-title"></p>
+          <nav id="roots" aria-label="Shared Folders"></nav>
+          <section id="listing" hidden>
+            <nav id="breadcrumb" aria-label="Breadcrumb"></nav>
+            <button id="breadcrumb-back" type="button"></button>
+            <p id="listing-empty" class="empty-note" hidden></p>
+            <ul id="listing-entries"></ul>
+            <p id="browse-error" role="alert" hidden></p>
+          </section>
+        </section>
       </section>
 
       <section id="stopped" hidden>
@@ -133,6 +207,13 @@
         signOut: "Sign out",
         stopped: "The Host stopped — rejoin when it is back.",
         rejoin: "Rejoin",
+        sharedFolders: "Shared Folders",
+        noSharedFolders: "This Host shares no folders yet.",
+        backToRoots: "Shared Folders",
+        upOneLevel: "Back",
+        emptyFolder: "This folder is empty.",
+        browseFailed: "The folder could not be read.",
+        sizeUnavailable: "",
       };
 
       const SECTIONS = ["loading", "join", "pending", "connected", "stopped"];
@@ -156,7 +237,21 @@
         signOut: document.getElementById("sign-out"),
         stoppedMessage: document.getElementById("stopped-message"),
         rejoin: document.getElementById("rejoin"),
+        browse: document.getElementById("browse"),
+        rootsTitle: document.getElementById("roots-title"),
+        roots: document.getElementById("roots"),
+        listing: document.getElementById("listing"),
+        breadcrumb: document.getElementById("breadcrumb"),
+        breadcrumbBack: document.getElementById("breadcrumb-back"),
+        listingEmpty: document.getElementById("listing-empty"),
+        listingEntries: document.getElementById("listing-entries"),
+        browseError: document.getElementById("browse-error"),
       };
+
+      // Where the browse view currently stands: the Shared Folder's id and
+      // name, and the folder path inside it ("/"-joined decoded segments,
+      // empty at the root).
+      const browseState = { rootId: null, rootName: "", path: "" };
 
       let pollTimer = null;
       let countdownTimer = null;
@@ -553,6 +648,300 @@
         view.deviceName.textContent =
           session && session.device ? session.device.display_name : "";
         show("connected");
+        await renderRoots();
+      }
+
+      // Browse view: the Shared Folders from GET /api/roots, in the Host's
+      // order (docs/host-api.md §5.1). A 401 means the Session is gone and
+      // returns to the join view.
+      async function renderRoots() {
+        browseState.rootId = null;
+        browseState.rootName = "";
+        browseState.path = "";
+        view.rootsTitle.textContent = STRINGS.sharedFolders;
+        view.roots.textContent = "";
+        view.listing.hidden = true;
+        view.browseError.hidden = true;
+        view.listingEntries.textContent = "";
+        view.browse.hidden = false;
+        view.rootsTitle.hidden = false;
+        let response;
+        try {
+          response = await request("/api/roots");
+        } catch {
+          hostStopped();
+          return;
+        }
+        if (await sessionEnded(response)) {
+          return;
+        }
+        if (!response.ok) {
+          await showBrowseError(response);
+          return;
+        }
+        const body = await response.json();
+        const roots = body && Array.isArray(body.roots) ? body.roots : [];
+        if (roots.length === 0) {
+          const note = document.createElement("p");
+          note.className = "empty-note";
+          note.textContent = STRINGS.noSharedFolders;
+          view.roots.replaceChildren(note);
+          return;
+        }
+        const rows = roots.map((root) => {
+          const row = document.createElement("button");
+          row.type = "button";
+          row.className = "entry-name";
+          row.textContent = root && root.name ? root.name : "";
+          row.addEventListener("click", () => openRoot(root));
+          return row;
+        });
+        view.roots.replaceChildren(...rows);
+      }
+
+      // Opens one Shared Folder: its listing starts at the root path.
+      function openRoot(root) {
+        if (!root || !root.root_id) {
+          return;
+        }
+        browseState.rootId = root.root_id;
+        browseState.rootName = root.name || "";
+        browseState.path = "";
+        loadListing();
+      }
+
+      // Opens one folder inside the current Shared Folder.
+      function openFolder(name) {
+        browseState.path = browseState.path
+          ? browseState.path + "/" + name
+          : name;
+        loadListing();
+      }
+
+      // Back walks up one level at a time; at a Shared Folder's root it
+      // returns to the Shared Folder list.
+      function browseBack() {
+        if (browseState.rootId === null) {
+          return;
+        }
+        if (browseState.path === "") {
+          renderRoots();
+          return;
+        }
+        const segments = browseState.path.split("/");
+        segments.pop();
+        browseState.path = segments.join("/");
+        loadListing();
+      }
+
+      // One listing level (docs/host-api.md §5.2): folders before files,
+      // case-insensitive by name with the raw name as the tie-break.
+      function sortEntries(entries) {
+        return entries.slice().sort((a, b) => {
+          const aFolder = a && a.kind === "folder";
+          const bFolder = b && b.kind === "folder";
+          if (aFolder !== bFolder) {
+            return aFolder ? -1 : 1;
+          }
+          const aName = typeof a.name === "string" ? a.name : "";
+          const bName = typeof b.name === "string" ? b.name : "";
+          const aFolded = aName.toLowerCase();
+          const bFolded = bName.toLowerCase();
+          if (aFolded !== bFolded) {
+            return aFolded < bFolded ? -1 : 1;
+          }
+          return aName < bName ? -1 : aName > bName ? 1 : 0;
+        });
+      }
+
+      // The path query parameter: every segment percent-encoded on its own,
+      // never the slashes (docs/host-api.md §5.2).
+      function encodedPath(path) {
+        if (path === "") {
+          return "";
+        }
+        return path.split("/").map(encodeURIComponent).join("/");
+      }
+
+      // A file's download href (docs/host-api.md §5.3): the browser's own
+      // download manager takes over, and the Host's Content-Disposition names
+      // the saved file.
+      function fileHref(name) {
+        return (
+          "/api/files/" +
+          encodeURIComponent(browseState.rootId) +
+          "/" +
+          encodedPath(browseState.path ? browseState.path + "/" + name : name)
+        );
+      }
+
+      // Human-readable size, binary units; folders show none.
+      function humanSize(size) {
+        if (typeof size !== "number" || !Number.isFinite(size)) {
+          return STRINGS.sizeUnavailable;
+        }
+        const units = ["B", "KB", "MB", "GB", "TB"];
+        let value = size;
+        let unit = 0;
+        while (value >= 1024 && unit < units.length - 1) {
+          value /= 1024;
+          unit += 1;
+        }
+        const rounded = unit === 0 ? String(value) : value.toFixed(1);
+        return rounded + " " + units[unit];
+      }
+
+      // The modified time from modified_ms, in the browser's locale.
+      function modifiedTime(modifiedMs) {
+        const date = new Date(modifiedMs);
+        return Number.isNaN(date.getTime()) ? "" : date.toLocaleString();
+      }
+
+      // Renders the current browseState: the breadcrumb (each level a link,
+      // the last one plain), the Back control and the entries.
+      function renderBreadcrumb() {
+        const parts = [];
+        const rootLink = document.createElement("a");
+        rootLink.href = "#";
+        rootLink.textContent = browseState.rootName || STRINGS.sharedFolders;
+        rootLink.addEventListener("click", (event) => {
+          event.preventDefault();
+          browseState.path = "";
+          loadListing();
+        });
+        parts.push(rootLink);
+        const segments = browseState.path.split("/").filter(Boolean);
+        let walked = "";
+        for (const [index, segment] of segments.entries()) {
+          const separator = document.createElement("span");
+          separator.className = "sep";
+          separator.textContent = "/";
+          parts.push(separator);
+          walked = walked ? walked + "/" + segment : segment;
+          if (index === segments.length - 1) {
+            const here = document.createElement("span");
+            here.textContent = segment;
+            parts.push(here);
+          } else {
+            const step = walked;
+            const link = document.createElement("a");
+            link.href = "#";
+            link.textContent = segment;
+            link.addEventListener("click", (event) => {
+              event.preventDefault();
+              browseState.path = step;
+              loadListing();
+            });
+            parts.push(link);
+          }
+        }
+        view.breadcrumb.replaceChildren(...parts);
+        view.breadcrumbBack.textContent =
+          browseState.path === "" ? STRINGS.backToRoots : STRINGS.upOneLevel;
+      }
+
+      // Fetches and renders one level of the current Shared Folder. A 400
+      // invalid_path, 403 outside_root or 404 not_found shows the envelope's
+      // message inline and leaves navigation usable; a 401 returns to the
+      // join view; only a network failure is the Host-stopped view.
+      async function loadListing() {
+        view.browseError.hidden = true;
+        view.listingEntries.replaceChildren();
+        view.listingEmpty.hidden = true;
+        view.browse.hidden = false;
+        view.rootsTitle.hidden = true;
+        view.listing.hidden = false;
+        // The breadcrumb and Back render from page state before the request,
+        // so a failed listing still leaves the way up usable.
+        renderBreadcrumb();
+        view.breadcrumbBack.disabled = true;
+        let response;
+        try {
+          response = await request(
+            "/api/list/" +
+              encodeURIComponent(browseState.rootId) +
+              "?path=" +
+              encodedPath(browseState.path)
+          );
+        } catch {
+          hostStopped();
+          return;
+        }
+        view.breadcrumbBack.disabled = false;
+        if (await sessionEnded(response)) {
+          return;
+        }
+        if (!response.ok) {
+          await showBrowseError(response);
+          return;
+        }
+        const body = await response.json();
+        const entries = sortEntries(
+          body && Array.isArray(body.entries) ? body.entries : []
+        );
+        if (entries.length === 0) {
+          view.listingEmpty.textContent = STRINGS.emptyFolder;
+          view.listingEmpty.hidden = false;
+          return;
+        }
+        const rows = entries.map((entry) => {
+          const row = document.createElement("li");
+          row.className = "entry";
+          const name = typeof entry.name === "string" ? entry.name : "";
+          if (entry && entry.kind === "folder") {
+            const folder = document.createElement("button");
+            folder.type = "button";
+            folder.className = "entry-name";
+            folder.textContent = name;
+            folder.addEventListener("click", () => openFolder(name));
+            row.replaceChildren(folder);
+          } else {
+            const file = document.createElement("a");
+            file.className = "entry-name";
+            file.href = fileHref(name);
+            file.textContent = name;
+            row.replaceChildren(file);
+          }
+          const size = document.createElement("span");
+          size.className = "entry-size";
+          size.textContent =
+            entry && entry.kind === "folder"
+              ? ""
+              : humanSize(entry && entry.size);
+          const modified = document.createElement("span");
+          modified.className = "entry-modified";
+          modified.textContent = modifiedTime(entry && entry.modified_ms);
+          row.append(size, modified);
+          return row;
+        });
+        view.listingEntries.replaceChildren(...rows);
+      }
+
+      // A 401 session_required from a browse call: the Session is gone and
+      // the page returns to the join view. Returns true when handled.
+      async function sessionEnded(response) {
+        if (response.status !== 401) {
+          return false;
+        }
+        await renderJoin();
+        return true;
+      }
+
+      // Shows the error envelope's message inline in the browse view, keeping
+      // whatever navigation the caller left in place (docs/host-api.md §1).
+      async function showBrowseError(response) {
+        let message = STRINGS.browseFailed;
+        try {
+          const body = await response.json();
+          if (body && body.error && body.error.message) {
+            message = body.error.message;
+          }
+        } catch {
+          // The default text above stands in for an unreadable envelope.
+        }
+        view.browse.hidden = false;
+        view.browseError.textContent = message;
+        view.browseError.hidden = false;
       }
 
       // Sign-out ends the Session and returns to the join view.
@@ -573,6 +962,7 @@
       view.tryAgain.addEventListener("click", join);
       view.signOut.addEventListener("click", signOut);
       view.rejoin.addEventListener("click", boot);
+      view.breadcrumbBack.addEventListener("click", browseBack);
       boot();
     </script>
   </body>
