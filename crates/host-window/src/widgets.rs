@@ -3,9 +3,10 @@
 //! `InlineBanner`, `TextField`, `Dropdown` and `Toggle`.
 //!
 //! These are small, dependency-free building blocks for the shell, not a theme
-//! system. Each takes an id and an accessible label so headless tests can find
-//! and assert on them. Interaction (click handlers, focus, key handling) is
-//! wired by the owner so the atoms stay presentational.
+//! system. Each exposes its state so headless tests can find and assert on it;
+//! most take their accessible label themselves, while the Toggle is
+//! presentational — its owner supplies the label with `.aria_label(...)`.
+//! Interaction (click handlers, focus, key handling) is wired by the owner too.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{

@@ -1670,7 +1670,11 @@ mod tests {
         cx.executor().allow_parking();
         let app_data = TempDir::new().expect("the temporary app-data folder should exist");
         seed_start_on_launch(app_data.path(), true);
-        let TestShell { window, .. } = open_shell_window_with_app_data(cx, app_data.path());
+        let TestShell {
+            window,
+            runtime: _runtime,
+            ..
+        } = open_shell_window_with_app_data(cx, app_data.path());
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
