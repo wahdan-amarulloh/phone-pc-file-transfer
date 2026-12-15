@@ -32,10 +32,19 @@ pub(crate) const PARTIALS_DIR: &str = ".host-partials";
 /// store's name is Host-internal: it is never a client file name and never a
 /// client-visible path component, on any platform. The comparison lowercases
 /// with Unicode [`str::to_lowercase`], the same fold [`assign_final_name`] and
-/// [`dir_names_lowercase`] use, so every spelling Windows folds onto the same
-/// folder — `.HOST-PARTIALS` included — is refused.
+/// [`dir_names_lowercase`] use, and trims trailing dots and spaces the way
+/// Windows names folders, so every spelling Windows folds onto the same folder
+/// — `.HOST-PARTIALS`, `.host-partials.`, `.host-partials ` included — is
+/// refused.
 pub(crate) fn is_partials_dir_name(name: &str) -> bool {
-    name.to_lowercase() == PARTIALS_DIR
+    folded_partials_name(name) == PARTIALS_DIR
+}
+
+/// `name` lowercased with its trailing dots and spaces trimmed (issue #113):
+/// the one fold every reserved-name comparison uses, so a name and the folder
+/// Windows would create from it cannot disagree.
+fn folded_partials_name(name: &str) -> String {
+    name.to_lowercase().trim_end_matches(['.', ' ']).to_string()
 }
 
 /// Whether the canonical `path` lies inside the Partials store under the
@@ -309,6 +318,14 @@ fn resolve(
                     // A race moved the folder out between the create and the
                     // canonicalize: refuse it.
                     return Err(ReceiveError::OutsideRoot);
+                }
+                // The requested segments were already folded, but Windows
+                // normalizes the folder it actually creates (trailing dots and
+                // spaces, a short name), so the same canonical check runs here:
+                // a create must never hand back the Host's own Partial store
+                // (issue #113).
+                if is_inside_partials(root, &canonical) {
+                    return Err(ReceiveError::InvalidPath);
                 }
                 return Ok(Some(canonical));
             }

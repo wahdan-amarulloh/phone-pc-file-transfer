@@ -39,7 +39,7 @@ Every HTTP error uses one envelope:
 | Code | Status | Meaning |
 |---|---|---|
 | `invalid_request` | 400 | Malformed JSON or a missing required field |
-| `invalid_path` | 400 | Bad percent-encoding, a `.` or `..` segment, or a backslash |
+| `invalid_path` | 400 | Bad percent-encoding, a `.` or `..` segment, a backslash, a destination folder that names the Host's own Partial store, or an existing destination component that is a file rather than a folder |
 | `session_required` | 401 | No live Session cookie |
 | `invalid_credential` | 401 | Wrong password or unknown device token |
 | `invalid_pair_token` | 401 | The Pairing Token is expired, used, or unknown |
@@ -65,7 +65,7 @@ Times are integer milliseconds since the Unix epoch, field names suffixed `_ms`.
 
 ### Paths and path safety
 
-Paths are `/`-separated UTF-8 segments, each percent-encoded in URLs. The Host decodes them, canonicalizes the result, and refuses (`403 outside_root`) anything that resolves outside its root, including through symbolic links or junctions. Segments that are empty, `.`, `..`, or contain a backslash or a control character are refused (`400 invalid_path`). The Host never follows a link out of a root, and the Receive Folder paths obey the same rule.
+Paths are `/`-separated UTF-8 segments, each percent-encoded in URLs. The Host decodes them, canonicalizes the result, and refuses (`403 outside_root`) anything that resolves outside its root, including through symbolic links or junctions. Segments that are empty, `.`, `..`, or contain a backslash or a control character are refused (`400 invalid_path`). The Host never follows a link out of a root, and the Receive Folder paths obey the same rule. A Receive Folder destination that names the Host's own Partial store, or whose existing component is a file rather than a folder, is `400 invalid_path` too (§6.2, §6.3).
 
 On Windows the Host replaces each illegal filename character (`< > : " / \ | ? *` and control characters) with `_`, trims trailing dots and spaces, and avoids reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). The Web Client and the Companion App see the result as `final_name` and must show that name, never the source name, in a Transfer row.
 
@@ -349,7 +349,7 @@ GET /api/receive/resume?name=VID_20261128.mp4&size=123456789&modified_ms=1730000
 {"match": null}
 ```
 
-`folder` is the destination under the Receive Folder; empty or absent means the Receive Folder itself. `source_path` is the Device-side path when the Companion App has one; a Web Client omits it. A `folder` that escapes its root is 403 `outside_root`.
+`folder` is the destination under the Receive Folder; empty or absent means the Receive Folder itself. `source_path` is the Device-side path when the Companion App has one; a Web Client omits it. A `folder` that escapes its root is 403 `outside_root`. A `folder` that names the Host's own Partial store (any spelling, in any depth) or whose existing component is a file rather than a folder is 400 `invalid_path`.
 
 ### 6.3 `POST /api/receive`
 
@@ -367,7 +367,7 @@ Fresh Transfer: **201**; resumed Partial: **200**. Both return the Transfer obje
 {"transfer_id": "t_88ad", "direction": "device_to_host", "name": "VID_20261128.mp4", "final_name": "VID_20261128.mp4", "size": 123456789, "bytes": 52428800, "state": "running", "reason": null, "device_id": "dev_9f3a", "folder_transfer_id": null, "created_ms": 1730200000000, "final_folder": "Phone backups/2026", "poll_after_ms": null}
 ```
 
-`state` is `running` when a slot is free (the default limit is **3** Transfers, the rest queue in arrival order, first in first out) and `queued` otherwise. A queued response includes `poll_after_ms`; the Companion App may also wait for the Transfer event on the socket. `bytes` is the number of bytes already held, so the Companion App starts sending at that offset. The Host creates a missing destination folder, applies the name rules of §1, and never overwrites an existing file: a collision becomes `name (2).ext` and is reported as `final_name`.
+`state` is `running` when a slot is free (the default limit is **3** Transfers, the rest queue in arrival order, first in first out) and `queued` otherwise. A queued response includes `poll_after_ms`; the Companion App may also wait for the Transfer event on the socket. `bytes` is the number of bytes already held, so the Companion App starts sending at that offset. The Host creates a missing destination folder, applies the name rules of §1, and never overwrites an existing file: a collision becomes `name (2).ext` and is reported as `final_name`. The destination folder is refused with 403 `outside_root` when it escapes the Receive Folder, and with 400 `invalid_path` when it names the Host's own Partial store (any spelling Windows folds onto it, at any depth) or an existing component of it is a file rather than a folder.
 
 ### 6.4 `PUT /api/receive/{transfer_id}`
 

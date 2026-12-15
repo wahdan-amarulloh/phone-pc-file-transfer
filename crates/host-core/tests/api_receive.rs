@@ -886,9 +886,16 @@ async fn the_partials_store_name_is_not_a_file_name() {
 
     // The store's name is Host-internal; accepting it as a final name would
     // collide with the store folder at finalize (issue #113). Windows folds
-    // file names case-insensitively, so every casing of the reserved name is
-    // refused, compared the same way the final-name assignment folds.
-    for name in [".host-partials", ".HOST-PARTIALS"] {
+    // file names case-insensitively and strips trailing dots and spaces, so
+    // every spelling that names the same folder — `.HOST-PARTIALS`,
+    // `.host-partials.`, `.host-partials ` — is refused, compared the same way
+    // the final-name assignment folds.
+    for name in [
+        ".host-partials",
+        ".HOST-PARTIALS",
+        ".host-partials.",
+        ".host-partials ",
+    ] {
         let (status, body) = post_receive(&host, &receive_body(name, 10, 5, None, None)).await;
         assert_eq!(
             status, 400,
@@ -917,8 +924,18 @@ async fn the_partials_store_is_not_a_destination_folder() {
     pair_companion(&host, "Pixel 6a").await;
 
     // The Host's own Partial store is never a destination, on either route and
-    // under any casing, at any depth (issue #113).
-    for folder in [".host-partials", ".HOST-PARTIALS", "nested/.host-partials"] {
+    // under any casing, at any depth (issue #113). Windows strips a component's
+    // trailing dots and spaces when it names the folder, so `.host-partials.`
+    // and `.host-partials ` name the store too — and the store does not exist
+    // yet here, so a `create` would be the request that makes it.
+    for folder in [
+        ".host-partials",
+        ".HOST-PARTIALS",
+        "nested/.host-partials",
+        ".host-partials.",
+        ".host-partials ",
+        "new/.host-partials.",
+    ] {
         let (status, body) =
             post_receive(&host, &receive_body("clip.mp4", 10, 5, None, Some(folder))).await;
         assert_eq!(
@@ -935,7 +952,9 @@ async fn the_partials_store_is_not_a_destination_folder() {
         assert_eq!(error_code(&body), "invalid_path");
     }
 
-    // Nothing was created or half-created by the refused requests.
+    // Nothing was created or half-created by the refused requests — and in
+    // particular the create path never made the store itself: the Receive
+    // Folder holds no entry at all.
     assert!(
         host.transfers().is_empty(),
         "refused destinations open no Transfer, got: {:?}",
@@ -945,6 +964,15 @@ async fn the_partials_store_is_not_a_destination_folder() {
         files_under(host.receive_folder()).is_empty(),
         "a refused destination writes nothing, got: {:?}",
         files_under(host.receive_folder())
+    );
+    let entries: Vec<String> = std::fs::read_dir(host.receive_folder())
+        .expect("the Receive Folder lists")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "a refused destination creates no folder, not even the store: {entries:?}"
     );
 
     // A destination that resolves into the store through a Device-created link
