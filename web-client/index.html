@@ -9,6 +9,38 @@
         color-scheme: light dark;
         font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
         line-height: 1.5;
+        /* The semantic colour tokens of docs/design/web-client-tokens.json,
+           light theme; the dark twin follows in the media query below. */
+        --background: #f6f7f9;
+        --surface: #ffffff;
+        --surface-raised: #f0f2f5;
+        --border: #dfe3ea;
+        --border-strong: #c4cad5;
+        --text: #14171c;
+        --text-muted: #4a5365;
+        --accent: #0b66d0;
+        --accent-subtle: #dbe9fb;
+        --success: #0f7a4a;
+        --warning: #8a5a00;
+        --danger: #c0262d;
+        --focus-ring: #0b66d0;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --background: #14161a;
+          --surface: #1b1e24;
+          --surface-raised: #232730;
+          --border: #2b303b;
+          --border-strong: #3a4150;
+          --text: #e7eaf0;
+          --text-muted: #a3abbb;
+          --accent: #4da3ff;
+          --accent-subtle: #1e3a5c;
+          --success: #3dd68c;
+          --warning: #f5b544;
+          --danger: #ff6b6b;
+          --focus-ring: #4da3ff;
+        }
       }
       body {
         margin: 0;
@@ -79,7 +111,7 @@
       }
       .entry {
         display: grid;
-        grid-template-columns: 1fr auto auto;
+        grid-template-columns: 1fr auto auto auto;
         gap: 0.75rem;
         align-items: baseline;
       }
@@ -139,6 +171,93 @@
       .empty-note {
         opacity: 0.75;
       }
+      /* The page-tracked downloads (issue #121) reuse the design's transfer
+         row: a name, a state word, a determinate bar and a byte count, with
+         the tokens above for light and dark. */
+      #tracked-downloads {
+        margin-top: 1rem;
+      }
+      #tracked-title {
+        font-size: 1rem;
+        margin: 0 0 0.5rem;
+      }
+      #tracked-list {
+        display: grid;
+        gap: 0.5rem;
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      .tracked {
+        display: grid;
+        gap: 0.25rem;
+        padding: 0.5rem 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        background: var(--surface-raised);
+      }
+      .tracked-name {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .tracked[data-state="failed"] .tracked-state {
+        color: var(--danger);
+        font-weight: 600;
+      }
+      .tracked[data-state="paused"] .tracked-state {
+        color: var(--warning);
+        font-weight: 600;
+      }
+      .tracked[data-state="done"] .tracked-state {
+        color: var(--success);
+        font-weight: 600;
+      }
+      .tracked-bar {
+        height: 0.5rem;
+        border-radius: 0.25rem;
+        background: var(--border);
+        overflow: hidden;
+      }
+      .tracked-fill {
+        height: 100%;
+        width: 0;
+        background: var(--accent);
+      }
+      .tracked[data-state="done"] .tracked-fill {
+        background: var(--success);
+      }
+      .tracked[data-state="failed"] .tracked-fill {
+        background: var(--danger);
+      }
+      .tracked-count,
+      .tracked-message {
+        font-size: 0.8125rem;
+        color: var(--text-muted);
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
+      .tracked-resume {
+        justify-self: start;
+        border-color: var(--border-strong);
+      }
+      /* The live status region announces without being visible. */
+      .visually-hidden {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        margin: -1px;
+        padding: 0;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+        border: 0;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .tracked-fill,
+        .tracked-bar {
+          transition: none;
+        }
+      }
     </style>
   </head>
   <body>
@@ -180,6 +299,11 @@
             <ul id="listing-entries"></ul>
           </section>
           <p id="browse-error" role="alert" hidden></p>
+          <section id="tracked-downloads" hidden aria-labelledby="tracked-title">
+            <h2 id="tracked-title"></h2>
+            <ul id="tracked-list"></ul>
+          </section>
+          <p id="tracked-status" class="visually-hidden" role="status" aria-live="polite"></p>
         </section>
       </section>
 
@@ -220,6 +344,23 @@
         emptyFolder: "This folder is empty.",
         breadcrumbLabel: "Breadcrumb",
         browseFailed: "The folder could not be read.",
+        trackedDownloads: "Downloads",
+        downloadWithResume: "Download with resume",
+        running: "Downloading",
+        paused: "Paused",
+        failed: "Failed",
+        done: "Done",
+        resume: "Resume",
+        downloadProgress: "{bytes} of {size} · {pct}%",
+        downloadInterrupted: "Interrupted · resumes from {bytes}",
+        downloadRestarted: "The file changed, so the download restarted from zero.",
+        downloadSizeMismatch: "The download ended at {bytes} of {size} bytes, so nothing was saved.",
+        downloadFailedFallback: "The download could not continue.",
+        downloadSaved: "Saved {name}.",
+        downloadFailedAnnounce: "{name} failed: {message}",
+        downloadPausedAnnounce: "{name} paused.",
+        downloadResumedAnnounce: "{name} resumed.",
+        downloadDoneAnnounce: "{name} downloaded.",
       };
 
       const SECTIONS = ["loading", "join", "pending", "connected", "stopped"];
@@ -252,12 +393,25 @@
         listingEmpty: document.getElementById("listing-empty"),
         listingEntries: document.getElementById("listing-entries"),
         browseError: document.getElementById("browse-error"),
+        trackedDownloads: document.getElementById("tracked-downloads"),
+        trackedTitle: document.getElementById("tracked-title"),
+        trackedList: document.getElementById("tracked-list"),
+        trackedStatus: document.getElementById("tracked-status"),
       };
 
       // Where the browse view currently stands: the Shared Folder's id and
       // name, and the folder path inside it ("/"-joined decoded segments,
       // empty at the root).
       const browseState = { rootId: null, rootName: "", path: "" };
+
+      // The page-tracked, resumable downloads of issue #121. Each record keeps
+      // everything this page knows about one download — its root and path,
+      // the real Content-Disposition name, the size and ETag from the first
+      // response, the bytes held, and the chunks received so far — so an
+      // interruption pauses the record and Resume continues it. The bytes
+      // live in memory: this is the bounded path (see web-client/README.md).
+      const trackedDownloads = [];
+      let trackedSeq = 0;
 
       let pollTimer = null;
       let countdownTimer = null;
@@ -321,6 +475,7 @@
         // rather than the ariaLabel IDL property, which older phone browsers
         // lack.
         view.breadcrumb.setAttribute("aria-label", STRINGS.breadcrumbLabel);
+        view.trackedTitle.textContent = STRINGS.trackedDownloads;
       }
 
       // The Host is the only server (ADR 0002), so every call is same-origin.
@@ -428,6 +583,7 @@
       async function renderJoin(tokenSpent) {
         stopPolling();
         resetJoinState();
+        resetTracked();
         view.joinNote.textContent = STRINGS.joinOpen;
         if (tokenSpent) {
           view.tokenFallback.hidden = false;
@@ -918,6 +1074,8 @@
           const row = document.createElement("li");
           row.className = "entry";
           const name = typeof entry.name === "string" ? entry.name : "";
+          // Files get both download paths; folders get neither.
+          let resumeName = null;
           if (entry && entry.kind === "folder") {
             const folder = document.createElement("button");
             folder.type = "button";
@@ -931,6 +1089,7 @@
             file.href = fileHref(name);
             file.textContent = name;
             row.replaceChildren(file);
+            resumeName = name;
           }
           const size = document.createElement("span");
           size.className = "entry-size";
@@ -942,6 +1101,19 @@
           modified.className = "entry-modified";
           modified.textContent = modifiedTime(entry && entry.modified_ms);
           row.append(size, modified);
+          // The tracked, resumable path (issue #121): the plain link above
+          // stays the browser-manager default; this action hands the file to
+          // the page's own download list.
+          if (resumeName !== null) {
+            const tracked = document.createElement("button");
+            tracked.type = "button";
+            tracked.className = "entry-resume";
+            tracked.textContent = STRINGS.downloadWithResume;
+            tracked.addEventListener("click", () =>
+              startTrackedDownload(resumeName)
+            );
+            row.append(tracked);
+          }
           return row;
         });
         view.listingEntries.replaceChildren(...rows);
@@ -974,6 +1146,409 @@
         }
         view.browseError.textContent = message;
         view.browseError.hidden = false;
+      }
+
+      // ---- Page-tracked, resumable downloads (issue #121) ----
+      //
+      // This is the in-page path alongside 53-a's plain `<a>` download, which
+      // stays the default. The page fetches /api/files itself, counts the
+      // bytes it holds, and resumes with `Range` plus `If-Range` per the
+      // host_to_device contract of docs/host-api.md §5.3. It reads nothing
+      // from the Progress Feed (issue #53-c owns that): the row counts only
+      // what this page holds.
+
+      // Starts a tracked download for one file entry of the current listing.
+      // The root and folder path are copied into the record, so browsing
+      // elsewhere never moves the download.
+      function startTrackedDownload(name) {
+        if (browseState.rootId === null) {
+          return;
+        }
+        trackedSeq += 1;
+        const record = {
+          key: "tracked-" + trackedSeq,
+          rootId: browseState.rootId,
+          path: browseState.path ? browseState.path + "/" + name : name,
+          name: name,
+          size: null,
+          etag: null,
+          held: 0,
+          chunks: [],
+          state: "running",
+          message: "",
+          lastRenderMs: 0,
+        };
+        trackedDownloads.push(record);
+        renderTracked();
+        runTrackedDownload(record);
+      }
+
+      // The file URL for a record (docs/host-api.md §5.3), built from the
+      // record's own root and path, percent-encoded per segment.
+      function trackedFileUrl(record) {
+        return (
+          "/api/files/" +
+          encodeURIComponent(record.rootId) +
+          "/" +
+          encodedPath(record.path)
+        );
+      }
+
+      // One request-and-stream cycle for a record. A resume re-issues the
+      // same GET with `Range: bytes=<held>-` and `If-Range: <etag>`; a fresh
+      // start is a plain GET.
+      async function runTrackedDownload(record) {
+        record.state = "running";
+        record.message = "";
+        renderTracked();
+        const headers = {};
+        if (record.held > 0) {
+          headers["Range"] = "bytes=" + record.held + "-";
+          if (record.etag) {
+            headers["If-Range"] = record.etag;
+          }
+        }
+        let response;
+        try {
+          response = await fetch(trackedFileUrl(record), { headers: headers });
+        } catch {
+          // A dropped body or network error pauses the record; the held bytes
+          // stay for Resume.
+          pauseTracked(record);
+          return;
+        }
+
+        // A dead Session leaves no stuck row: the record is dropped and the
+        // page returns to the join view (docs/host-api.md §1).
+        if (response.status === 401) {
+          dropTracked(record);
+          await sessionEnded(response);
+          return;
+        }
+        // The range starts at or beyond the end: the source must be shorter
+        // than what was held, so start over cleanly (§5.3).
+        if (response.status === 416) {
+          restartTracked(record);
+          return runTrackedDownload(record);
+        }
+        if (!response.ok) {
+          record.state = "failed";
+          record.message = await errorMessage(response);
+          renderTracked();
+          announceTracked(
+            STRINGS.downloadFailedAnnounce
+              .replace("{name}", record.name)
+              .replace("{message}", record.message)
+          );
+          return;
+        }
+
+        if (response.status === 206) {
+          // A 206 must start exactly at the offset this page holds; anything
+          // else cannot be appended safely, so the record restarts.
+          const range = parseContentRange(
+            response.headers.get("Content-Range")
+          );
+          if (!range || range.start !== record.held) {
+            restartTracked(record);
+            return runTrackedDownload(record);
+          }
+          if (range.size !== null) {
+            record.size = range.size;
+          }
+        } else {
+          // A 200 is the whole file from zero. After an interruption that is
+          // a changed source: the held bytes are discarded and the download
+          // says so (§5.3).
+          if (record.held > 0) {
+            restartTracked(record);
+          }
+          const length = parseInt(response.headers.get("Content-Length"), 10);
+          if (Number.isFinite(length)) {
+            record.size = length;
+          }
+        }
+        // The validators for the next resume, and the real name the Host
+        // saves under (`filename*=UTF-8''…` first, then `filename`).
+        const etag = response.headers.get("ETag");
+        if (etag) {
+          record.etag = etag;
+        }
+        const disposition = nameFromDisposition(
+          response.headers.get("Content-Disposition")
+        );
+        if (disposition) {
+          record.name = disposition;
+        }
+        renderTracked();
+        await readTrackedBody(record, response);
+      }
+
+      // Streams the response body into the record, updating the row as bytes
+      // land. Any stream error pauses the record with the bytes it holds.
+      async function readTrackedBody(record, response) {
+        if (!response.body) {
+          // A browser without streaming: read the body whole.
+          try {
+            const buffer = await response.arrayBuffer();
+            absorbTrackedChunk(record, new Uint8Array(buffer));
+          } catch {
+            pauseTracked(record);
+            return;
+          }
+          completeTracked(record);
+          return;
+        }
+        const reader = response.body.getReader();
+        try {
+          for (;;) {
+            const step = await reader.read();
+            if (step.done) {
+              break;
+            }
+            absorbTrackedChunk(record, step.value);
+            // The row re-renders at most every 250 ms while streaming, so a
+            // large file does not rebuild the list per chunk.
+            const now = Date.now();
+            if (now - record.lastRenderMs >= 250) {
+              record.lastRenderMs = now;
+              renderTracked();
+            }
+          }
+        } catch {
+          pauseTracked(record);
+          return;
+        }
+        completeTracked(record);
+      }
+
+      function absorbTrackedChunk(record, bytes) {
+        record.chunks.push(bytes);
+        record.held += bytes.byteLength;
+      }
+
+      function restartTracked(record) {
+        record.held = 0;
+        record.chunks = [];
+        record.message = STRINGS.downloadRestarted;
+      }
+
+      function pauseTracked(record) {
+        record.state = "paused";
+        record.message = "";
+        renderTracked();
+        announceTracked(
+          STRINGS.downloadPausedAnnounce.replace("{name}", record.name)
+        );
+      }
+
+      function dropTracked(record) {
+        const index = trackedDownloads.indexOf(record);
+        if (index !== -1) {
+          trackedDownloads.splice(index, 1);
+        }
+        record.chunks = [];
+        renderTracked();
+      }
+
+      // A finished stream: the count must equal the recorded size, or the
+      // row fails and nothing is saved — never a "done" row on a mismatch.
+      function completeTracked(record) {
+        if (record.size === null || record.held !== record.size) {
+          record.state = "failed";
+          record.message = STRINGS.downloadSizeMismatch
+            .replace("{bytes}", humanSize(record.held) || String(record.held))
+            .replace("{size}", humanSize(record.size) || "?");
+          renderTracked();
+          announceTracked(
+            STRINGS.downloadFailedAnnounce
+              .replace("{name}", record.name)
+              .replace("{message}", record.message)
+          );
+          return;
+        }
+        const blob = new Blob(record.chunks, {
+          type: "application/octet-stream",
+        });
+        record.chunks = [];
+        if (blob.size !== record.size) {
+          record.state = "failed";
+          record.message = STRINGS.downloadSizeMismatch
+            .replace("{bytes}", humanSize(blob.size))
+            .replace("{size}", humanSize(record.size));
+          renderTracked();
+          announceTracked(
+            STRINGS.downloadFailedAnnounce
+              .replace("{name}", record.name)
+              .replace("{message}", record.message)
+          );
+          return;
+        }
+        // Save through an object URL and the Content-Disposition name, then
+        // release the URL.
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = record.name || "download";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        record.state = "done";
+        record.message = "";
+        renderTracked();
+        announceTracked(
+          STRINGS.downloadDoneAnnounce.replace("{name}", record.name)
+        );
+      }
+
+      // The error envelope's message (docs/host-api.md §1), or the download
+      // fallback.
+      async function errorMessage(response) {
+        try {
+          const body = await response.json();
+          if (body && body.error && body.error.message) {
+            return body.error.message;
+          }
+        } catch {
+          // The fallback below stands in for an unreadable envelope.
+        }
+        return STRINGS.downloadFailedFallback;
+      }
+
+      // `bytes <start>-<end>/<size>` from a 206 (docs/host-api.md §5.3);
+      // a `*` total means the size is unknown.
+      function parseContentRange(value) {
+        if (!value) {
+          return null;
+        }
+        const match = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(value);
+        if (!match) {
+          return null;
+        }
+        return {
+          start: Number(match[1]),
+          end: Number(match[2]),
+          size: match[3] === "*" ? null : Number(match[3]),
+        };
+      }
+
+      // The real file name from Content-Disposition: `filename*=UTF-8''…`
+      // first (percent-encoded UTF-8), then the quoted or bare `filename`.
+      function nameFromDisposition(value) {
+        if (!value) {
+          return null;
+        }
+        const extended = /filename\*\s*=\s*[^;]*''([^;]+)/i.exec(value);
+        if (extended) {
+          const raw = extended[1].trim().replace(/^"|"$/g, "");
+          try {
+            return decodeURIComponent(raw);
+          } catch {
+            return raw;
+          }
+        }
+        const plain =
+          /filename\s*=\s*"([^"]*)"/i.exec(value) ||
+          /filename\s*=\s*([^;]+)/i.exec(value);
+        return plain ? plain[1].trim().replace(/^"|"$/g, "") : null;
+      }
+
+      // The tracked downloads' list: one row per record, rebuilt from state.
+      function renderTracked() {
+        if (trackedDownloads.length === 0) {
+          view.trackedDownloads.hidden = true;
+          view.trackedList.replaceChildren();
+          return;
+        }
+        view.trackedDownloads.hidden = false;
+        view.trackedList.replaceChildren(...trackedDownloads.map(trackedRow));
+      }
+
+      function trackedRow(record) {
+        const row = document.createElement("li");
+        row.className = "tracked";
+        row.dataset.state = record.state;
+        const name = document.createElement("span");
+        name.className = "tracked-name";
+        name.textContent = record.name;
+        const state = document.createElement("span");
+        state.className = "tracked-state";
+        state.textContent =
+          record.state === "running"
+            ? STRINGS.running
+            : record.state === "paused"
+              ? STRINGS.paused
+              : record.state === "failed"
+                ? STRINGS.failed
+                : STRINGS.done;
+        const bar = document.createElement("div");
+        bar.className = "tracked-bar";
+        bar.setAttribute("role", "progressbar");
+        bar.setAttribute("aria-label", record.name);
+        bar.setAttribute("aria-valuemin", "0");
+        const fill = document.createElement("div");
+        fill.className = "tracked-fill";
+        bar.append(fill);
+        if (record.size !== null && record.size > 0) {
+          const percent = Math.min(
+            100,
+            Math.floor((record.held / record.size) * 100)
+          );
+          bar.setAttribute("aria-valuemax", String(record.size));
+          bar.setAttribute("aria-valuenow", String(record.held));
+          fill.style.width = percent + "%";
+        }
+        const count = document.createElement("span");
+        count.className = "tracked-count";
+        count.textContent =
+          record.size !== null
+            ? STRINGS.downloadProgress
+                .replace("{bytes}", humanSize(record.held) || String(record.held))
+                .replace("{size}", humanSize(record.size) || String(record.size))
+                .replace(
+                  "{pct}",
+                  String(
+                    record.size > 0
+                      ? Math.min(100, Math.floor((record.held / record.size) * 100))
+                      : 0
+                  )
+                )
+            : humanSize(record.held) || String(record.held);
+        row.append(name, state, bar, count);
+        if (record.message !== "") {
+          const message = document.createElement("span");
+          message.className = "tracked-message";
+          message.textContent = record.message;
+          row.append(message);
+        }
+        if (record.state === "paused" || record.state === "failed") {
+          const resume = document.createElement("button");
+          resume.type = "button";
+          resume.className = "tracked-resume";
+          resume.textContent = STRINGS.resume;
+          resume.addEventListener("click", () => {
+            announceTracked(
+              STRINGS.downloadResumedAnnounce.replace("{name}", record.name)
+            );
+            runTrackedDownload(record);
+          });
+          row.append(resume);
+        }
+        return row;
+      }
+
+      // One polite announcement per state change, never per chunk.
+      function announceTracked(text) {
+        view.trackedStatus.textContent = text;
+      }
+
+      // A dead Session clears the tracked rows as it returns to the join
+      // view; no row survives without a Session to resume in.
+      function resetTracked() {
+        trackedDownloads.length = 0;
+        renderTracked();
+        announceTracked("");
       }
 
       // Sign-out ends the Session and returns to the join view.

@@ -97,6 +97,36 @@ async fn start_serves_the_web_client_page_over_http() {
         );
     }
 
+    // The tracked, resumable download path of issue #121: a page-managed
+    // downloads section with its list and a live status region, served even
+    // before the page's JavaScript runs. Its request/response handling is the
+    // `host_to_device` contract of docs/host-api.md §5.3; the page behaviour
+    // itself is a manual checklist.
+    for element in [
+        "id=\"tracked-downloads\"",
+        "id=\"tracked-title\"",
+        "id=\"tracked-list\"",
+        "id=\"tracked-status\"",
+    ] {
+        assert!(
+            page.contains(element),
+            "the Web Client page has the tracked-download {element} element, got: {page}"
+        );
+    }
+    // The counts are announced through a polite live region, never only shown.
+    assert!(
+        page.contains("aria-live=\"polite\""),
+        "the Web Client page announces tracked-download progress politely, got: {page}"
+    );
+    // The tracked path resumes by reporting the bytes it holds and guarding
+    // the offset with the earlier ETag (docs/host-api.md §5.3).
+    for marker in ["If-Range", "Content-Range", "Range"] {
+        assert!(
+            page.contains(marker),
+            "the Web Client page speaks the {marker} resume contract, got: {page}"
+        );
+    }
+
     // The browse view toggles #roots with the hidden attribute alone
     // (showBrowse in the page's script), and #roots sets `display: grid` by
     // id, which outranks a bare `[hidden]` rule. So the served stylesheet
