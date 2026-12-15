@@ -16,11 +16,11 @@ The routes it calls, and the Progress Feed it follows, are in [`docs/host-api.md
 
 ## Two download paths
 
-A file row offers both, because they have different limits.
+A file row offers both, because they have different limits: the row's name is the plain link, and the row's `⋯` action sheet holds "Download" and "Download with resume".
 
 **Browser-manager download (the default, issue #53-a).** The file name is a plain `<a href="/api/files/{root_id}/{path}">`. The browser's download manager owns the bytes, the Cancel button and the retry, and the browser performs its own `Range`/`If-Range` resume against the same Host contract (`docs/host-api.md` §5.3). This is the path for **multi-gigabyte files and background downloads**: keeping the bytes outside the page means they are not limited by the tab's memory and keep moving while the user browses or switches apps.
 
-**Page-tracked, resumable download (issue #121).** "Download with resume" hands the file to a list the page owns. The page `fetch`es `/api/files/{root_id}/{path}`, reads `Content-Length`, `ETag`, `Content-Range` and the `Content-Disposition` name, keeps the received chunks, and on interruption re-issues the request with `Range: bytes=<held>-` and `If-Range: <etag>`. A `206` appends, a `200` (the source changed) or `416` restarts from zero, and a finished download is checked against the recorded size before it is saved through an object URL. This is the path that shows its own byte count and Resume in the page.
+**Page-tracked, resumable download (issue #121).** The file row's `⋯` action sheet offers "Download with resume", which hands the file to a list the page owns (the sheet's plain "Download" and the row's name link both stay the browser-manager path). The page `fetch`es `/api/files/{root_id}/{path}`, reads `Content-Length`, `ETag`, `Content-Range` and the `Content-Disposition` name, keeps the received chunks, and on interruption re-issues the request with `Range: bytes=<held>-` and `If-Range: <etag>`. A `206` appends, a `200` (the source changed) or `416` restarts from zero, and a finished download is checked against the recorded size before it is saved through an object URL. This is the path that shows its own byte count and Resume in the page.
 
 Its real limits:
 

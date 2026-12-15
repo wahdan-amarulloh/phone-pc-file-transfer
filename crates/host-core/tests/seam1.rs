@@ -113,17 +113,48 @@ async fn start_serves_the_web_client_page_over_http() {
             "the Web Client page has the tracked-download {element} element, got: {page}"
         );
     }
-    // The counts are announced through a polite live region, never only shown.
+    // The counts are announced through a polite live region, never only
+    // shown: #tracked-status is that one region (design §7), so the polite
+    // attribute sits on it, not somewhere else on the page.
     assert!(
-        page.contains("aria-live=\"polite\""),
-        "the Web Client page announces tracked-download progress politely, got: {page}"
+        page.contains(
+            "<p id=\"tracked-status\" class=\"visually-hidden\" role=\"status\" aria-live=\"polite\">"
+        ),
+        "the Web Client page's #tracked-status is the polite live region, got: {page}"
     );
     // The tracked path resumes by reporting the bytes it holds and guarding
-    // the offset with the earlier ETag (docs/host-api.md §5.3).
-    for marker in ["If-Range", "Content-Range", "Range"] {
+    // the offset with the earlier ETag (docs/host-api.md §5.3). The markers
+    // are distinct code paths: the Range request header, the If-Range guard
+    // carrying the ETag, and the Content-Range check on a 206 — not one
+    // string that contains the others.
+    for marker in [
+        "headers[\"Range\"] = \"bytes=\"",
+        "headers[\"If-Range\"] = record.etag",
+        "response.headers.get(\"Content-Range\")",
+    ] {
         assert!(
             page.contains(marker),
             "the Web Client page speaks the {marker} resume contract, got: {page}"
+        );
+    }
+    // The per-row action lives in the design's `⋯` action sheet (design
+    // §3/§4), opened by a button carrying the popup contract, and §7's
+    // visible focus ring and §8's live announcements are all on the page.
+    for marker in [
+        "id=\"action-sheet\"",
+        "aria-haspopup",
+        "aria-expanded",
+        ":focus-visible",
+        "var(--focus-ring)",
+        "{name} paused",
+        "{name} resumed",
+        "{name} downloaded",
+        "{name} failed: {message}",
+        "{name}, {pct} percent",
+    ] {
+        assert!(
+            page.contains(marker),
+            "the Web Client page carries the {marker} marker, got: {page}"
         );
     }
 

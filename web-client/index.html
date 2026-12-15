@@ -49,6 +49,15 @@
         place-items: center;
         padding: 1.5rem;
         box-sizing: border-box;
+        /* The page canvas and its text use the design's semantic tokens,
+           so light and dark share one rule (web-client-tokens.json). */
+        background: var(--background);
+        color: var(--text);
+      }
+      /* Design §7: every control reachable by Tab shows a visible 2px ring. */
+      :focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
       }
       main {
         width: min(28rem, 100%);
@@ -114,6 +123,18 @@
         grid-template-columns: 1fr auto auto auto;
         gap: 0.75rem;
         align-items: baseline;
+      }
+      /* The `⋯` opener of the row's action sheet (design §3/§4): an icon
+         button at the design's 36px touch target. */
+      .entry-actions {
+        justify-self: end;
+        min-width: 2.25rem;
+        min-height: 2.25rem;
+        padding: 0 0.5rem;
+        line-height: 1;
+      }
+      .entry-actions[aria-expanded="true"] {
+        background: var(--accent-subtle);
       }
       .entry-name {
         font-weight: 600;
@@ -240,6 +261,64 @@
         justify-self: start;
         border-color: var(--border-strong);
       }
+      .tracked-resume:hover {
+        background: var(--accent-subtle);
+      }
+      /* The action sheet (design §4): a floating panel anchored to the
+         viewport, so it never widens the one-column phone layout. */
+      #action-sheet {
+        position: fixed;
+        right: 1rem;
+        bottom: 1rem;
+        z-index: 10;
+        width: min(20rem, calc(100% - 2rem));
+        box-sizing: border-box;
+        display: grid;
+        gap: 0.5rem;
+        padding: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 0.75rem;
+        background: var(--surface);
+        color: var(--text);
+        box-shadow: 0 10px 28px #00000080;
+      }
+      /* The id rule above outranks the bare [hidden] rule, as with #roots. */
+      #action-sheet[hidden] {
+        display: none;
+      }
+      #action-sheet-title {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      #action-sheet-items {
+        display: grid;
+        gap: 0.25rem;
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      #action-sheet-items button,
+      #action-sheet-items a {
+        display: block;
+        box-sizing: border-box;
+        width: 100%;
+        padding: 0.5rem 0.75rem;
+        border-radius: 0.375rem;
+        color: inherit;
+        text-align: left;
+        text-decoration: none;
+      }
+      #action-sheet-items button:hover,
+      #action-sheet-items a:hover {
+        background: var(--accent-subtle);
+      }
+      /* Design §3: the phone row is NAME SIZE ⋯; the modified time joins the
+         row only where the column is wide enough. */
+      @media (max-width: 599px) {
+        .entry-modified {
+          display: none;
+        }
+      }
       /* The live status region announces without being visible. */
       .visually-hidden {
         position: absolute;
@@ -311,6 +390,12 @@
         <p id="stopped-message"></p>
         <button id="rejoin" type="button"></button>
       </section>
+
+      <div id="action-sheet" role="dialog" aria-modal="false" hidden>
+        <p id="action-sheet-title"></p>
+        <ul id="action-sheet-items"></ul>
+        <button id="action-sheet-close" type="button"></button>
+      </div>
     </main>
 
     <script>
@@ -345,7 +430,10 @@
         breadcrumbLabel: "Breadcrumb",
         browseFailed: "The folder could not be read.",
         trackedDownloads: "Downloads",
+        download: "Download",
         downloadWithResume: "Download with resume",
+        actions: "Actions for {name}",
+        close: "Close",
         running: "Downloading",
         paused: "Paused",
         failed: "Failed",
@@ -356,11 +444,13 @@
         downloadRestarted: "The file changed, so the download restarted from zero.",
         downloadSizeMismatch: "The download ended at {bytes} of {size} bytes, so nothing was saved.",
         downloadFailedFallback: "The download could not continue.",
+        downloadRestartLimit: "The download restarted {count} times without finishing, so it stopped. Try again.",
         downloadSaved: "Saved {name}.",
         downloadFailedAnnounce: "{name} failed: {message}",
-        downloadPausedAnnounce: "{name} paused.",
-        downloadResumedAnnounce: "{name} resumed.",
-        downloadDoneAnnounce: "{name} downloaded.",
+        downloadPausedAnnounce: "{name} paused",
+        downloadResumedAnnounce: "{name} resumed",
+        downloadDoneAnnounce: "{name} downloaded",
+        downloadPercentAnnounce: "{name}, {pct} percent",
       };
 
       const SECTIONS = ["loading", "join", "pending", "connected", "stopped"];
@@ -397,6 +487,10 @@
         trackedTitle: document.getElementById("tracked-title"),
         trackedList: document.getElementById("tracked-list"),
         trackedStatus: document.getElementById("tracked-status"),
+        actionSheet: document.getElementById("action-sheet"),
+        actionSheetTitle: document.getElementById("action-sheet-title"),
+        actionSheetItems: document.getElementById("action-sheet-items"),
+        actionSheetClose: document.getElementById("action-sheet-close"),
       };
 
       // Where the browse view currently stands: the Shared Folder's id and
@@ -415,8 +509,11 @@
 
       let pollTimer = null;
       let countdownTimer = null;
+      // The `⋯` button the action sheet was opened from, for the focus return.
+      let actionSheetOpener = null;
 
       function show(name) {
+        closeActionSheet(false);
         for (const section of SECTIONS) {
           document.getElementById(section).hidden = section !== name;
         }
@@ -476,6 +573,7 @@
         // lack.
         view.breadcrumb.setAttribute("aria-label", STRINGS.breadcrumbLabel);
         view.trackedTitle.textContent = STRINGS.trackedDownloads;
+        view.actionSheetClose.textContent = STRINGS.close;
       }
 
       // The Host is the only server (ADR 0002), so every call is same-origin.
@@ -489,30 +587,30 @@
         show("stopped");
       }
 
-      // The error envelope's stable code (docs/host-api.md §1), or null.
-      async function errorCode(response) {
+      // The error envelope of docs/host-api.md §1, or null when the body is
+      // not one. One parse shared by every error path, so the message and
+      // codes never drift apart.
+      async function errorEnvelope(response) {
         try {
           const body = await response.json();
-          return body && body.error ? body.error.code : null;
+          return body && body.error ? body.error : null;
         } catch {
           return null;
         }
       }
 
+      // The envelope's stable code, or null.
+      async function errorCode(response) {
+        const error = await errorEnvelope(response);
+        return error ? error.code : null;
+      }
+
       // The 429 envelope's retry_after_seconds (docs/host-api.md §3), falling
       // back to the Retry-After header and then to the contract's 60 s.
       async function retryAfterSeconds(response) {
-        try {
-          const body = await response.json();
-          if (
-            body &&
-            body.error &&
-            typeof body.error.retry_after_seconds === "number"
-          ) {
-            return body.error.retry_after_seconds;
-          }
-        } catch {
-          // The header below is the fallback.
+        const error = await errorEnvelope(response);
+        if (error && typeof error.retry_after_seconds === "number") {
+          return error.retry_after_seconds;
         }
         const header = parseInt(response.headers.get("Retry-After"), 10);
         return Number.isFinite(header) && header > 0 ? header : 60;
@@ -846,6 +944,7 @@
         browseState.rootId = null;
         browseState.rootName = "";
         browseState.path = "";
+        closeActionSheet(false);
         view.rootsTitle.textContent = STRINGS.sharedFolders;
         view.roots.textContent = "";
         view.listingEntries.textContent = "";
@@ -1030,6 +1129,7 @@
       // message inline and leaves navigation usable; a 401 returns to the
       // join view; only a network failure is the Host-stopped view.
       async function loadListing() {
+        closeActionSheet(false);
         view.listingEntries.replaceChildren();
         view.listingEmpty.hidden = true;
         showBrowse("listing");
@@ -1074,45 +1174,52 @@
           const row = document.createElement("li");
           row.className = "entry";
           const name = typeof entry.name === "string" ? entry.name : "";
-          // Files get both download paths; folders get neither.
-          let resumeName = null;
-          if (entry && entry.kind === "folder") {
+          const isFolder = Boolean(entry) && entry.kind === "folder";
+          if (isFolder) {
             const folder = document.createElement("button");
             folder.type = "button";
             folder.className = "entry-name";
             folder.textContent = name;
             folder.addEventListener("click", () => openFolder(name));
-            row.replaceChildren(folder);
+            row.append(folder);
           } else {
+            // The file's name is the plain link that stays the default
+            // browser-manager download (issue #53-a).
             const file = document.createElement("a");
             file.className = "entry-name";
             file.href = fileHref(name);
             file.textContent = name;
-            row.replaceChildren(file);
-            resumeName = name;
+            row.append(file);
           }
           const size = document.createElement("span");
           size.className = "entry-size";
-          size.textContent =
-            entry && entry.kind === "folder"
-              ? ""
-              : humanSize(entry && entry.size);
+          size.textContent = isFolder ? "" : humanSize(entry && entry.size);
           const modified = document.createElement("span");
           modified.className = "entry-modified";
           modified.textContent = modifiedTime(entry && entry.modified_ms);
           row.append(size, modified);
-          // The tracked, resumable path (issue #121): the plain link above
-          // stays the browser-manager default; this action hands the file to
-          // the page's own download list.
-          if (resumeName !== null) {
-            const tracked = document.createElement("button");
-            tracked.type = "button";
-            tracked.className = "entry-resume";
-            tracked.textContent = STRINGS.downloadWithResume;
-            tracked.addEventListener("click", () =>
-              startTrackedDownload(resumeName)
+          // Every row ends in the design's `⋯` opener (§3): the sheet holds
+          // Download and, for a file, the page-tracked resumable download,
+          // so no long per-row button has to fit the phone column.
+          if (!isFolder) {
+            const actions = document.createElement("button");
+            actions.type = "button";
+            actions.className = "entry-actions";
+            actions.textContent = "⋯";
+            actions.setAttribute("aria-haspopup", "dialog");
+            actions.setAttribute("aria-expanded", "false");
+            actions.setAttribute(
+              "aria-label",
+              STRINGS.actions.replace("{name}", name)
             );
-            row.append(tracked);
+            actions.addEventListener("click", () => {
+              if (actions.getAttribute("aria-expanded") === "true") {
+                closeActionSheet(true);
+                return;
+              }
+              openActionSheet(actions, name, fileActionItems(name));
+            });
+            row.append(actions);
           }
           return row;
         });
@@ -1135,17 +1242,71 @@
       // caller has just called it), so only the entries are hidden here,
       // never the error itself.
       async function showBrowseError(response) {
-        let message = STRINGS.browseFailed;
-        try {
-          const body = await response.json();
-          if (body && body.error && body.error.message) {
-            message = body.error.message;
-          }
-        } catch {
-          // The default text above stands in for an unreadable envelope.
-        }
-        view.browseError.textContent = message;
+        view.browseError.textContent = await errorMessage(
+          response,
+          STRINGS.browseFailed
+        );
         view.browseError.hidden = false;
+      }
+
+      // ---- The row action sheet (design §3/§4) ----
+      //
+      // One floating panel shared by the listing's `⋯` openers. The opener
+      // carries the popup contract (aria-haspopup plus aria-expanded), the
+      // items are keyboard-reachable buttons, Escape closes and returns the
+      // focus, and a click outside closes without moving it.
+
+      // The sheet's items for one file row: the default browser-manager
+      // download and the page-tracked, resumable download (issue #121).
+      function fileActionItems(name) {
+        const download = document.createElement("a");
+        download.href = fileHref(name);
+        download.textContent = STRINGS.download;
+        const tracked = document.createElement("button");
+        tracked.type = "button";
+        tracked.textContent = STRINGS.downloadWithResume;
+        tracked.addEventListener("click", () => {
+          closeActionSheet(false);
+          startTrackedDownload(name);
+        });
+        const downloadRow = document.createElement("li");
+        downloadRow.append(download);
+        const trackedRow = document.createElement("li");
+        trackedRow.append(tracked);
+        return [downloadRow, trackedRow];
+      }
+
+      // Opens the sheet for one entry, moving the focus to its first item.
+      function openActionSheet(opener, name, items) {
+        view.actionSheet.setAttribute(
+          "aria-label",
+          STRINGS.actions.replace("{name}", name)
+        );
+        view.actionSheetTitle.textContent = name;
+        view.actionSheetItems.replaceChildren(...items);
+        view.actionSheet.hidden = false;
+        opener.setAttribute("aria-expanded", "true");
+        actionSheetOpener = opener;
+        const first = view.actionSheetItems.querySelector("button, a");
+        if (first) {
+          first.focus();
+        }
+      }
+
+      // Closes the sheet; the caller says whether the opener regains focus.
+      function closeActionSheet(restoreFocus) {
+        if (view.actionSheet.hidden) {
+          return;
+        }
+        view.actionSheet.hidden = true;
+        view.actionSheetItems.replaceChildren();
+        if (actionSheetOpener) {
+          actionSheetOpener.setAttribute("aria-expanded", "false");
+          if (restoreFocus) {
+            actionSheetOpener.focus();
+          }
+          actionSheetOpener = null;
+        }
       }
 
       // ---- Page-tracked, resumable downloads (issue #121) ----
@@ -1156,6 +1317,11 @@
       // host_to_device contract of docs/host-api.md §5.3. It reads nothing
       // from the Progress Feed (issue #53-c owns that): the row counts only
       // what this page holds.
+
+      // How many automatic restarts one record may take before the row fails
+      // instead of looping: a 416 or a mismatched 206 is retried at most this
+      // many times (a fresh Resume click starts the count again).
+      const MAX_TRACKED_RESTARTS = 3;
 
       // Starts a tracked download for one file entry of the current listing.
       // The root and folder path are copied into the record, so browsing
@@ -1176,10 +1342,19 @@
           chunks: [],
           state: "running",
           message: "",
+          restarts: 0,
+          announcedStep: 0,
           lastRenderMs: 0,
+          parts: null,
         };
         trackedDownloads.push(record);
         renderTracked();
+        // The start is a state change like any other (design §7).
+        announceTracked(
+          STRINGS.downloadPercentAnnounce
+            .replace("{name}", name)
+            .replace("{pct}", "0")
+        );
         runTrackedDownload(record);
       }
 
@@ -1199,7 +1374,6 @@
       // start is a plain GET.
       async function runTrackedDownload(record) {
         record.state = "running";
-        record.message = "";
         renderTracked();
         const headers = {};
         if (record.held > 0) {
@@ -1221,6 +1395,7 @@
         // A dead Session leaves no stuck row: the record is dropped and the
         // page returns to the join view (docs/host-api.md §1).
         if (response.status === 401) {
+          await discardBody(response);
           dropTracked(record);
           await sessionEnded(response);
           return;
@@ -1228,17 +1403,16 @@
         // The range starts at or beyond the end: the source must be shorter
         // than what was held, so start over cleanly (§5.3).
         if (response.status === 416) {
-          restartTracked(record);
-          return runTrackedDownload(record);
+          await discardBody(response);
+          if (restartTracked(record)) {
+            await runTrackedDownload(record);
+          }
+          return;
         }
         if (!response.ok) {
-          record.state = "failed";
-          record.message = await errorMessage(response);
-          renderTracked();
-          announceTracked(
-            STRINGS.downloadFailedAnnounce
-              .replace("{name}", record.name)
-              .replace("{message}", record.message)
+          failTracked(
+            record,
+            await errorMessage(response, STRINGS.downloadFailedFallback)
           );
           return;
         }
@@ -1250,8 +1424,11 @@
             response.headers.get("Content-Range")
           );
           if (!range || range.start !== record.held) {
-            restartTracked(record);
-            return runTrackedDownload(record);
+            await discardBody(response);
+            if (restartTracked(record)) {
+              await runTrackedDownload(record);
+            }
+            return;
           }
           if (range.size !== null) {
             record.size = range.size;
@@ -1260,8 +1437,8 @@
           // A 200 is the whole file from zero. After an interruption that is
           // a changed source: the held bytes are discarded and the download
           // says so (§5.3).
-          if (record.held > 0) {
-            restartTracked(record);
+          if (record.held > 0 && !restartTracked(record)) {
+            return;
           }
           const length = parseInt(response.headers.get("Content-Length"), 10);
           if (Number.isFinite(length)) {
@@ -1282,6 +1459,19 @@
         }
         renderTracked();
         await readTrackedBody(record, response);
+      }
+
+      // Releases a response body this page will not read, so the request's
+      // connection is not held open by an unread stream.
+      async function discardBody(response) {
+        if (!response.body) {
+          return;
+        }
+        try {
+          await response.body.cancel();
+        } catch {
+          // Already released; the row's state is what matters.
+        }
       }
 
       // Streams the response body into the record, updating the row as bytes
@@ -1307,8 +1497,9 @@
               break;
             }
             absorbTrackedChunk(record, step.value);
-            // The row re-renders at most every 250 ms while streaming, so a
-            // large file does not rebuild the list per chunk.
+            // The row re-renders at most every 250 ms while streaming, and
+            // re-rendering patches the existing row in place, so a large file
+            // costs neither a list rebuild nor the focus.
             const now = Date.now();
             if (now - record.lastRenderMs >= 250) {
               record.lastRenderMs = now;
@@ -1316,6 +1507,13 @@
             }
           }
         } catch {
+          // Release the body and its socket before the row pauses: an
+          // unread stream would keep the connection's body locked.
+          try {
+            await reader.cancel();
+          } catch {
+            // Already released; pausing is what matters.
+          }
           pauseTracked(record);
           return;
         }
@@ -1325,17 +1523,74 @@
       function absorbTrackedChunk(record, bytes) {
         record.chunks.push(bytes);
         record.held += bytes.byteLength;
+        announceTrackedStep(record);
       }
 
+      // Design §7: announce the 25% steps of one download, never every tick.
+      function announceTrackedStep(record) {
+        if (record.size === null || record.size <= 0) {
+          return;
+        }
+        const percent = Math.min(
+          100,
+          Math.floor((record.held / record.size) * 100)
+        );
+        const step = Math.floor(percent / 25) * 25;
+        // The 100% step is the completion announcement, not a progress one.
+        if (step > record.announcedStep && step < 100) {
+          record.announcedStep = step;
+          announceTracked(
+            STRINGS.downloadPercentAnnounce
+              .replace("{name}", record.name)
+              .replace("{pct}", String(step))
+          );
+        }
+      }
+
+      // Discards the held bytes for a fresh run at zero and says so on the
+      // row (a 200 over held bytes, a 416 or a mismatched 206). Past
+      // MAX_TRACKED_RESTARTS the row fails instead of restarting forever;
+      // returns false then.
       function restartTracked(record) {
         record.held = 0;
         record.chunks = [];
+        record.announcedStep = 0;
+        record.restarts += 1;
+        if (record.restarts > MAX_TRACKED_RESTARTS) {
+          failTracked(
+            record,
+            STRINGS.downloadRestartLimit.replace(
+              "{count}",
+              String(MAX_TRACKED_RESTARTS)
+            )
+          );
+          return false;
+        }
         record.message = STRINGS.downloadRestarted;
+        renderTracked();
+        return true;
+      }
+
+      // A row that cannot go on: no Resume loop, just the reason.
+      function failTracked(record, message) {
+        record.state = "failed";
+        record.message = message;
+        record.chunks = [];
+        renderTracked();
+        announceTracked(
+          STRINGS.downloadFailedAnnounce
+            .replace("{name}", record.name)
+            .replace("{message}", message)
+        );
       }
 
       function pauseTracked(record) {
         record.state = "paused";
-        record.message = "";
+        // Design §8's interrupted note says where the Resume continues from.
+        record.message = STRINGS.downloadInterrupted.replace(
+          "{bytes}",
+          humanSize(record.held) || String(record.held)
+        );
         renderTracked();
         announceTracked(
           STRINGS.downloadPausedAnnounce.replace("{name}", record.name)
@@ -1355,15 +1610,11 @@
       // row fails and nothing is saved — never a "done" row on a mismatch.
       function completeTracked(record) {
         if (record.size === null || record.held !== record.size) {
-          record.state = "failed";
-          record.message = STRINGS.downloadSizeMismatch
-            .replace("{bytes}", humanSize(record.held) || String(record.held))
-            .replace("{size}", humanSize(record.size) || "?");
-          renderTracked();
-          announceTracked(
-            STRINGS.downloadFailedAnnounce
-              .replace("{name}", record.name)
-              .replace("{message}", record.message)
+          failTracked(
+            record,
+            STRINGS.downloadSizeMismatch
+              .replace("{bytes}", humanSize(record.held) || String(record.held))
+              .replace("{size}", humanSize(record.size) || "?")
           );
           return;
         }
@@ -1372,15 +1623,11 @@
         });
         record.chunks = [];
         if (blob.size !== record.size) {
-          record.state = "failed";
-          record.message = STRINGS.downloadSizeMismatch
-            .replace("{bytes}", humanSize(blob.size))
-            .replace("{size}", humanSize(record.size));
-          renderTracked();
-          announceTracked(
-            STRINGS.downloadFailedAnnounce
-              .replace("{name}", record.name)
-              .replace("{message}", record.message)
+          failTracked(
+            record,
+            STRINGS.downloadSizeMismatch
+              .replace("{bytes}", humanSize(blob.size))
+              .replace("{size}", humanSize(record.size))
           );
           return;
         }
@@ -1395,25 +1642,19 @@
         link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 10000);
         record.state = "done";
-        record.message = "";
+        // Design §8's saved copy names the file that was saved.
+        record.message = STRINGS.downloadSaved.replace("{name}", record.name);
         renderTracked();
         announceTracked(
           STRINGS.downloadDoneAnnounce.replace("{name}", record.name)
         );
       }
 
-      // The error envelope's message (docs/host-api.md §1), or the download
-      // fallback.
-      async function errorMessage(response) {
-        try {
-          const body = await response.json();
-          if (body && body.error && body.error.message) {
-            return body.error.message;
-          }
-        } catch {
-          // The fallback below stands in for an unreadable envelope.
-        }
-        return STRINGS.downloadFailedFallback;
+      // The error envelope's message (docs/host-api.md §1), or the caller's
+      // fallback when the body is not one.
+      async function errorMessage(response, fallback) {
+        const error = await errorEnvelope(response);
+        return error && error.message ? error.message : fallback;
       }
 
       // `bytes <start>-<end>/<size>` from a 206 (docs/host-api.md §5.3);
@@ -1454,7 +1695,10 @@
         return plain ? plain[1].trim().replace(/^"|"$/g, "") : null;
       }
 
-      // The tracked downloads' list: one row per record, rebuilt from state.
+      // The tracked downloads' list: one row per record, built once and
+      // patched in place, so the 250 ms progress ticks never tear down a row
+      // the user is reading or mid-click — or the focus inside it. Rows are
+      // added or removed only when the records themselves change.
       function renderTracked() {
         if (trackedDownloads.length === 0) {
           view.trackedDownloads.hidden = true;
@@ -1462,26 +1706,47 @@
           return;
         }
         view.trackedDownloads.hidden = false;
-        view.trackedList.replaceChildren(...trackedDownloads.map(trackedRow));
+        let anchor = view.trackedList.firstElementChild;
+        for (const record of trackedDownloads) {
+          const row = record.parts ? record.parts.row : buildTrackedRow(record);
+          if (row === anchor) {
+            anchor = anchor.nextElementSibling;
+          } else {
+            view.trackedList.insertBefore(row, anchor);
+          }
+          patchTrackedRow(record);
+        }
+        while (anchor) {
+          const next = anchor.nextElementSibling;
+          anchor.remove();
+          anchor = next;
+        }
       }
 
-      function trackedRow(record) {
+      function trackedStateLabel(state) {
+        if (state === "running") {
+          return STRINGS.running;
+        }
+        if (state === "paused") {
+          return STRINGS.paused;
+        }
+        if (state === "failed") {
+          return STRINGS.failed;
+        }
+        return STRINGS.done;
+      }
+
+      // Builds the row once, keeping the element references on the record
+      // (record.parts) for the patches above and below.
+      function buildTrackedRow(record) {
         const row = document.createElement("li");
         row.className = "tracked";
-        row.dataset.state = record.state;
+        row.dataset.key = record.key;
         const name = document.createElement("span");
         name.className = "tracked-name";
         name.textContent = record.name;
         const state = document.createElement("span");
         state.className = "tracked-state";
-        state.textContent =
-          record.state === "running"
-            ? STRINGS.running
-            : record.state === "paused"
-              ? STRINGS.paused
-              : record.state === "failed"
-                ? STRINGS.failed
-                : STRINGS.done;
         const bar = document.createElement("div");
         bar.className = "tracked-bar";
         bar.setAttribute("role", "progressbar");
@@ -1490,57 +1755,98 @@
         const fill = document.createElement("div");
         fill.className = "tracked-fill";
         bar.append(fill);
+        const count = document.createElement("span");
+        count.className = "tracked-count";
+        const message = document.createElement("span");
+        message.className = "tracked-message";
+        message.hidden = true;
+        const resume = document.createElement("button");
+        resume.type = "button";
+        resume.className = "tracked-resume";
+        resume.textContent = STRINGS.resume;
+        resume.hidden = true;
+        resume.addEventListener("click", () => {
+          if (record.state === "done") {
+            return;
+          }
+          // A user's Resume is a fresh run: the note and the restart count
+          // both start over.
+          record.message = "";
+          record.restarts = 0;
+          announceTracked(
+            STRINGS.downloadResumedAnnounce.replace("{name}", record.name)
+          );
+          runTrackedDownload(record);
+        });
+        row.append(name, state, bar, count, message, resume);
+        record.parts = { row, name, state, bar, fill, count, message, resume };
+        return row;
+      }
+
+      // Patches the values of one built row; the nodes never move.
+      function patchTrackedRow(record) {
+        const parts = record.parts;
+        parts.row.dataset.state = record.state;
+        parts.name.textContent = record.name;
+        parts.state.textContent = trackedStateLabel(record.state);
+        parts.bar.setAttribute("aria-label", record.name);
         if (record.size !== null && record.size > 0) {
           const percent = Math.min(
             100,
             Math.floor((record.held / record.size) * 100)
           );
-          bar.setAttribute("aria-valuemax", String(record.size));
-          bar.setAttribute("aria-valuenow", String(record.held));
-          fill.style.width = percent + "%";
+          parts.bar.setAttribute("aria-valuemax", String(record.size));
+          parts.bar.setAttribute(
+            "aria-valuenow",
+            String(Math.min(record.held, record.size))
+          );
+          parts.fill.style.width = percent + "%";
+        } else {
+          parts.bar.removeAttribute("aria-valuemax");
+          parts.bar.removeAttribute("aria-valuenow");
+          parts.fill.style.width = "0";
         }
-        const count = document.createElement("span");
-        count.className = "tracked-count";
-        count.textContent =
+        parts.count.textContent =
           record.size !== null
             ? STRINGS.downloadProgress
-                .replace("{bytes}", humanSize(record.held) || String(record.held))
-                .replace("{size}", humanSize(record.size) || String(record.size))
+                .replace(
+                  "{bytes}",
+                  humanSize(record.held) || String(record.held)
+                )
+                .replace(
+                  "{size}",
+                  humanSize(record.size) || String(record.size)
+                )
                 .replace(
                   "{pct}",
                   String(
                     record.size > 0
-                      ? Math.min(100, Math.floor((record.held / record.size) * 100))
+                      ? Math.min(
+                          100,
+                          Math.floor((record.held / record.size) * 100)
+                        )
                       : 0
                   )
                 )
             : humanSize(record.held) || String(record.held);
-        row.append(name, state, bar, count);
-        if (record.message !== "") {
-          const message = document.createElement("span");
-          message.className = "tracked-message";
-          message.textContent = record.message;
-          row.append(message);
-        }
-        if (record.state === "paused" || record.state === "failed") {
-          const resume = document.createElement("button");
-          resume.type = "button";
-          resume.className = "tracked-resume";
-          resume.textContent = STRINGS.resume;
-          resume.addEventListener("click", () => {
-            announceTracked(
-              STRINGS.downloadResumedAnnounce.replace("{name}", record.name)
-            );
-            runTrackedDownload(record);
-          });
-          row.append(resume);
-        }
-        return row;
+        parts.message.textContent = record.message;
+        parts.message.hidden = record.message === "";
+        parts.resume.hidden = !(
+          record.state === "paused" || record.state === "failed"
+        );
       }
 
-      // One polite announcement per state change, never per chunk.
+      // One polite announcement per state change and per 25% step, never per
+      // chunk. The region is cleared first, so an identical consecutive
+      // message is announced again instead of being read as no change.
       function announceTracked(text) {
-        view.trackedStatus.textContent = text;
+        view.trackedStatus.textContent = "";
+        if (text === "") {
+          return;
+        }
+        window.setTimeout(() => {
+          view.trackedStatus.textContent = text;
+        }, 0);
       }
 
       // A dead Session clears the tracked rows as it returns to the join
@@ -1570,6 +1876,30 @@
       view.signOut.addEventListener("click", signOut);
       view.rejoin.addEventListener("click", boot);
       view.breadcrumbBack.addEventListener("click", browseBack);
+      view.actionSheetClose.addEventListener("click", () => {
+        closeActionSheet(true);
+      });
+      // Escape closes the action sheet and returns the focus to its `⋯`
+      // opener (design §7).
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && !view.actionSheet.hidden) {
+          event.preventDefault();
+          closeActionSheet(true);
+        }
+      });
+      // A click anywhere outside the sheet and its opener closes it.
+      document.addEventListener("click", (event) => {
+        if (view.actionSheet.hidden) {
+          return;
+        }
+        if (view.actionSheet.contains(event.target)) {
+          return;
+        }
+        if (actionSheetOpener && actionSheetOpener.contains(event.target)) {
+          return;
+        }
+        closeActionSheet(false);
+      });
       boot();
     </script>
   </body>
