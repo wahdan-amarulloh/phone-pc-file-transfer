@@ -130,11 +130,12 @@ async fn start_serves_the_web_client_page_over_http() {
             "the Web Client page has the Host-transfer {element} element, got: {page}"
         );
     }
-    // The panel follows the Session's Progress Feed: the page opens one
-    // EventSource on the contract's `/api/events` and names its title in the
-    // STRINGS table, like every other label.
+    // The panel follows the Session's Progress Feed: the served markup names
+    // the contract's `/api/events` in the panel's `data-feed-url` attribute,
+    // which the page's script reads when it opens the feed, and the STRINGS
+    // table names its title, like every other label.
     for marker in [
-        "EventSource(\"/api/events\")",
+        "data-feed-url=\"/api/events\"",
         "hostTransfers: \"Host transfers\"",
     ] {
         assert!(

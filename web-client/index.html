@@ -388,7 +388,7 @@
           <!-- The Host's view of this Session's downloads (issue #122): fed
                by the Progress Feed on /api/events, never by this page's own
                download counters (design §1). -->
-          <section id="host-transfers" hidden aria-labelledby="host-transfers-title">
+          <section id="host-transfers" hidden aria-labelledby="host-transfers-title" data-feed-url="/api/events">
             <h2 id="host-transfers-title"></h2>
             <ul id="host-transfers-list"></ul>
           </section>
@@ -1957,7 +1957,8 @@
         if (feedSource !== null || typeof EventSource === "undefined") {
           return;
         }
-        const source = new EventSource("/api/events");
+        const feedUrl = document.getElementById("host-transfers")?.dataset.feedUrl || "/api/events";
+        const source = new EventSource(feedUrl);
         feedSource = source;
         // A snapshot is the truth: it replaces the panel's contents, which is
         // also how terminal rows the Host stopped listing disappear and how
