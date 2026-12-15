@@ -381,7 +381,7 @@ pub(crate) fn router(
         .route("/api/receive/resume", get(receive_resume))
         .route(
             "/api/receive/{transfer_id}",
-            get(receive_state).put(put_receive),
+            get(receive_state).put(put_receive).delete(delete_receive),
         )
         .with_state(state)
 }
@@ -1609,32 +1609,59 @@ async fn put_receive(
             continue;
         }
         received += chunk.len() as u64;
-        let remaining = size.saturating_sub(held);
-        if chunk.len() as u64 > remaining {
-            // Write only what fits — the Partial never exceeds the declared
-            // size — and refuse the rest without finalizing.
-            if remaining > 0 {
-                let fits = &chunk[..remaining as usize];
-                match writer.append(fits) {
-                    Ok(bytes) => held = bytes,
-                    Err(_) => {
-                        registry::lock(&state.registry).fail_transfer(&transfer_id, "storage_full");
-                        return storage_full();
+
+        // The chunk is written under the per-run Partial mutation lock
+        // (issue #115): a `DELETE` either closed the Transfer before this
+        // chunk — it is then refused unwritten, and the `PUT` stops — or
+        // waits until the chunk is durable. No `await` inside the lock.
+        let outcome: Result<(), Response> = {
+            let _guard = receive_guard(&state);
+            let running = registry::lock(&state.registry)
+                .transfer_record(&transfer_id)
+                .is_some_and(|row| row.state == "running");
+            if !running {
+                Err(transfer_closed())
+            } else {
+                let remaining = size.saturating_sub(held);
+                if chunk.len() as u64 > remaining {
+                    if remaining > 0 {
+                        let fits = &chunk[..remaining as usize];
+                        match writer.append(fits) {
+                            Ok(bytes) => {
+                                held = bytes;
+                                registry::lock(&state.registry)
+                                    .advance_receive_bytes(&transfer_id, held);
+                            }
+                            Err(_) => {
+                                registry::lock(&state.registry)
+                                    .fail_transfer(&transfer_id, "storage_full");
+                                pause.disarm();
+                                return storage_full();
+                            }
+                        }
+                    }
+                    Err(payload_too_large())
+                } else {
+                    match writer.append(&chunk) {
+                        Ok(bytes) => {
+                            held = bytes;
+                            registry::lock(&state.registry)
+                                .advance_receive_bytes(&transfer_id, held);
+                            Ok(())
+                        }
+                        Err(_) => {
+                            registry::lock(&state.registry)
+                                .fail_transfer(&transfer_id, "storage_full");
+                            Err(storage_full())
+                        }
                     }
                 }
-                registry::lock(&state.registry).advance_receive_bytes(&transfer_id, held);
             }
+        };
+        if let Err(response) = outcome {
             pause.disarm();
-            return payload_too_large();
+            return response;
         }
-        match writer.append(&chunk) {
-            Ok(bytes) => held = bytes,
-            Err(_) => {
-                registry::lock(&state.registry).fail_transfer(&transfer_id, "storage_full");
-                return storage_full();
-            }
-        }
-        registry::lock(&state.registry).advance_receive_bytes(&transfer_id, held);
         if held == size {
             // The boundary is reached, but the body may carry more: a chunked
             // sender that lands exactly on `size` and then sends another chunk
@@ -1680,20 +1707,28 @@ async fn put_receive(
         let Some(record) = record else {
             return not_found("The Transfer was not found.");
         };
+        // A `DELETE` that ran after the last chunk closed the Transfer: the
+        // body is not answered as a live one (issue #115).
+        if record.state != "running" {
+            return transfer_closed();
+        }
         return json(StatusCode::OK, &ReceiveStateView::from_record(&record));
     }
 
     // The final PUT: close the Partial and rename it into place under the
     // per-run Partial mutation lock, so a `POST` cannot open a second Partial
-    // while this one finalizes, and a finalize cannot race a resume (issue
-    // #113). No `await` inside the lock. A destination that no longer resolves
-    // inside the Receive Folder — swapped for a link since the `POST` — is
-    // refused with the contract's receive-path errors (403 `outside_root`, 400
-    // `invalid_path`), never mapped onto `storage_full`, and the row fails so
-    // the Transfer never finalizes outside the root (issue #114 review).
-    let final_name = {
+    // while this one finalizes, a finalize cannot race a resume (issue #113),
+    // and a `DELETE` sees the settled row rather than a half-deleted Transfer
+    // (issue #115). The row reaches `done` inside the same lock, so the route
+    // never observes a finalized Partial beside a `running` row. No `await`
+    // inside the lock. A destination that no longer resolves inside the Receive
+    // Folder — swapped for a link since the `POST` — is refused with the
+    // contract's receive-path errors (403 `outside_root`, 400 `invalid_path`),
+    // never mapped onto `storage_full`, and the row fails so the Transfer never
+    // finalizes outside the root (issue #114 review).
+    let completed = {
         let _guard = receive_guard(&state);
-        match writer.finalize() {
+        let final_name = match writer.finalize() {
             Ok(final_name) => final_name,
             Err(receive::ReceiveError::OutsideRoot) => {
                 registry::lock(&state.registry).fail_transfer(&transfer_id, "permission_denied");
@@ -1707,12 +1742,11 @@ async fn put_receive(
                 registry::lock(&state.registry).fail_transfer(&transfer_id, "storage_full");
                 return storage_full();
             }
-        }
+        };
+        registry::lock(&state.registry).complete_receive_transfer(&transfer_id, &final_name)
     };
     pause.disarm();
-    let Some(record) =
-        registry::lock(&state.registry).complete_receive_transfer(&transfer_id, &final_name)
-    else {
+    let Some(record) = completed else {
         // The row left `running` while the body streamed: nothing to answer.
         return not_found("The Transfer was not found.");
     };
@@ -1725,6 +1759,103 @@ fn receive_guard(state: &NetworkState) -> std::sync::MutexGuard<'_, ()> {
         .receive_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Serves `DELETE /api/receive/{transfer_id}` (docs/host-api.md §6.6, issue
+/// #115): cancels the Device→Host Transfer and deletes its Partial and
+/// sidecar from the Receive Folder, answering 204 with no body and
+/// `Cache-Control: no-store`.
+///
+/// The `reason` is `cancelled_by_user` when absent and `source_changed` when
+/// the Device reports one; anything else is 400 `invalid_request`. A `done`
+/// Transfer answers 409 `transfer_closed` and keeps its finished file; a
+/// `running`, `paused` or `failed` one is deleted, and a second `DELETE` — the
+/// Partial and sidecar gone — is 404, as are an unknown id and another
+/// Device's id.
+///
+/// The whole cancel runs under the per-run Partial mutation lock, so a
+/// finalizing `PUT` either has not finalized yet (this route deletes the
+/// Partial and the `PUT` then finds the row closed) or has (this route finds
+/// the row `done` and answers 409): no stray sidecar, no half-deleted Partial.
+async fn delete_receive(
+    State(state): State<NetworkState>,
+    Path(transfer_id): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let Some(device_id) = live_device_id(&state.registry, &headers) else {
+        return session_required();
+    };
+    let source_changed = match parse_cancel_reason(query.as_deref()) {
+        Ok(source_changed) => source_changed,
+        Err(response) => return response,
+    };
+    let Some(root) = receive_folder(&state.registry) else {
+        // No Receive Folder, no Partial to delete: the id is unknown.
+        return not_found("The Transfer was not found.");
+    };
+
+    // The lock is held across the row read, the removal and the row mutation,
+    // so no `PUT` can append or finalize in between (issue #115). No `await`
+    // inside the lock.
+    let _guard = receive_guard(&state);
+    let row = registry::lock(&state.registry).transfer_record(&transfer_id);
+    let Some(row) =
+        row.filter(|row| row.direction == "device_to_host" && row.device_id == device_id)
+    else {
+        // An unknown id, another Device's id, or a row the restart dropped:
+        // 404, never 403, so ids never leak.
+        return not_found("The Transfer was not found.");
+    };
+    match row.state {
+        "done" => return transfer_closed(),
+        // A cancelled Transfer was already removed: its id is gone.
+        "cancelled" => return not_found("The Transfer was not found."),
+        "running" | "paused" | "failed" => {}
+        _ => return not_found("The Transfer was not found."),
+    }
+
+    // The Partial and its sidecar go; a Partial whose file a crashed `PUT`
+    // already left behind is still removed through its sidecar, and an id with
+    // nothing left on disk is an already-removed one.
+    let removed = match receive::cancel(&root, &transfer_id) {
+        Ok(removed) => removed,
+        Err(_) => return storage_full(),
+    };
+    if !removed {
+        return not_found("The Transfer was not found.");
+    }
+    registry::lock(&state.registry).cancel_receive_transfer(&transfer_id, source_changed);
+
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .expect("a static header set builds")
+}
+
+/// The `reason` of a `DELETE /api/receive/{transfer_id}` (docs/host-api.md
+/// §6.6): absent is the default `cancelled_by_user` (`false`), and the one
+/// other value the contract names is `source_changed` (`true`). Anything else,
+/// an empty value included, is 400 `invalid_request`.
+fn parse_cancel_reason(query: Option<&str>) -> Result<bool, Response> {
+    let Some(query) = query else {
+        return Ok(false);
+    };
+    let pairs = query_pairs(Some(query))
+        .map_err(|_| invalid_request("The query string is not well-formed."))?;
+    let Some(raw) = query_value(&pairs, "reason") else {
+        return Ok(false);
+    };
+    let reason = path_safety::decode_percent(raw)
+        .map_err(|_| invalid_request("The reason is not properly encoded."))?;
+    match reason.as_str() {
+        registry::REASON_CANCELLED_BY_USER => Ok(false),
+        registry::REASON_SOURCE_CHANGED => Ok(true),
+        _ => Err(invalid_request(
+            "The reason must be cancelled_by_user or source_changed.",
+        )),
+    }
 }
 
 /// The raw query pairs as `(key, value)`, the key percent-decoded and the value

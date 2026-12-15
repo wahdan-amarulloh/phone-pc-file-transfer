@@ -412,6 +412,41 @@ fn partial_path(root: &Path, transfer_id: &str) -> PathBuf {
     partials_dir(root).join(format!("{transfer_id}.part"))
 }
 
+/// Removes the Partial of `transfer_id` and its sidecar from the canonical
+/// Receive Folder (issue #115, docs/host-api.md §6.6).
+///
+/// The caller holds the per-run Partial mutation lock across this call, so a
+/// `PUT` never appends into a Partial being deleted and a finalize never races
+/// the removal: a cancel happens either before the finalize — the `PUT` then
+/// finds the row closed — or after it, when there is nothing left to delete and
+/// the finished file is untouched.
+///
+/// Nothing here can reach the finished file of a `done` Transfer: that file
+/// carries its final name in the destination folder, never the Partial's
+/// internal one. Returns whether anything was removed, so a call for an
+/// already-removed identity is distinguishable; an already-absent file or
+/// sidecar is not an error — the route still answers 204 when the other one
+/// existed.
+pub(crate) fn cancel(root: &Path, transfer_id: &str) -> Result<bool, ReceiveError> {
+    let Ok(canonical_root) = dunce::canonicalize(root) else {
+        // No Receive Folder, no Partial: nothing to remove.
+        return Ok(false);
+    };
+    Ok(
+        remove_if_present(&partial_path(&canonical_root, transfer_id))?
+            | remove_if_present(&sidecar_path(&canonical_root, transfer_id))?,
+    )
+}
+
+/// Removes `path` if it exists, reporting whether it did.
+fn remove_if_present(path: &Path) -> Result<bool, ReceiveError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(ReceiveError::Storage),
+    }
+}
+
 /// The sidecar file for `transfer_id`: an internal name beside its Partial.
 fn sidecar_path(root: &Path, transfer_id: &str) -> PathBuf {
     partials_dir(root).join(format!("{transfer_id}.json"))

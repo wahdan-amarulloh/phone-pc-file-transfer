@@ -332,6 +332,43 @@ fn file_holding(root: &std::path::Path, bytes: &[u8]) -> Option<std::path::PathB
         .find(|path| std::fs::read(path).is_ok_and(|content| content == bytes))
 }
 
+/// Sends `DELETE /api/receive/{transfer_id}` with the cookie jar's Session,
+/// `reason` omitted when `None` (issue #115, docs/host-api.md §6.6).
+async fn delete_receive(
+    host: &TestHost,
+    transfer_id: &str,
+    reason: Option<&str>,
+) -> reqwest::Response {
+    let mut request = host
+        .client()
+        .delete(format!("{}/api/receive/{transfer_id}", host.url()));
+    if let Some(reason) = reason {
+        request = request.query(&[("reason", reason)]);
+    }
+    request
+        .send()
+        .await
+        .expect("DELETE /api/receive reaches the Host")
+}
+
+/// Signs the cookie jar in as an already-known Companion Device with its
+/// `device_token` (docs/host-api.md §4.4), so a test can go back to a Device
+/// whose Transfer it opened before another Device paired.
+async fn sign_in_companion(host: &TestHost, device_token: &str) {
+    let response = host
+        .client()
+        .post(format!("{}/api/session", host.url()))
+        .json(&serde_json::json!({
+            "client": "companion",
+            "protocol_version": 1,
+            "device_token": device_token,
+        }))
+        .send()
+        .await
+        .expect("POST /api/session reaches the Host");
+    assert_eq!(response.status().as_u16(), 200, "the Device Token signs in");
+}
+
 /// Waits (up to 10 s) for `transfer_id` to reach `state` on the control face,
 /// then returns the row. The Host runs on its own runtime, so a polling loop
 /// with a blocking sleep never starves it.
@@ -350,6 +387,29 @@ fn wait_for_state(host: &TestHost, transfer_id: &str, state: &str) -> host_core:
         assert!(
             Instant::now() < deadline,
             "the Transfer never reached {state}: {:?}",
+            host.transfers()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits (up to 10 s) for `transfer_id` to report `bytes` on the control face,
+/// then returns the row.
+fn wait_for_bytes(host: &TestHost, transfer_id: &str, bytes: u64) -> host_core::TransferRecord {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = host
+            .transfers()
+            .into_iter()
+            .find(|row| row.transfer_id == transfer_id);
+        if let Some(row) = found {
+            if row.bytes == bytes {
+                return row;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Transfer never reported {bytes} bytes: {:?}",
             host.transfers()
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -2101,4 +2161,472 @@ async fn a_restart_over_the_same_app_data_resumes_the_partial() {
 
     second.stop().await;
     drop(first);
+}
+
+// ---- DELETE /api/receive/{transfer_id}: cancel and close the receive path
+// (issue #115, docs/host-api.md §6.6) ------------------------------------
+
+#[tokio::test]
+async fn the_cancel_route_requires_a_live_session() {
+    let mut host = started_host().await;
+    let bare = reqwest::Client::new();
+
+    let response = bare
+        .delete(format!("{}/api/receive/t_missing", host.url()))
+        .send()
+        .await
+        .expect("the DELETE reaches the Host");
+    assert_eq!(response.status().as_u16(), 401, "no Session cookie is 401");
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "session_required");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancel_with_no_reason_removes_the_partial_and_marks_cancelled() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let size = 40u64;
+    let modified = 1730000000000u64;
+    let (status, opened) =
+        post_receive(&host, &receive_body("clip.mp4", size, modified, None, None)).await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    let (status, _body) = put_at(&host, &transfer_id, 0, &payload(12, 1)).await;
+    assert_eq!(status, 200, "the Transfer holds 12 bytes");
+    assert!(
+        file_holding(host.receive_folder(), &payload(12, 1)).is_some(),
+        "the Partial is on disk before the cancel"
+    );
+
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(response.status().as_u16(), 204, "the cancel succeeds");
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "the 204 carries Cache-Control: no-store"
+    );
+    assert!(
+        response
+            .bytes()
+            .await
+            .expect("the 204 body reads")
+            .is_empty(),
+        "204 carries no body"
+    );
+
+    // The Partial file and its sidecar are gone from the Receive Folder.
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "the Partial and its sidecar were removed, got: {:?}",
+        files_under(host.receive_folder())
+    );
+
+    // The resume query no longer matches the identity.
+    let (status, body) = resume_query(&host, "clip.mp4", size, modified, None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["match"], Value::Null, "the cancelled Partial is gone");
+
+    // The held-byte query is 404.
+    let (status, body) = get_receive(&host, &transfer_id).await;
+    assert_eq!(status, 404);
+    assert_eq!(error_code(&body), "not_found");
+
+    // The control face reports the terminal row with the default reason.
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.transfer_id, transfer_id);
+    assert_eq!(transfer.state, "cancelled");
+    assert_eq!(transfer.reason, Some("cancelled_by_user"));
+
+    // A later PUT is transfer_closed while the terminal row remains.
+    let (status, body) = put_at(&host, &transfer_id, 12, &payload(28, 60)).await;
+    assert_eq!(status, 409, "a cancelled Transfer takes no PUT: {body}");
+    assert_eq!(error_code(&body), "transfer_closed");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_source_changed_cancel_fails_the_transfer_and_a_second_delete_is_not_found() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let size = 30u64;
+    let modified = 1730000000000u64;
+    let (status, opened) =
+        post_receive(&host, &receive_body("clip.mp4", size, modified, None, None)).await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    let (status, _body) = put_at(&host, &transfer_id, 0, &payload(10, 2)).await;
+    assert_eq!(status, 200);
+
+    let response = delete_receive(&host, &transfer_id, Some("source_changed")).await;
+    assert_eq!(response.status().as_u16(), 204);
+    assert!(
+        response
+            .bytes()
+            .await
+            .expect("the 204 body reads")
+            .is_empty(),
+        "204 carries no body"
+    );
+
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "the Partial and its sidecar were removed"
+    );
+
+    // The client's stated reason is honoured: the row is failed.
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.state, "failed");
+    assert_eq!(transfer.reason, Some("source_changed"));
+
+    // The failed row keeps its listing place, but the Partial is gone, so a
+    // second DELETE finds the id removed.
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(response.status().as_u16(), 404, "the id is now removed");
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "not_found");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_done_transfer_cannot_be_cancelled_and_keeps_its_file() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let size = 24u64;
+    let all = payload(24, 7);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    let (status, body) = put_at(&host, &transfer_id, 0, &all).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["state"], "done");
+
+    let finished = host.receive_folder().join("clip.mp4");
+    let length = std::fs::metadata(&finished)
+        .expect("the finished file exists")
+        .len();
+
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(response.status().as_u16(), 409, "a done Transfer is closed");
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "transfer_closed");
+
+    // The finished file is never touched.
+    assert_eq!(
+        std::fs::read(&finished).expect("the finished file reads"),
+        all,
+        "the finished file keeps its bytes"
+    );
+    assert_eq!(
+        std::fs::metadata(&finished)
+            .expect("the finished file exists")
+            .len(),
+        length,
+        "the finished file keeps its length"
+    );
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.state, "done", "the done row is untouched");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_paused_transfer_is_cancelled_and_a_second_delete_is_not_found() {
+    let mut host = started_host().await;
+    let (_device_id, _token, cookie) = pair_companion_with_cookie(&host, "Pixel 6a").await;
+
+    let size = 40u64;
+    let all = payload(40, 21);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // The connection ends mid-body: the row pauses with the prefix held.
+    raw_put_then_drop(&host, &transfer_id, &cookie, 0, &all[..15], size);
+    wait_for_state(&host, &transfer_id, "paused");
+
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(response.status().as_u16(), 204);
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "no .part file or sidecar is left behind, got: {:?}",
+        files_under(host.receive_folder())
+    );
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.state, "cancelled");
+    assert_eq!(transfer.reason, Some("cancelled_by_user"));
+
+    // A second DELETE finds the id removed.
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(response.status().as_u16(), 404);
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "not_found");
+
+    // An unknown id is 404 too.
+    let response = delete_receive(&host, "t_nope", None).await;
+    assert_eq!(response.status().as_u16(), 404);
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "not_found");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn another_devices_transfer_is_not_found_to_its_session() {
+    let mut host = started_host().await;
+    let (first_id, first_token) = pair_companion(&host, "Pixel 6a").await;
+
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", 30, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+    assert_eq!(opened["device_id"], first_id);
+
+    // A second Device pairs; the jar's Session is now its own.
+    pair_companion(&host, "Pixel 7").await;
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(
+        response.status().as_u16(),
+        404,
+        "another Device's Transfer is 404, not 403"
+    );
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "not_found");
+
+    // The other Device's Transfer was not touched.
+    assert!(
+        !files_under(host.receive_folder()).is_empty(),
+        "the first Device's Partial survived"
+    );
+    assert_eq!(only_transfer(&host).state, "running");
+
+    // The owner can still cancel it: the Device Token signs back in.
+    sign_in_companion(&host, &first_token).await;
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(response.status().as_u16(), 204);
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "the owner's cancel removed the Partial"
+    );
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn an_unsupported_reason_is_invalid_request_and_cancels_nothing() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", 30, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    for reason in ["out_of_space", "SOURCE_CHANGED", ""] {
+        let response = delete_receive(&host, &transfer_id, Some(reason)).await;
+        assert_eq!(
+            response.status().as_u16(),
+            400,
+            "the reason {reason:?} is not one the contract names"
+        );
+        let body: Value = response.json().await.expect("the error body is JSON");
+        assert_eq!(error_code(&body), "invalid_request");
+    }
+
+    // Nothing was cancelled: the Partial and the running row are intact.
+    assert!(
+        !files_under(host.receive_folder()).is_empty(),
+        "a refused reason deletes nothing"
+    );
+    assert_eq!(only_transfer(&host).state, "running");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancel_removes_the_sidecar_when_the_partial_file_is_already_gone() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let size = 20u64;
+    let modified = 1730000000000u64;
+    let held = payload(10, 3);
+    let (status, opened) =
+        post_receive(&host, &receive_body("clip.mp4", size, modified, None, None)).await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+    let (status, _body) = put_at(&host, &transfer_id, 0, &held).await;
+    assert_eq!(status, 200);
+
+    // A crash that took the Partial's file but left the Host's record: the
+    // Partial is found by the bytes it holds, never by its internal name, so
+    // this stays an observable-files fixture rather than a layout assertion.
+    let partial = file_holding(host.receive_folder(), &held).expect("the Partial exists on disk");
+    std::fs::remove_file(&partial).expect("the Partial file is removed");
+    assert_eq!(
+        files_under(host.receive_folder()).len(),
+        1,
+        "only the Host's record of the Partial remains"
+    );
+
+    // The cancel still removes the record and answers 204.
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(
+        response.status().as_u16(),
+        204,
+        "a remaining sidecar is still removed"
+    );
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "the sidecar was removed, got: {:?}",
+        files_under(host.receive_folder())
+    );
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.state, "cancelled");
+    assert_eq!(transfer.reason, Some("cancelled_by_user"));
+
+    host.stop().await;
+}
+
+/// Opens a raw `PUT /api/receive/{transfer_id}` with a declared
+/// `Content-Length`, writes the `prefix` bytes and returns the still-open
+/// connection, so the test holds the body open while it cancels.
+fn raw_put_open(
+    host: &TestHost,
+    transfer_id: &str,
+    cookie: &str,
+    offset: u64,
+    declared: u64,
+    prefix: &[u8],
+) -> std::net::TcpStream {
+    let mut stream =
+        std::net::TcpStream::connect(host_addr(host)).expect("the raw connection opens");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout is set");
+    let head = format!(
+        "PUT /api/receive/{transfer_id} HTTP/1.1\r\nHost: host\r\nConnection: close\r\n\
+         Cookie: {cookie}\r\nX-Transfer-Offset: {offset}\r\n\
+         Content-Type: application/octet-stream\r\nContent-Length: {declared}\r\n\r\n"
+    );
+    std::io::Write::write_all(&mut stream, head.as_bytes()).expect("the head is written");
+    std::io::Write::write_all(&mut stream, prefix).expect("the prefix is written");
+    std::io::Write::flush(&mut stream).expect("the prefix is flushed");
+    stream
+}
+
+#[tokio::test]
+async fn cancelling_a_streaming_put_leaves_no_partial_and_never_a_done_transfer() {
+    let mut host = started_host().await;
+    let (_device_id, _token, cookie) = pair_companion_with_cookie(&host, "Pixel 6a").await;
+
+    let size = 32u64;
+    let all = payload(32, 6);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // The PUT streams its first half and holds the body open.
+    let mut stream = raw_put_open(&host, &transfer_id, &cookie, 0, size, &all[..12]);
+    wait_for_bytes(&host, &transfer_id, 12);
+
+    // The cancel runs while the PUT is still streaming: it answers 204 and
+    // removes the Partial under the mutation lock.
+    let response = delete_receive(&host, &transfer_id, None).await;
+    assert_eq!(response.status().as_u16(), 204);
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "the cancel removed the Partial and its sidecar mid-PUT, got: {:?}",
+        files_under(host.receive_folder())
+    );
+    assert_eq!(only_transfer(&host).state, "cancelled");
+
+    // The rest of the body arrives: the PUT must stop without writing it and
+    // without creating a done Transfer.
+    let _ = std::io::Write::write_all(&mut stream, &all[12..]);
+    let _ = std::io::Write::flush(&mut stream);
+    let mut response_bytes = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut stream, &mut response_bytes);
+    let answer = String::from_utf8_lossy(&response_bytes).to_string();
+    // `0` is a connection the Host closed with no answer (a best-effort close);
+    // any answer must be the closed Transfer, never `200 running`/`done`.
+    let interrupted = raw_status(&answer);
+    assert!(
+        interrupted == 0 || interrupted == 409,
+        "the interrupted PUT is never answered as a live Transfer: {answer:?}"
+    );
+
+    // Nothing was written after the cancel, and the Transfer is not done.
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "the cancelled Transfer left no file behind, got: {:?}",
+        files_under(host.receive_folder())
+    );
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.state, "cancelled", "the row stays cancelled");
+    assert_eq!(transfer.bytes, 12, "no further bytes were counted");
+
+    // The resume query no longer matches, and a later PUT is closed.
+    let (status, body) = resume_query(&host, "clip.mp4", size, 1730000000000, None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["match"], Value::Null);
+    let (status, body) = put_at(&host, &transfer_id, 12, &all[12..]).await;
+    assert_eq!(status, 409, "a cancelled Transfer takes no PUT: {body}");
+    assert_eq!(error_code(&body), "transfer_closed");
+
+    host.stop().await;
 }

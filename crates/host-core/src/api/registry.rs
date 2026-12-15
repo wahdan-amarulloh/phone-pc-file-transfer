@@ -145,6 +145,11 @@ impl TransferState {
 /// §8.1, issue #119).
 pub(crate) const REASON_CANCELLED_BY_USER: &str = "cancelled_by_user";
 
+/// The `failed` reason a Device-reported source change records (docs/host-api.md
+/// §6.6, §8.1): `DELETE /api/receive/{id}?reason=source_changed` honours the
+/// client's stated reason, so both UIs can explain the Transfer (issue #115).
+pub(crate) const REASON_SOURCE_CHANGED: &str = "source_changed";
+
 /// One Transfer row (issue #88 for `host_to_device`, issue #113 for
 /// `device_to_host`): a download in flight or paused, or a Device→Host Partial
 /// opened on the network face.
@@ -939,6 +944,43 @@ impl Registry {
             .iter()
             .find(|row| row.transfer_id == transfer_id)
             .is_some_and(|row| row.state == TransferState::Cancelled)
+    }
+
+    /// Cancels a `device_to_host` Transfer on its Device's `DELETE
+    /// /api/receive/{transfer_id}` (issue #115, docs/host-api.md §6.6): with
+    /// the default reason the row becomes `cancelled` with reason
+    /// `cancelled_by_user`; with the Device-reported `source_changed` it
+    /// becomes `failed` with `source_changed`. The bytes held are kept.
+    ///
+    /// A `running`, `paused` or `failed` row may be cancelled; a `done` row is
+    /// terminal and keeps its finished file (the route answers 409
+    /// `transfer_closed` before calling this), and a `cancelled` row is already
+    /// removed. A row that is not found, or that belongs to another direction,
+    /// returns `None` and the route answers 404.
+    pub(crate) fn cancel_receive_transfer(
+        &mut self,
+        transfer_id: &str,
+        source_changed: bool,
+    ) -> Option<TransferRecord> {
+        let row = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.transfer_id == transfer_id)?;
+        if row.direction != "device_to_host" {
+            return None;
+        }
+        match row.state {
+            TransferState::Running | TransferState::Paused | TransferState::Failed => {}
+            TransferState::Done | TransferState::Cancelled => return None,
+        }
+        if source_changed {
+            row.state = TransferState::Failed;
+            row.reason = Some(REASON_SOURCE_CHANGED);
+        } else {
+            row.state = TransferState::Cancelled;
+            row.reason = Some(REASON_CANCELLED_BY_USER);
+        }
+        Some(record_of(row))
     }
 
     /// One Transfer row by id (issue #117), for the feed to publish the current
