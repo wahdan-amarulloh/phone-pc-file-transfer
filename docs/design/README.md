@@ -2,6 +2,8 @@
 
 Figma file: https://www.figma.com/design/iVgFpf23RxTFkhdDkcdzD5 (pages: **Screens**, **Components**). Dark theme only. Window size 1440 × 900. Fonts: Inter for the UI, JetBrains Mono for URLs and paths (design stand-ins; the real app can use any font). Colors are 20 variables in the "Host UI" collection, mirrored in [`tokens.json`](tokens.json).
 
+> **Web Client:** the browser page has its own design in [`web-client.md`](web-client.md), with tokens in [`web-client-tokens.json`](web-client-tokens.json). This file remains the Host desktop (GPUI) design.
+
 ## Screens
 
 | Frame | Figma node | Status |

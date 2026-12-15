@@ -1,6 +1,8 @@
-# Web Client (not created yet)
+# Web Client
 
 Plain HTML plus a little JavaScript, no build step. The Host serves these files from its own binary. The Web Client talks only to the Host's JSON API, so replacing it later means swapping static files.
+
+The design is [`docs/design/web-client.md`](../docs/design/web-client.md), with tokens in [`docs/design/web-client-tokens.json`](../docs/design/web-client-tokens.json).
 
 Scope for v1:
 

@@ -8,7 +8,7 @@ permission:
 ---
 Review only. Never edit, commit or push.
 
-Your task names an axis (`standards` or `spec`), a commit range, and the ticket number. Read `CLAUDE.md`, `CONTEXT.md`, and the ADRs touching the code first; for Host window UI also `docs/design/README.md`.
+Your task names an axis (`standards` or `spec`), a commit range, and the ticket number. Read `CLAUDE.md`, `CONTEXT.md`, and the ADRs touching the code first; for Host window UI also `docs/design/README.md`, and for Web Client UI `docs/design/web-client.md`.
 
 - **standards**: does the diff follow the repo's documented standards — architecture rules, seams, canonicalized paths, naming, formatting? Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
 and `cargo test --workspace`. `rtk test <command>` is fine for a sweep, but use raw

@@ -13,7 +13,7 @@ Before writing code:
 
 Then work test-first: call the `tdd` skill and go red, green, refactor at the seams CLAUDE.md names (Seam 1: Host core's public interface, in-process on an ephemeral port with temporary folders; Seam 2: the Companion App's Dart protocol client against a headless Host core). Test external behavior through a seam, never internals.
 
-Respect the architecture rules in CLAUDE.md: Host is the only server, plain HTTP in v1, no window toolkit in `host-core`, resume by reported bytes, canonicalize every path. Host window UI work must follow `docs/design/README.md` and `docs/design/tokens.json`.
+Respect the architecture rules in CLAUDE.md: Host is the only server, plain HTTP in v1, no window toolkit in `host-core`, resume by reported bytes, canonicalize every path. Host window UI work must follow `docs/design/README.md` and `docs/design/tokens.json`. Web Client UI work must follow `docs/design/web-client.md` and `docs/design/web-client-tokens.json`.
 
 Iterate fast: `cargo test -p <crate> <test>`, or `rtk test cargo test -p <crate>` to see only
 failures. Then the gate, raw and in this order — `just` is not installed on this machine,
