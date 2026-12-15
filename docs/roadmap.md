@@ -42,6 +42,7 @@ Run per milestone, for the parts with no automated seam.
   - After joining (or on reload while signed in), the connected view lists the Shared Folders from `GET /api/roots` in the Host's order; tapping one opens its root listing.
   - A listing shows one level with name, human-readable size (folders none) and modified time; folders sort before files and names compare case-insensitively.
   - Opening a subfolder lists its level; Back walks up one level at a time and at the root returns to the Shared Folder list; the breadcrumb links jump to a walked level.
+  - On the roots state the Shared Folders title and list are both visible; opening a level (a Shared Folder or a subfolder) hides both, leaving only the listing and its breadcrumb/Back; Back restores both when it returns to the roots state.
   - Tapping a file starts a download in the browser's own download manager under the name the Host's `Content-Disposition` carries, and a large file keeps downloading in the background while browsing continues.
   - A 400/403/404 listing reply (force one with a crafted `fetch` in devtools, e.g. `path=..%2F`) shows the API's `message` inline and the page stays navigable; ending the Session (or a Host restart) makes the next browse call return to the join view.
 - A phone browser scans the QR code and downloads and uploads a multi-GB file; interrupt Wi-Fi mid-way and confirm it resumes.

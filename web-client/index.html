@@ -118,6 +118,11 @@
         gap: 0.5rem;
         justify-items: start;
       }
+      /* The browse view toggles #roots with the hidden attribute, and the id
+         rule above outranks the bare [hidden] rule; this restores the hide. */
+      #roots[hidden] {
+        display: none;
+      }
       #breadcrumb {
         display: flex;
         flex-wrap: wrap;
@@ -307,8 +312,10 @@
         view.rejoin.textContent = STRINGS.rejoin;
         // The navigation landmarks are labelled from STRINGS too (spec item
         // 79); #roots points at its visible title via aria-labelledby, so
-        // only the breadcrumb carries a JS-set label here.
-        view.breadcrumb.ariaLabel = STRINGS.breadcrumbLabel;
+        // only the breadcrumb carries a JS-set label here. setAttribute
+        // rather than the ariaLabel IDL property, which older phone browsers
+        // lack.
+        view.breadcrumb.setAttribute("aria-label", STRINGS.breadcrumbLabel);
       }
 
       // The Host is the only server (ADR 0002), so every call is same-origin.
@@ -878,6 +885,10 @@
               encodedPath(browseState.path)
           );
         } catch {
+          // Re-enable Back before leaving for the Host-stopped view, so it is
+          // not left disabled if that view is ever left without a browse
+          // render.
+          view.breadcrumbBack.disabled = false;
           hostStopped();
           return;
         }

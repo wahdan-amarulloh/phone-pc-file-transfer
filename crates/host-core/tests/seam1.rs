@@ -97,9 +97,20 @@ async fn start_serves_the_web_client_page_over_http() {
         );
     }
 
-    // Spec item 79: every user-facing string lives in the page's STRINGS
-    // object and is applied by its script, so the served markup itself
-    // carries no hard-coded label text.
+    // The browse view toggles #roots with the hidden attribute alone
+    // (showBrowse in the page's script), and #roots sets `display: grid` by
+    // id, which outranks a bare `[hidden]` rule. So the served stylesheet
+    // must carry the explicit override that actually hides the list while a
+    // folder level is open.
+    assert!(
+        page.contains("#roots[hidden]"),
+        "the Web Client page hides #roots when it carries the hidden attribute, got: {page}"
+    );
+
+    // Spec item 79: every user-facing label lives in the page's STRINGS
+    // object and is applied by its script, so the served markup carries no
+    // hard-coded aria-label (the static <title> is the page title, not a
+    // label).
     assert!(
         !page.contains("aria-label=\""),
         "the Web Client page's markup carries no hard-coded aria-label, got: {page}"
