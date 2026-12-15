@@ -243,11 +243,14 @@ pub(crate) struct Registry {
     /// Per-source-address failed-credential buckets, in memory for the Host run
     /// (issue #57). A restart — `clear_run` on Stop — clears them.
     rate_limit_buckets: std::collections::HashMap<String, RateLimitBucket>,
-    /// The `host_to_device` Transfer rows of file downloads, in creation order
-    /// (issue #88): one row per `GET` that reached a streaming body, cleared on
-    /// `clear_run`. A `running` row holds one of the settings store's concurrency
-    /// slots (#50); queueing, the network listing and cancel are #54, so this
-    /// slice accounts for the slot through the row's state only.
+    /// The Transfer rows of both directions, in creation order: one per `GET`
+    /// that reached a streaming body (issue #88) and one per `POST
+    /// /api/receive` that opened or resumed a Partial (issue #113), cleared on
+    /// `clear_run`. The row's own `direction` says which. A `running`
+    /// `host_to_device` row holds one of the settings store's concurrency slots
+    /// (#50); a `device_to_host` row holds none yet — the queue and the slot it
+    /// will hold are #12 — and the slice accounts for a slot through the row's
+    /// state only. Queueing, the network listing and cancel are #54.
     transfers: Vec<TransferRow>,
 }
 

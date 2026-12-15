@@ -121,8 +121,10 @@ pub struct ConnectedDevice {
 /// Transfer object of docs/host-api.md §8.1. `bytes` is the position the row
 /// has reached — the range start the Host writes from, or the bytes the Host
 /// holds for a Device→Host Partial — and reaches `size` when the row is `done`.
-/// A `running` row holds one of the settings store's concurrency slots (#50);
-/// queueing, the network listing and cancel are #54.
+/// A `running` `host_to_device` row holds one of the settings store's
+/// concurrency slots (#50); a `device_to_host` row holds none yet — its bytes
+/// live in the Partial store and queueing is #12. Queueing, the network
+/// listing and cancel are #54.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferRecord {
     /// The opaque Transfer id, minted like every other id; clients may not

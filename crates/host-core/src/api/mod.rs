@@ -1273,6 +1273,7 @@ async fn receive_resume(
                 }),
             },
         ),
+        Err(receive::ReceiveError::InvalidPath) => invalid_path(),
         Err(receive::ReceiveError::OutsideRoot) => outside_root(),
         Err(receive::ReceiveError::Storage) => storage_full(),
     }
@@ -1331,6 +1332,7 @@ async fn open_receive(
     let _guard = receive_guard(&state);
     let opened = match receive::open(&root, &segments, &identity, now_ms()) {
         Ok(opened) => opened,
+        Err(receive::ReceiveError::InvalidPath) => return invalid_path(),
         Err(receive::ReceiveError::OutsideRoot) => return outside_root(),
         Err(receive::ReceiveError::Storage) => return storage_full(),
     };

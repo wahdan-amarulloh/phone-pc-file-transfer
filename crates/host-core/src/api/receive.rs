@@ -30,18 +30,22 @@ pub(crate) const PARTIALS_DIR: &str = ".host-partials";
 
 /// Whether `name` is the internal Partials folder's name (issue #113). The
 /// store's name is Host-internal: it is never a client file name and never a
-/// client-visible path component, on any platform (Windows compares names
-/// case-insensitively, so `.HOST-PARTIALS` is the same folder).
+/// client-visible path component, on any platform. The comparison lowercases
+/// with Unicode [`str::to_lowercase`], the same fold [`assign_final_name`] and
+/// [`dir_names_lowercase`] use, so every spelling Windows folds onto the same
+/// folder — `.HOST-PARTIALS` included — is refused.
 pub(crate) fn is_partials_dir_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case(PARTIALS_DIR)
+    name.to_lowercase() == PARTIALS_DIR
 }
 
 /// Whether the canonical `path` lies inside the Partials store under the
 /// canonical `root` (issue #113). The check runs on the canonical components,
 /// not on the requested segments, so a symlink or junction whose own name is
 /// not the reserved one but which resolves into the store is refused and
-/// hidden too. Only the internal store's own component matches; unrelated
-/// dotfiles are unaffected.
+/// hidden too. The predicate matches *any* component with the reserved name
+/// under the root — the store's own folder and, on a case-sensitive files
+/// system, a user folder spelled `.HOST-PARTIALS` alike — so both are hidden
+/// from the clients; unrelated dotfiles are unaffected.
 pub(crate) fn is_inside_partials(root: &Path, path: &Path) -> bool {
     path.strip_prefix(root).is_ok_and(|relative| {
         relative
@@ -109,6 +113,10 @@ pub(crate) struct Opened {
 /// contract's responses.
 #[derive(Debug)]
 pub(crate) enum ReceiveError {
+    /// 400 `invalid_path`: the destination names the Host's own Partials store
+    /// (a well-formed step onto a Host-internal sink, not a client folder), or
+    /// an existing component of it is a file rather than a folder.
+    InvalidPath,
     /// 403 `outside_root`: a destination that resolves outside the Receive
     /// Folder, including through a link.
     OutsideRoot,
@@ -130,8 +138,9 @@ pub(crate) fn find(
     let Ok(canonical_root) = dunce::canonicalize(root) else {
         return Ok(None);
     };
-    // A folder that does not exist finds no match; one that exists but escapes
-    // is refused by [`resolve`].
+    // A folder that does not exist finds no match; one that is the Host's own
+    // Partial store or a file, or that exists but escapes, is refused by
+    // [`resolve`].
     if resolve(&canonical_root, segments, false)?.is_none() {
         return Ok(None);
     }
@@ -147,11 +156,13 @@ pub(crate) fn find(
 
 /// Opens a fresh Transfer or resumes the matching Partial (docs/host-api.md
 /// §6.3). Creates the missing destination folder components under the canonical
-/// Receive Folder, refusing any existing component that resolves outside it. A
-/// fresh open assigns `final_name` once — never colliding with an existing file
-/// or folder, or another Partial's final name in the same folder — creates the
-/// empty Partial file and its sidecar, and mints the `transfer_id`. The caller
-/// serializes calls, so two concurrent requests cannot both create one.
+/// Receive Folder, refusing any existing component that resolves outside it, a
+/// destination inside the Host's own Partials store, and a component that is a
+/// file rather than a folder (all via [`resolve`]). A fresh open assigns
+/// `final_name` once — never colliding with an existing file or folder, or
+/// another Partial's final name in the same folder — creates the empty Partial
+/// file and its sidecar, and mints the `transfer_id`. The caller serializes
+/// calls, so two concurrent requests cannot both create one.
 pub(crate) fn open(
     root: &Path,
     segments: &[String],
@@ -243,24 +254,42 @@ pub(crate) fn valid_name(name: &str) -> bool {
 /// symlink or junction cannot carry the destination out; a component that does
 /// not exist ends the walk — the remaining segments are created by the caller
 /// for a `create` request, or the destination simply does not exist for a
-/// query. `None` is "the destination does not exist"; `Ok(Some(..))` is its
+/// query. An existing component must be a folder: a file where a folder was
+/// asked for is refused (`InvalidPath`), never written into. A destination
+/// whose canonical path lies inside the Host's own Partials store is refused
+/// too (`InvalidPath`), on the canonical path — so an alias (a link whose own
+/// name is not the reserved one) is caught like the store itself — and any
+/// case-insensitive spelling of the store's name as a segment is refused
+/// before the walk starts, so a `create` cannot even make the store (issue
+/// #113). `None` is "the destination does not exist"; `Ok(Some(..))` is its
 /// canonical path.
 fn resolve(
     root: &Path,
     segments: &[String],
     create: bool,
 ) -> Result<Option<PathBuf>, ReceiveError> {
+    if segments.iter().any(|segment| is_partials_dir_name(segment)) {
+        return Err(ReceiveError::InvalidPath);
+    }
     let mut current = root.to_path_buf();
     for (index, segment) in segments.iter().enumerate() {
         current.push(segment);
         match std::fs::symlink_metadata(&current) {
             Ok(_) => {
                 // The component exists (a link is metadata without following):
-                // canonicalize it and refuse anything that lands outside.
+                // canonicalize it and refuse anything that lands outside, is a
+                // file where a folder was asked for, or lands inside the
+                // Host's own Partials store.
                 let canonical =
                     dunce::canonicalize(&current).map_err(|_| ReceiveError::OutsideRoot)?;
                 if !canonical.starts_with(root) {
                     return Err(ReceiveError::OutsideRoot);
+                }
+                if !canonical.is_dir() {
+                    return Err(ReceiveError::InvalidPath);
+                }
+                if is_inside_partials(root, &canonical) {
+                    return Err(ReceiveError::InvalidPath);
                 }
                 current = canonical;
             }

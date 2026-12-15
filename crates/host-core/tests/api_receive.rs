@@ -674,6 +674,13 @@ async fn a_corrupt_partial_record_is_ignored_and_the_host_keeps_serving() {
         .expect("a transfer_id")
         .to_string();
 
+    // Deliberate internals fixture (issue #113 review): unlike the rest of
+    // this suite, this test mutates and asserts on the internal `.json`
+    // sidecar layout — the files under the Receive Folder carrying the
+    // sidecars — to simulate a crash mid-write. The behavior asserted (a
+    // corrupt record is a non-match, the Host keeps serving) is external; the
+    // mutation itself is not.
+
     // Overwrite every document the Host stored for its Partials with a
     // truncated, unreadable one — what a crash mid-write or a stray hand could
     // leave behind.
@@ -878,19 +885,140 @@ async fn the_partials_store_name_is_not_a_file_name() {
     pair_companion(&host, "Pixel 6a").await;
 
     // The store's name is Host-internal; accepting it as a final name would
-    // collide with the store folder at finalize (issue #113).
-    let (status, body) =
-        post_receive(&host, &receive_body(".host-partials", 10, 5, None, None)).await;
-    assert_eq!(status, 400, "the reserved store name is not a file name");
-    assert_eq!(error_code(&body), "invalid_request");
+    // collide with the store folder at finalize (issue #113). Windows folds
+    // file names case-insensitively, so every casing of the reserved name is
+    // refused, compared the same way the final-name assignment folds.
+    for name in [".host-partials", ".HOST-PARTIALS"] {
+        let (status, body) = post_receive(&host, &receive_body(name, 10, 5, None, None)).await;
+        assert_eq!(
+            status, 400,
+            "the reserved store name {name:?} is not a file name"
+        );
+        assert_eq!(error_code(&body), "invalid_request");
 
-    let (status, body) = resume_query(&host, ".host-partials", 10, 5, None, None).await;
-    assert_eq!(status, 400, "the resume query refuses the reserved name");
-    assert_eq!(error_code(&body), "invalid_request");
+        let (status, body) = resume_query(&host, name, 10, 5, None, None).await;
+        assert_eq!(
+            status, 400,
+            "the resume query refuses the reserved name {name:?}"
+        );
+        assert_eq!(error_code(&body), "invalid_request");
+    }
 
     // Nothing was created or half-created: a normal name still opens fresh.
     let (status, _fresh) = post_receive(&host, &receive_body("clip.mp4", 10, 5, None, None)).await;
     assert_eq!(status, 201, "an ordinary name is still accepted");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_partials_store_is_not_a_destination_folder() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    // The Host's own Partial store is never a destination, on either route and
+    // under any casing, at any depth (issue #113).
+    for folder in [".host-partials", ".HOST-PARTIALS", "nested/.host-partials"] {
+        let (status, body) =
+            post_receive(&host, &receive_body("clip.mp4", 10, 5, None, Some(folder))).await;
+        assert_eq!(
+            status, 400,
+            "the Partial store {folder:?} is not a destination folder"
+        );
+        assert_eq!(error_code(&body), "invalid_path");
+
+        let (status, body) = resume_query(&host, "clip.mp4", 10, 5, None, Some(folder)).await;
+        assert_eq!(
+            status, 400,
+            "the resume query refuses the Partial store {folder:?}"
+        );
+        assert_eq!(error_code(&body), "invalid_path");
+    }
+
+    // Nothing was created or half-created by the refused requests.
+    assert!(
+        host.transfers().is_empty(),
+        "refused destinations open no Transfer, got: {:?}",
+        host.transfers()
+    );
+    assert!(
+        files_under(host.receive_folder()).is_empty(),
+        "a refused destination writes nothing, got: {:?}",
+        files_under(host.receive_folder())
+    );
+
+    // A destination that resolves into the store through a Device-created link
+    // is refused on its canonical path, not on its own name (issue #113).
+    let (status, _fresh) = post_receive(&host, &receive_body("first.mp4", 10, 5, None, None)).await;
+    assert_eq!(status, 201, "the store itself is created by a normal open");
+    let store = std::fs::read_dir(host.receive_folder())
+        .expect("the Receive Folder lists")
+        .filter_map(|entry| entry.ok())
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".host-partials")
+        })
+        .expect("a normal open created the Partial store")
+        .path();
+    harness::create_dir_link(&host.receive_folder().join("photos"), &store);
+
+    for folder in ["photos", "photos/deeper"] {
+        let (status, body) =
+            post_receive(&host, &receive_body("clip.mp4", 10, 5, None, Some(folder))).await;
+        assert_eq!(
+            status, 400,
+            "the alias {folder:?} into the store is refused"
+        );
+        assert_eq!(error_code(&body), "invalid_path");
+
+        let (status, body) = resume_query(&host, "clip.mp4", 10, 5, None, Some(folder)).await;
+        assert_eq!(status, 400, "the resume query refuses the alias {folder:?}");
+        assert_eq!(error_code(&body), "invalid_path");
+    }
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_folder_that_is_an_existing_file_is_refused() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    std::fs::write(host.receive_folder().join("note.txt"), b"hi")
+        .expect("the existing file should be written");
+
+    // A destination whose existing component is a file, not a folder, is not a
+    // folder the Host can create into (issue #113).
+    for folder in ["note.txt", "note.txt/sub"] {
+        let (status, body) =
+            post_receive(&host, &receive_body("clip.mp4", 10, 5, None, Some(folder))).await;
+        assert_eq!(status, 400, "the file component {folder:?} is refused");
+        assert_eq!(error_code(&body), "invalid_path");
+
+        let (status, body) = resume_query(&host, "clip.mp4", 10, 5, None, Some(folder)).await;
+        assert_eq!(status, 400, "the resume query refuses the file {folder:?}");
+        assert_eq!(error_code(&body), "invalid_path");
+    }
+
+    // The existing file is untouched and nothing was opened or created.
+    assert_eq!(
+        std::fs::read(host.receive_folder().join("note.txt")).expect("the file survives"),
+        b"hi",
+        "the existing file is untouched"
+    );
+    assert!(
+        host.transfers().is_empty(),
+        "refused destinations open no Transfer, got: {:?}",
+        host.transfers()
+    );
+    assert_eq!(
+        files_under(host.receive_folder()).len(),
+        1,
+        "only the pre-existing file is there, got: {:?}",
+        files_under(host.receive_folder())
+    );
 
     host.stop().await;
 }
