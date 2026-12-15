@@ -1262,6 +1262,12 @@
         const download = document.createElement("a");
         download.href = fileHref(name);
         download.textContent = STRINGS.download;
+        // The browser takes over the bytes, but the sheet still closes and
+        // returns the focus, like the tracked action below. Deferred so the
+        // link's own default (the download) runs first.
+        download.addEventListener("click", () => {
+          window.setTimeout(() => closeActionSheet(true), 0);
+        });
         const tracked = document.createElement("button");
         tracked.type = "button";
         tracked.textContent = STRINGS.downloadWithResume;
@@ -1277,7 +1283,13 @@
       }
 
       // Opens the sheet for one entry, moving the focus to its first item.
+      // Switching rows while the sheet is open retires the previous opener
+      // first: left expanded, it would be a dead control whose click closes
+      // a sheet that is already hidden.
       function openActionSheet(opener, name, items) {
+        if (actionSheetOpener && actionSheetOpener !== opener) {
+          actionSheetOpener.setAttribute("aria-expanded", "false");
+        }
         view.actionSheet.setAttribute(
           "aria-label",
           STRINGS.actions.replace("{name}", name)
@@ -1294,18 +1306,22 @@
       }
 
       // Closes the sheet; the caller says whether the opener regains focus.
+      // The opener is released before the hidden check, so no opener keeps
+      // aria-expanded="true" after a close that found the sheet already
+      // hidden.
       function closeActionSheet(restoreFocus) {
+        const opener = actionSheetOpener;
+        actionSheetOpener = null;
+        if (opener) {
+          opener.setAttribute("aria-expanded", "false");
+        }
         if (view.actionSheet.hidden) {
           return;
         }
         view.actionSheet.hidden = true;
         view.actionSheetItems.replaceChildren();
-        if (actionSheetOpener) {
-          actionSheetOpener.setAttribute("aria-expanded", "false");
-          if (restoreFocus) {
-            actionSheetOpener.focus();
-          }
-          actionSheetOpener = null;
+        if (opener && restoreFocus) {
+          opener.focus();
         }
       }
 
@@ -1401,10 +1417,11 @@
           return;
         }
         // The range starts at or beyond the end: the source must be shorter
-        // than what was held, so start over cleanly (§5.3).
+        // than what was held, so start over cleanly. Design §6 keeps this one
+        // restart silent, unlike a changed source.
         if (response.status === 416) {
           await discardBody(response);
-          if (restartTracked(record)) {
+          if (restartTracked(record, "")) {
             await runTrackedDownload(record);
           }
           return;
@@ -1425,7 +1442,7 @@
           );
           if (!range || range.start !== record.held) {
             await discardBody(response);
-            if (restartTracked(record)) {
+            if (restartTracked(record, STRINGS.downloadRestarted)) {
               await runTrackedDownload(record);
             }
             return;
@@ -1437,7 +1454,10 @@
           // A 200 is the whole file from zero. After an interruption that is
           // a changed source: the held bytes are discarded and the download
           // says so (§5.3).
-          if (record.held > 0 && !restartTracked(record)) {
+          if (
+            record.held > 0 &&
+            !restartTracked(record, STRINGS.downloadRestarted)
+          ) {
             return;
           }
           const length = parseInt(response.headers.get("Content-Length"), 10);
@@ -1547,11 +1567,12 @@
         }
       }
 
-      // Discards the held bytes for a fresh run at zero and says so on the
-      // row (a 200 over held bytes, a 416 or a mismatched 206). Past
+      // Discards the held bytes for a fresh run at zero. `note` is the row's
+      // message: a 200 over held bytes and a mismatched 206 say the file
+      // changed, while a 416 restarts silently (design §6). Past
       // MAX_TRACKED_RESTARTS the row fails instead of restarting forever;
       // returns false then.
-      function restartTracked(record) {
+      function restartTracked(record, note) {
         record.held = 0;
         record.chunks = [];
         record.announcedStep = 0;
@@ -1566,16 +1587,21 @@
           );
           return false;
         }
-        record.message = STRINGS.downloadRestarted;
+        record.message = note || "";
         renderTracked();
+        // The restart is a state change (design §7); a silent one stays silent.
+        if (record.message) {
+          announceTracked(record.message);
+        }
         return true;
       }
 
-      // A row that cannot go on: no Resume loop, just the reason.
+      // A row that cannot go on: no Resume loop, just the reason. The held
+      // chunks and count stay together, so a Resume still continues from the
+      // bytes the row reports (a 400/403/404 must leave a working Resume).
       function failTracked(record, message) {
         record.state = "failed";
         record.message = message;
-        record.chunks = [];
         renderTracked();
         announceTracked(
           STRINGS.downloadFailedAnnounce
@@ -1621,8 +1647,8 @@
         const blob = new Blob(record.chunks, {
           type: "application/octet-stream",
         });
-        record.chunks = [];
         if (blob.size !== record.size) {
+          // The chunks stay with the held count, so Resume still has both.
           failTracked(
             record,
             STRINGS.downloadSizeMismatch
@@ -1631,6 +1657,7 @@
           );
           return;
         }
+        record.chunks = [];
         // Save through an object URL and the Content-Disposition name, then
         // release the URL.
         const url = URL.createObjectURL(blob);

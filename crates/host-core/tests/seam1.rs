@@ -192,6 +192,125 @@ async fn start_serves_the_web_client_page_over_http() {
     host.stop().await;
 }
 
+/// The served page is the only text seam 1 has for the page's own behavior,
+/// so this returns one top-level function body of its script by name: from
+/// `function <name>(` to the line that closes it at the script's indentation.
+fn page_function<'a>(page: &'a str, name: &str) -> &'a str {
+    let start = page
+        .find(&format!("function {name}("))
+        .unwrap_or_else(|| panic!("the Web Client page has the {name} function, got: {page}"));
+    let rest = &page[start..];
+    let end = rest
+        .find("\n      }\n")
+        .unwrap_or_else(|| panic!("the {name} function closes at the script indent, got: {rest}"))
+        + "\n      }".len();
+    &rest[..end]
+}
+
+/// A tracked download that fails with a 4xx keeps the bytes it holds, so its
+/// Resume asks for the offset it reports instead of bytes the page discarded
+/// (docs/roadmap.md: a 400/403/404 shows the API's message "with a working
+/// Resume"). A 416 is the one restart with no message (design §6), while a
+/// 200 over held bytes and a mismatched 206 say the file changed.
+#[tokio::test]
+async fn the_served_page_resumes_a_failed_tracked_download_from_its_held_bytes() {
+    let mut host = TestHost::new();
+    host.start().await;
+    let url = host.url().to_string();
+
+    let page = host
+        .client()
+        .get(format!("{url}/"))
+        .send()
+        .await
+        .expect("GET / reaches the started Host")
+        .text()
+        .await
+        .expect("GET / returns a body");
+
+    // A failed row keeps chunks and count together: clearing one without the
+    // other makes Resume ask for bytes the page no longer has.
+    let fail = page_function(&page, "failTracked");
+    assert!(
+        !fail.contains("chunks = []"),
+        "a failed tracked download keeps its chunks for Resume, got: {fail}"
+    );
+    assert!(
+        !fail.contains("held = 0"),
+        "a failed tracked download keeps its held count, got: {fail}"
+    );
+
+    // The 416 branch restarts silently (design §6: "no message").
+    let run = page_function(&page, "runTrackedDownload");
+    let branch_start = run
+        .find("response.status === 416")
+        .expect("the tracked path handles a 416 (docs/host-api.md §5.3)");
+    let branch = &run[branch_start..];
+    let branch_end = branch
+        .find("if (!response.ok)")
+        .expect("an error envelope follows the 416 branch");
+    let restart_416 = &branch[..branch_end];
+    assert!(
+        restart_416.contains("restartTracked(record, \"\")"),
+        "a 416 restarts the tracked download with no message, got: {restart_416}"
+    );
+    // The causes that do explain themselves keep saying the file changed.
+    assert_eq!(
+        run.matches("STRINGS.downloadRestarted").count(),
+        2,
+        "a 200 over held bytes and a mismatched 206 both say the source changed, got: {run}"
+    );
+
+    host.stop().await;
+}
+
+/// The row action sheet's `⋯` opener carries `aria-expanded` (design §3/§4).
+/// Switching rows while the sheet is open must reset the previous opener, and
+/// closing must reset it even when the sheet is already hidden, so no opener
+/// is left expanded and dead.
+#[tokio::test]
+async fn the_served_page_resets_every_action_sheet_opener() {
+    let mut host = TestHost::new();
+    host.start().await;
+    let url = host.url().to_string();
+
+    let page = host
+        .client()
+        .get(format!("{url}/"))
+        .send()
+        .await
+        .expect("GET / reaches the started Host")
+        .text()
+        .await
+        .expect("GET / returns a body");
+
+    let open = page_function(&page, "openActionSheet");
+    let reset = open
+        .find("aria-expanded\", \"false\"")
+        .unwrap_or_else(|| panic!("opening the sheet resets an opener, got: {open}"));
+    let adopt = open
+        .find("actionSheetOpener = opener")
+        .unwrap_or_else(|| panic!("opening the sheet adopts its opener, got: {open}"));
+    assert!(
+        reset < adopt,
+        "openActionSheet resets the previous opener before adopting the new one, got: {open}"
+    );
+
+    let close = page_function(&page, "closeActionSheet");
+    let reset = close
+        .find("aria-expanded\", \"false\"")
+        .unwrap_or_else(|| panic!("closing the sheet resets its opener, got: {close}"));
+    let early_return = close
+        .find("if (view.actionSheet.hidden)")
+        .unwrap_or_else(|| panic!("closing an already-hidden sheet returns early, got: {close}"));
+    assert!(
+        reset < early_return,
+        "closeActionSheet clears aria-expanded even when the sheet is already hidden, got: {close}"
+    );
+
+    host.stop().await;
+}
+
 #[tokio::test]
 async fn stop_releases_the_port() {
     let mut host = TestHost::new();
