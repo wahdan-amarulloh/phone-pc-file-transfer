@@ -1,3 +1,6 @@
 # Hooks are shell scripts and must keep LF endings on every platform,
 # regardless of core.autocrlf, or the shebang line breaks on checkout.
 .githooks/* text eol=lf
+# The Web Client page is embedded with include_str!, so pin it to LF: the
+# served bytes should not depend on the checkout's line endings.
+web-client/index.html text eol=lf
