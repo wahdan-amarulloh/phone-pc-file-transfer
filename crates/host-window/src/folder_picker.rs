@@ -8,12 +8,24 @@
 //! inject a closure or a stub, so no real dialog ever opens in `just check`.
 //! The seam lives in `host-window` only: `host-core` stays free of window
 //! toolkit and dialog dependencies (ADR 0003).
+//!
+//! Since issue #123 the picker is invoked off the UI thread: the screens take
+//! it out of the `Shell`, run it on the GPUI background executor, and apply
+//! the result on the UI thread through `this.update` — the native dialog's
+//! modal message pump must never run inside a click handler, where the `App`
+//! is mutably borrowed and the observation task's `this.update` panics. The
+//! trait is therefore `Send`.
 
 use std::path::PathBuf;
 
 /// Picks a folder on the Host, reporting the chosen path or `None` when the
 /// user cancels.
-pub trait FolderPicker {
+///
+/// The trait is `Send` because the picker is handed to a background task
+/// while it works (issue #123): the blocking native dialog must never run
+/// inside a GPUI click handler, whose `App` borrow the dialog's message pump
+/// re-enters.
+pub trait FolderPicker: Send {
     /// Picks a folder and reports its path, or `None` if the user cancels.
     fn pick_folder(&self) -> Option<PathBuf>;
 }
@@ -22,7 +34,7 @@ pub trait FolderPicker {
 /// closure (`move || Some(path)`) or a stub struct implementing the trait.
 impl<T> FolderPicker for T
 where
-    T: Fn() -> Option<PathBuf> + ?Sized,
+    T: Fn() -> Option<PathBuf> + Send + ?Sized,
 {
     fn pick_folder(&self) -> Option<PathBuf> {
         (self)()
@@ -45,6 +57,12 @@ impl FolderPicker for NativeFolderPicker {
 pub fn default_folder_picker() -> Box<dyn FolderPicker> {
     Box::new(NativeFolderPicker)
 }
+
+/// How the `Shell` holds the picker: `Some` while a pick is allowed (the
+/// picker sits with the shell), `None` while a pick runs on the background
+/// task (issue #123) — a second click during an open dialog is then a no-op,
+/// and the task puts the picker back through `this.update` when it applies.
+pub type HeldFolderPicker = Option<Box<dyn FolderPicker>>;
 
 #[cfg(test)]
 mod tests {
@@ -96,5 +114,18 @@ mod tests {
     #[test]
     fn the_default_picker_is_the_seam() {
         let _picker: Box<dyn FolderPicker> = default_folder_picker();
+    }
+
+    /// The picker crosses to the background task that opens the dialog, so
+    /// the seam is `Send` (issue #123). A compile-time property: the boxed
+    /// picker moves into a spawned thread.
+    #[test]
+    fn the_boxed_picker_is_send_so_it_can_run_off_the_ui_thread() {
+        fn assert_send<T: Send>(_: &T) {}
+        let picker: Box<dyn FolderPicker> = Box::new(|| None);
+        assert_send(&picker);
+        std::thread::spawn(move || picker.pick_folder())
+            .join()
+            .expect("the picker thread should finish");
     }
 }

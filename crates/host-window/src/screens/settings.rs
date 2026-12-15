@@ -202,20 +202,44 @@ impl SettingsScreen {
 
 impl Shell {
     /// Runs the injected folder picker (issue #80) and, for a picked folder,
-    /// adds it through the control face's `add_shared_folder`. The picker runs
-    /// on the UI thread like every other GPUI interaction; only the Host call
-    /// crosses to the runtime. A duplicate pick is a control-face no-op
+    /// adds it through the control face's `add_shared_folder`. The picker
+    /// runs off the UI thread on the GPUI background executor (issue #123):
+    /// the native dialog's blocking modal pump must not run inside a click
+    /// handler, where the `App` is mutably borrowed — the pump lets the
+    /// observation task run, and its `this.update` panics against that
+    /// borrow. The task takes the picker out of the shell (so a second click
+    /// during an open dialog is a no-op), returns it through `this.update`,
+    /// and then adds the picked folder on the UI thread; a cancelled pick
+    /// changes nothing. A duplicate pick is a control-face no-op
     /// (`add_shared_folder` already refuses to add the same canonical path
-    /// twice), and a cancelled pick changes nothing. The cards follow on the
-    /// next observation round, which also picks up the default Receive Folder
-    /// a first add gives (issues #82, #102).
+    /// twice). The cards follow on the next observation round, which also
+    /// picks up the default Receive Folder a first add gives
+    /// (issues #82, #102).
     fn pick_and_add_shared_folder(&mut self, cx: &mut Context<Self>) {
-        let Some(picked) = self.folder_picker.pick_folder() else {
+        let Some(picker) = self.folder_picker.take() else {
             return;
         };
         let host = Arc::clone(&self.host);
-        cx.spawn(async move |_this, _cx| {
-            let _ = host.lock().await.add_shared_folder(&picked);
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            // The blocking dialog runs on a background thread; the task gets
+            // the picker back so the shell keeps owning the seam.
+            let (picker, picked) = background
+                .spawn(async move {
+                    let picked = picker.pick_folder();
+                    (picker, picked)
+                })
+                .await;
+            let picked = this
+                .update(cx, |this, _cx| {
+                    this.folder_picker = Some(picker);
+                    picked
+                })
+                .ok()
+                .flatten();
+            if let Some(picked) = picked {
+                let _ = host.lock().await.add_shared_folder(&picked);
+            }
         })
         .detach();
     }
@@ -235,15 +259,34 @@ impl Shell {
 
     /// Runs the injected folder picker (issue #80) and, for a picked folder,
     /// sets the Receive Folder through the control face's
-    /// `set_receive_folder(Some)`. A cancelled pick changes nothing; the field
-    /// follows the control face on the next observation round (issue #102).
+    /// `set_receive_folder(Some)`. Like `pick_and_add_shared_folder`, the
+    /// picker runs off the UI thread on the background executor (issue #123):
+    /// a native dialog's blocking pump must not re-enter the borrowed `App`.
+    /// A cancelled pick changes nothing; the field follows the control face on
+    /// the next observation round (issue #102).
     fn pick_and_set_receive_folder(&mut self, cx: &mut Context<Self>) {
-        let Some(picked) = self.folder_picker.pick_folder() else {
+        let Some(picker) = self.folder_picker.take() else {
             return;
         };
         let host = Arc::clone(&self.host);
-        cx.spawn(async move |_this, _cx| {
-            let _ = host.lock().await.set_receive_folder(Some(&picked));
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let (picker, picked) = background
+                .spawn(async move {
+                    let picked = picker.pick_folder();
+                    (picker, picked)
+                })
+                .await;
+            let picked = this
+                .update(cx, |this, _cx| {
+                    this.folder_picker = Some(picker);
+                    picked
+                })
+                .ok()
+                .flatten();
+            if let Some(picked) = picked {
+                let _ = host.lock().await.set_receive_folder(Some(&picked));
+            }
         })
         .detach();
     }
@@ -678,6 +721,7 @@ mod tests {
     use gpui_kit::test::{TestAppContextExt as _, TestWindowExt as _};
     use gpui_kit::{AppContext as _, TestAppContext};
     use host_core::Host;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -1502,6 +1546,74 @@ mod tests {
             runtime_concurrency(&runtime, &host),
             3,
             "the failed save leaves the control face's limit untouched"
+        );
+    }
+
+    /// The regression guard for issue #123: the pick must not run inside the
+    /// click handler, which holds a mutable `App` borrow (the old code called
+    /// the blocking `rfd` dialog there, its nested message pump re-entered
+    /// GPUI, and the observation task panicked). The picker records whether
+    /// the click handler had already returned when it ran: the click returns
+    /// before the pick only when the dialog runs off the click path. The
+    /// whole flow still works — releasing the pick adds the folder.
+    #[gpui_kit::test]
+    async fn the_pick_runs_after_the_click_handler_returns(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+        let (_base, folder) = temp_subfolder("picked");
+
+        // The picker records the click-handler flag's value when it runs and
+        // answers the picked folder.
+        let click_returned = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let picked = folder.clone();
+        let click_flag = Arc::clone(&click_returned);
+        let observed_flag = Arc::clone(&observed);
+        let picker: Box<dyn folder_picker::FolderPicker> = Box::new(move || {
+            observed_flag.store(true, Ordering::SeqCst);
+            let after_the_handler = click_flag.load(Ordering::SeqCst);
+            observed_flag.store(after_the_handler, Ordering::SeqCst);
+            Some(picked.clone())
+        });
+
+        let (shell_under_test, host) = open_shell_window_with_picker(cx, app_data.path(), picker);
+        let TestShell {
+            window, runtime, ..
+        } = shell_under_test;
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+        })
+        .unwrap();
+        wait_for_settings_loaded(cx, window).await;
+
+        // Click Add folder…: the handler returns at once (the test thread is
+        // back here), and only then does the pick run — off the click path.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("shared-folders-add", cx);
+        })
+        .unwrap();
+        // The click handler has returned; anything the picker records from
+        // here on must see this.
+        click_returned.store(true, Ordering::SeqCst);
+
+        cx.wait_for(window, Duration::from_secs(5), |window, _| {
+            window.try_find("shared-folder-row-0").is_some()
+        })
+        .await;
+
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "the pick ran only after the click handler returned (issue #123)"
+        );
+        let canonical = dunce::canonicalize(&folder).expect("the picked folder exists");
+        assert_eq!(
+            runtime_shared_folders(&runtime, &host),
+            vec![canonical],
+            "the picked folder still lands on the control face"
         );
     }
 }

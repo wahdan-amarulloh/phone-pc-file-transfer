@@ -162,8 +162,11 @@ pub struct Shell {
     pub(crate) settings: screens::settings::SettingsScreen,
     /// The folder picker behind the Settings screen's "Add folder…" and
     /// "Browse…" actions (issue #80). The shell owns it so a headless test
-    /// injects a picker instead of the native dialog.
-    pub(crate) folder_picker: Box<dyn folder_picker::FolderPicker>,
+    /// injects a picker instead of the native dialog. Taken out while a pick
+    /// runs on the background task (issue #123): a native dialog's modal
+    /// message pump must never run inside a click handler, where the `App`
+    /// is mutably borrowed.
+    pub(crate) folder_picker: folder_picker::HeldFolderPicker,
 }
 
 impl Shell {
@@ -221,7 +224,7 @@ impl Shell {
             observed: ObservedState::default(),
             password: screens::password::PasswordCard::new(cx),
             settings: screens::settings::SettingsScreen::new(cx),
-            folder_picker,
+            folder_picker: Some(folder_picker),
         }
     }
 
