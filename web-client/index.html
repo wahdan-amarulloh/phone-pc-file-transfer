@@ -118,8 +118,9 @@
         gap: 0.5rem;
         justify-items: start;
       }
-      /* The browse view toggles #roots with the hidden attribute, and the id
-         rule above outranks the bare [hidden] rule; this restores the hide. */
+      /* The browse view toggles the roots title and list with the hidden
+         attribute, and the id rule above outranks the bare [hidden] rule;
+         this restores the hide for the list, whose id sets display. */
       #roots[hidden] {
         display: none;
       }
@@ -268,16 +269,20 @@
       }
 
       // The browse view's own sub-states, the flip between the Shared
-      // Folder list (its title with it) and one folder level. Every browse
-      // render goes through here — the same single-owner pattern as show()
-      // above — so the roots side and the listing side never fight over
-      // visibility, and the title hides with the list while browsing.
-      const BROWSE_STATES = ["rootsTitle", "roots", "listing"];
+      // Folder list — with its title, which belongs to the roots state —
+      // and one folder level. Every browse render goes through here — the
+      // same single-owner pattern as show() above — so the roots side and
+      // the listing side never fight over visibility, and the title hides
+      // with the list while browsing and returns with it.
+      const BROWSE_STATES = ["roots", "listing"];
       function showBrowse(state) {
         view.browse.hidden = false;
         for (const section of BROWSE_STATES) {
           view[section].hidden = section !== state;
         }
+        // The Shared Folders title is not an independent sub-state: it
+        // shows and hides with the roots list itself.
+        view.rootsTitle.hidden = state !== "roots";
         // The error clears on every state change; the caller that has one
         // shows it after (see showBrowseError).
         view.browseError.hidden = true;

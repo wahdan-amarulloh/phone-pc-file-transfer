@@ -107,6 +107,18 @@ async fn start_serves_the_web_client_page_over_http() {
         "the Web Client page hides #roots when it carries the hidden attribute, got: {page}"
     );
 
+    // showBrowse is only ever called with "roots" and "listing": the Shared
+    // Folders title must not be a third, never-entered sub-state, which would
+    // leave it hidden forever. Its visibility rides on the roots state.
+    assert!(
+        !page.contains("\"rootsTitle\""),
+        "the Web Client page's showBrowse has no unused rootsTitle sub-state, got: {page}"
+    );
+    assert!(
+        page.contains("view.rootsTitle.hidden = state !== \"roots\""),
+        "the Web Client page shows the Shared Folders title only on the roots state, got: {page}"
+    );
+
     // Spec item 79: every user-facing label lives in the page's STRINGS
     // object and is applied by its script, so the served markup carries no
     // hard-coded aria-label (the static <title> is the page title, not a
