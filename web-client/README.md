@@ -27,6 +27,6 @@ Its real limits:
 - **The bytes live in page memory.** Chunks accumulate in a JavaScript array until the download finishes, so the tracked path is bounded by the phone's available memory and the tab's limits. It is not the path for multi-gigabyte files; use the browser-manager link for those.
 - **Plain HTTP on the LAN is not a secure context.** The Host serves plain HTTP (`docs/adr/0001-plain-http-in-v1.md`), so the page cannot use the File System Access API (`showSaveFilePicker`) or OPFS. It saves through a `Blob` and an object URL, which is why the bytes must be held in memory. On HTTPS those APIs would let it stream to disk instead.
 - **Nothing is persisted.** The record's metadata and chunks are **not** stored in IndexedDB or anywhere else, so a page reload loses an unfinished tracked download and it must be started again. (The browser-manager path resumes across reloads because the browser persists its own partial file.)
-- **No Progress Feed here.** The tracked row counts only the bytes this page holds; Host-driven progress from the Progress Feed is issue #53-c.
+- **No Progress Feed here.** The tracked row counts only the bytes this page holds; the Host's own view of every download this Session moves sits in the Transfers panel under the listing, fed by the Progress Feed (`GET /api/events`, issue #122).
 
 The plain-HTTP and memory notes are why the browser-manager link stays the default and the tracked action is the secondary one.

@@ -192,16 +192,21 @@
       .empty-note {
         opacity: 0.75;
       }
-      /* The page-tracked downloads (issue #121) reuse the design's transfer
-         row: a name, a state word, a determinate bar and a byte count, with
-         the tokens above for light and dark. */
+      /* The Host-driven Transfers panel (issue #122) and the page-tracked
+         downloads (issue #121) reuse the design's transfer row: a name, a
+         state word, a determinate bar and a byte count, with the tokens
+         above for light and dark. Both sit under the listing, one row per
+         Transfer, in the one-column phone layout. */
+      #host-transfers,
       #tracked-downloads {
         margin-top: 1rem;
       }
+      #host-transfers-title,
       #tracked-title {
         font-size: 1rem;
         margin: 0 0 0.5rem;
       }
+      #host-transfers-list,
       #tracked-list {
         display: grid;
         gap: 0.5rem;
@@ -337,6 +342,8 @@
           transition: none;
         }
       }
+      /* The panel reuses .tracked above; its section needs no rule of its
+         own beyond the shared title/list/margin rules added there. */
     </style>
   </head>
   <body>
@@ -378,6 +385,13 @@
             <ul id="listing-entries"></ul>
           </section>
           <p id="browse-error" role="alert" hidden></p>
+          <!-- The Host's view of this Session's downloads (issue #122): fed
+               by the Progress Feed on /api/events, never by this page's own
+               download counters (design §1). -->
+          <section id="host-transfers" hidden aria-labelledby="host-transfers-title">
+            <h2 id="host-transfers-title"></h2>
+            <ul id="host-transfers-list"></ul>
+          </section>
           <section id="tracked-downloads" hidden aria-labelledby="tracked-title">
             <h2 id="tracked-title"></h2>
             <ul id="tracked-list"></ul>
@@ -441,6 +455,22 @@
         resume: "Resume",
         downloadProgress: "{bytes} of {size} · {pct}%",
         downloadInterrupted: "Interrupted · resumes from {bytes}",
+        hostTransfers: "Host transfers",
+        queued: "Queued",
+        cancelled: "Cancelled",
+        downloadCancelledAnnounce: "{name} cancelled",
+        reason: {
+          size_mismatch: "Size mismatch",
+          source_changed: "The file changed on the PC",
+          name_conflict: "The name is already in use",
+          device_offline: "The Device is offline",
+          permission_denied: "Permission denied",
+          storage_full: "The PC is out of space",
+          host_stopped: "The Host stopped",
+          cancelled_by_user: "Cancelled",
+          unsupported: "Not supported",
+          not_found: "The file is not there any more",
+        },
         downloadRestarted: "The file changed, so the download restarted from zero.",
         downloadSizeMismatch: "The download ended at {bytes} of {size} bytes, so nothing was saved.",
         downloadFailedFallback: "The download could not continue.",
@@ -483,6 +513,9 @@
         listingEmpty: document.getElementById("listing-empty"),
         listingEntries: document.getElementById("listing-entries"),
         browseError: document.getElementById("browse-error"),
+        hostTransfers: document.getElementById("host-transfers"),
+        hostTransfersTitle: document.getElementById("host-transfers-title"),
+        hostTransfersList: document.getElementById("host-transfers-list"),
         trackedDownloads: document.getElementById("tracked-downloads"),
         trackedTitle: document.getElementById("tracked-title"),
         trackedList: document.getElementById("tracked-list"),
@@ -514,6 +547,13 @@
 
       function show(name) {
         closeActionSheet(false);
+        // Leaving the connected view leaves the browse view with it, so the
+        // Progress Feed connection closes with it too (issue #122): a
+        // Session never accumulates feed connections. show("connected")
+        // keeps the current one; renderConnected opens it.
+        if (name !== "connected") {
+          closeFeed();
+        }
         for (const section of SECTIONS) {
           document.getElementById(section).hidden = section !== name;
         }
@@ -572,6 +612,7 @@
         // rather than the ariaLabel IDL property, which older phone browsers
         // lack.
         view.breadcrumb.setAttribute("aria-label", STRINGS.breadcrumbLabel);
+        view.hostTransfersTitle.textContent = STRINGS.hostTransfers;
         view.trackedTitle.textContent = STRINGS.trackedDownloads;
         view.actionSheetClose.textContent = STRINGS.close;
       }
@@ -934,6 +975,8 @@
         view.deviceName.textContent =
           session && session.device ? session.device.display_name : "";
         show("connected");
+        // The browse view is showing: follow the Progress Feed (issue #122).
+        openFeed();
         await renderRoots();
       }
 
@@ -1366,7 +1409,7 @@
         trackedDownloads.push(record);
         renderTracked();
         // The start is a state change like any other (design §7).
-        announceTracked(
+        announce(
           STRINGS.downloadPercentAnnounce
             .replace("{name}", name)
             .replace("{pct}", "0")
@@ -1543,11 +1586,11 @@
       function absorbTrackedChunk(record, bytes) {
         record.chunks.push(bytes);
         record.held += bytes.byteLength;
-        announceTrackedStep(record);
+        announceStep(record);
       }
 
       // Design §7: announce the 25% steps of one download, never every tick.
-      function announceTrackedStep(record) {
+      function announceStep(record) {
         if (record.size === null || record.size <= 0) {
           return;
         }
@@ -1559,7 +1602,7 @@
         // The 100% step is the completion announcement, not a progress one.
         if (step > record.announcedStep && step < 100) {
           record.announcedStep = step;
-          announceTracked(
+          announce(
             STRINGS.downloadPercentAnnounce
               .replace("{name}", record.name)
               .replace("{pct}", String(step))
@@ -1591,7 +1634,7 @@
         renderTracked();
         // The restart is a state change (design §7); a silent one stays silent.
         if (record.message) {
-          announceTracked(record.message);
+          announce(record.message);
         }
         return true;
       }
@@ -1603,7 +1646,7 @@
         record.state = "failed";
         record.message = message;
         renderTracked();
-        announceTracked(
+        announce(
           STRINGS.downloadFailedAnnounce
             .replace("{name}", record.name)
             .replace("{message}", message)
@@ -1618,7 +1661,7 @@
           humanSize(record.held) || String(record.held)
         );
         renderTracked();
-        announceTracked(
+        announce(
           STRINGS.downloadPausedAnnounce.replace("{name}", record.name)
         );
       }
@@ -1672,7 +1715,7 @@
         // Design §8's saved copy names the file that was saved.
         record.message = STRINGS.downloadSaved.replace("{name}", record.name);
         renderTracked();
-        announceTracked(
+        announce(
           STRINGS.downloadDoneAnnounce.replace("{name}", record.name)
         );
       }
@@ -1800,7 +1843,7 @@
           // both start over.
           record.message = "";
           record.restarts = 0;
-          announceTracked(
+          announce(
             STRINGS.downloadResumedAnnounce.replace("{name}", record.name)
           );
           runTrackedDownload(record);
@@ -1865,8 +1908,10 @@
 
       // One polite announcement per state change and per 25% step, never per
       // chunk. The region is cleared first, so an identical consecutive
-      // message is announced again instead of being read as no change.
-      function announceTracked(text) {
+      // message is announced again instead of being read as no change. The
+      // page's one live region (design §7) serves the page-tracked rows and
+      // the Host-driven rows alike.
+      function announce(text) {
         view.trackedStatus.textContent = "";
         if (text === "") {
           return;
@@ -1881,7 +1926,354 @@
       function resetTracked() {
         trackedDownloads.length = 0;
         renderTracked();
-        announceTracked("");
+        announce("");
+      }
+
+      // ---- The Host's Progress Feed (issue #122) ----
+      //
+      // The Host's own view of this Session's downloads, from GET /api/events
+      // (docs/host-api.md §8.3, ADR 0004). The panel shows only
+      // host_to_device Transfers, with the Host's byte counts — never the
+      // page's own counters (design §1: the Host is the truth). One
+      // connection per Session: the browser reconnects on its own after an
+      // error, and the next snapshot is the recovery path (no replay).
+
+      // How long a done or cancelled row lingers after its final event, per
+      // design §6; a failed row stays until the Host stops listing it.
+      const HOST_TERMINAL_LINGER_MS = 5000;
+
+      // The host_to_device Transfers the feed has reported, in arrival order.
+      const hostTransfers = [];
+
+      // The current EventSource, or null. The guard keeps one connection per
+      // Session: opening never replaces the current one from this page, and
+      // the Host replaces a connection only when a newer one registers.
+      let feedSource = null;
+
+      // Opens the feed for the browse view. Events without a Session cookie
+      // cannot exist here: the browser sends it with the connection, as with
+      // every other call.
+      function openFeed() {
+        if (feedSource !== null || typeof EventSource === "undefined") {
+          return;
+        }
+        const source = new EventSource("/api/events");
+        feedSource = source;
+        // A snapshot is the truth: it replaces the panel's contents, which is
+        // also how terminal rows the Host stopped listing disappear and how
+        // a reload mid-download recovers a failed row.
+        source.addEventListener("snapshot", (event) => {
+          const data = parseFeedEvent(event);
+          const transfers =
+            data && Array.isArray(data.transfers) ? data.transfers : [];
+          hostTransfers.length = 0;
+          for (const transfer of transfers) {
+            upsertHostTransfer(transfer);
+          }
+          renderHostTransfers();
+        });
+        // One Transfer upserted by id: state, name, size, bytes, reason.
+        source.addEventListener("transfer", (event) => {
+          const data = parseFeedEvent(event);
+          upsertHostTransfer(data && data.transfer);
+          renderHostTransfers();
+        });
+        // A byte tick for one Transfer, at most one every 250 ms. It carries
+        // the id's current count; combined with the last known size it
+        // renders the bar and label.
+        source.addEventListener("progress", (event) => {
+          const data = parseFeedEvent(event);
+          const record = findHostTransfer(
+            data && typeof data.transfer_id === "string" ? data.transfer_id : ""
+          );
+          if (!record) {
+            return;
+          }
+          if (typeof data.bytes === "number") {
+            record.bytes = data.bytes;
+          }
+          if (typeof data.size === "number") {
+            record.size = data.size;
+          }
+          announceStepHost(record);
+          renderHostTransfers();
+        });
+        // The Session is over: close the feed and leave the browse view.
+        source.addEventListener("session.ended", (event) => {
+          const data = parseFeedEvent(event);
+          closeFeed();
+          if (data && data.reason === "host_stopped") {
+            hostStopped();
+          } else {
+            renderJoin();
+          }
+        });
+        // An error keeps the panel as-is: the browser reconnects with its
+        // own retry (the stream's `retry: 3000`), and the next snapshot
+        // replaces the contents. A gone Session is handled by the next
+        // browse call's 401 (issue #53-a).
+      }
+
+      // The parsed `data:` JSON of one feed event, or null when it is not
+      // the object the contract describes.
+      function parseFeedEvent(event) {
+        try {
+          const data = JSON.parse(event.data);
+          return data && typeof data === "object" ? data : null;
+        } catch {
+          return null;
+        }
+      }
+
+      // Closes the feed and drops its rows: leaving the browse view (sign
+      // out, the join view, the stopped view, the page going away) leaves no
+      // connection and no row from a Session that is no longer this page's.
+      function closeFeed() {
+        if (feedSource !== null) {
+          feedSource.close();
+          feedSource = null;
+        }
+        for (const record of hostTransfers) {
+          clearHostTransferTimer(record);
+        }
+        hostTransfers.length = 0;
+        renderHostTransfers();
+      }
+
+      function findHostTransfer(transferId) {
+        return (
+          hostTransfers.find(
+            (record) => record.id === transferId
+          ) || null
+        );
+      }
+
+      // Merges one Transfer object (docs/host-api.md §8.1) into the panel.
+      // Only host_to_device Transfers are shown; a direction the panel does
+      // not show removes the id, in case it was shown before the Host's own
+      // snapshot replaced it.
+      function upsertHostTransfer(transfer) {
+        if (!transfer || typeof transfer.transfer_id !== "string") {
+          return;
+        }
+        if (transfer.direction !== "host_to_device") {
+          removeHostTransfer(transfer.transfer_id);
+          return;
+        }
+        let record = findHostTransfer(transfer.transfer_id);
+        if (record === null) {
+          record = {
+            id: transfer.transfer_id,
+            name: "",
+            size: null,
+            bytes: 0,
+            state: "queued",
+            reason: "",
+            timer: null,
+            announcedStep: 0,
+          };
+          hostTransfers.push(record);
+        }
+        if (typeof transfer.name === "string" && transfer.name !== "") {
+          record.name = transfer.name;
+        }
+        if (typeof transfer.size === "number" || transfer.size === null) {
+          record.size = transfer.size;
+        }
+        if (typeof transfer.bytes === "number") {
+          record.bytes = transfer.bytes;
+        }
+        setHostTransferState(record, transfer.state, transfer.reason);
+      }
+
+      // Sets one row's state and reason, announcing the change (design §7).
+      // A done or cancelled row lingers five seconds — the user sees the
+      // ending — and then drops, like the Host's own list does.
+      function setHostTransferState(record, state, reason) {
+        const previous = record.state;
+        if (typeof state === "string") {
+          record.state = state;
+        }
+        record.reason =
+          typeof reason === "string" && reason !== "" ? reason : "";
+        if (record.state === "done" || record.state === "cancelled") {
+          if (record.timer === null) {
+            const id = record.id;
+            record.timer = window.setTimeout(() => {
+              removeHostTransfer(id);
+            }, HOST_TERMINAL_LINGER_MS);
+          }
+        } else {
+          clearHostTransferTimer(record);
+        }
+        if (record.state === previous) {
+          return;
+        }
+        record.announcedStep = 0;
+        if (record.state === "done") {
+          announce(
+            STRINGS.downloadDoneAnnounce.replace("{name}", record.name)
+          );
+        } else if (record.state === "failed") {
+          announce(
+            STRINGS.downloadFailedAnnounce
+              .replace("{name}", record.name)
+              .replace("{message}", hostReasonText(record))
+          );
+        } else if (record.state === "cancelled") {
+          announce(
+            STRINGS.downloadCancelledAnnounce.replace("{name}", record.name)
+          );
+        } else if (record.state === "running") {
+          announceStepHost(record);
+        }
+      }
+
+      function clearHostTransferTimer(record) {
+        if (record.timer !== null) {
+          window.clearTimeout(record.timer);
+          record.timer = null;
+        }
+      }
+
+      function removeHostTransfer(transferId) {
+        const index = hostTransfers.findIndex(
+          (record) => record.id === transferId
+        );
+        if (index === -1) {
+          return;
+        }
+        const [record] = hostTransfers.splice(index, 1);
+        clearHostTransferTimer(record);
+        renderHostTransfers();
+      }
+
+      // A reason code becomes the row's message (design §1: say what
+      // happened); an unknown code is shown as the Host sent it. A code whose
+      // word is the state word itself (cancelled_by_user on a cancelled row)
+      // adds nothing and is dropped.
+      function hostReasonText(record) {
+        if (record.reason === "") {
+          return "";
+        }
+        const label =
+          (STRINGS.reason && STRINGS.reason[record.reason]) || record.reason;
+        return label === hostStateLabel(record.state) ? "" : label;
+      }
+
+      function hostStateLabel(state) {
+        if (state === "queued") {
+          return STRINGS.queued;
+        }
+        if (state === "running") {
+          return STRINGS.running;
+        }
+        if (state === "paused") {
+          return STRINGS.paused;
+        }
+        if (state === "failed") {
+          return STRINGS.failed;
+        }
+        if (state === "cancelled") {
+          return STRINGS.cancelled;
+        }
+        return STRINGS.done;
+      }
+
+      // Design §7: the 25% steps of one download, never every tick.
+      function announceStepHost(record) {
+        if (record.state !== "running") {
+          return;
+        }
+        if (record.size === null || record.size <= 0) {
+          return;
+        }
+        const percent = Math.min(
+          100,
+          Math.floor((record.bytes / record.size) * 100)
+        );
+        const step = Math.floor(percent / 25) * 25;
+        // The 100% step is the completion announcement, not a progress one.
+        if (step > record.announcedStep && step < 100) {
+          record.announcedStep = step;
+          announce(
+            STRINGS.downloadPercentAnnounce
+              .replace("{name}", record.name)
+              .replace("{pct}", String(step))
+          );
+        }
+      }
+
+      // The panel's rows are read-only (no Resume lives here: a browser-
+      // managed download belongs to the browser's own manager), so the list
+      // is rebuilt per event. The feed is coalesced to one tick per Transfer
+      // per 250 ms, so a rebuild costs nothing a user could notice.
+      function renderHostTransfers() {
+        if (hostTransfers.length === 0) {
+          view.hostTransfers.hidden = true;
+          view.hostTransfersList.replaceChildren();
+          return;
+        }
+        view.hostTransfers.hidden = false;
+        view.hostTransfersList.replaceChildren(
+          ...hostTransfers.map(buildHostTransferRow)
+        );
+      }
+
+      // One row: the design's transfer row (§4), reusing the tracked rows'
+      // classes. A size the Host does not know (the streamed zip, §5.4)
+      // renders without a percentage: an indeterminate bar and the count
+      // alone.
+      function buildHostTransferRow(record) {
+        const row = document.createElement("li");
+        row.className = "tracked";
+        row.dataset.state = record.state;
+        row.dataset.transferId = record.id;
+        const name = document.createElement("span");
+        name.className = "tracked-name";
+        name.textContent = record.name;
+        const state = document.createElement("span");
+        state.className = "tracked-state";
+        state.textContent = hostStateLabel(record.state);
+        const bar = document.createElement("div");
+        bar.className = "tracked-bar";
+        bar.setAttribute("role", "progressbar");
+        bar.setAttribute("aria-label", record.name);
+        bar.setAttribute("aria-valuemin", "0");
+        const fill = document.createElement("div");
+        fill.className = "tracked-fill";
+        bar.append(fill);
+        const count = document.createElement("span");
+        count.className = "tracked-count";
+        const message = document.createElement("span");
+        message.className = "tracked-message";
+        const reason = hostReasonText(record);
+        message.textContent = reason;
+        message.hidden = reason === "";
+        if (record.size !== null && record.size > 0) {
+          const percent = Math.min(
+            100,
+            Math.floor((record.bytes / record.size) * 100)
+          );
+          bar.setAttribute("aria-valuemax", String(record.size));
+          bar.setAttribute(
+            "aria-valuenow",
+            String(Math.min(record.bytes, record.size))
+          );
+          fill.style.width = percent + "%";
+          count.textContent = STRINGS.downloadProgress
+            .replace("{bytes}", humanSize(record.bytes) || String(record.bytes))
+            .replace("{size}", humanSize(record.size) || String(record.size))
+            .replace("{pct}", String(percent));
+        } else {
+          // No known total: no valuenow, no percentage (design §4).
+          bar.removeAttribute("aria-valuemax");
+          bar.removeAttribute("aria-valuenow");
+          fill.style.width = "0";
+          count.textContent = humanSize(record.bytes) || String(record.bytes);
+        }
+        row.append(name, state, bar, count, message);
+        return row;
       }
 
       // Sign-out ends the Session and returns to the join view.
@@ -1897,6 +2289,10 @@
       }
 
       applyStaticText();
+      // Leaving the page closes the feed (issue #122): the browser keeps an
+      // EventSource alive across bfcache restores, so the explicit close
+      // here is the page unload half of "one connection per Session".
+      window.addEventListener("pagehide", closeFeed);
       view.joinButton.addEventListener("click", join);
       view.passwordForm.addEventListener("submit", submitPassword);
       view.tryAgain.addEventListener("click", join);

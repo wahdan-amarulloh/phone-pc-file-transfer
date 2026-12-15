@@ -114,6 +114,34 @@ async fn start_serves_the_web_client_page_over_http() {
             "the Web Client page has the tracked-download {element} element, got: {page}"
         );
     }
+    // The Host-driven download progress panel of issue #122: the browse view
+    // carries a Host transfers section, fed by the Progress Feed
+    // (docs/host-api.md §8.3) rather than by the page's own counters. Its
+    // section, title and list are served before the page's JavaScript runs;
+    // the event handling itself is checked by the manual `(M1, #122)`
+    // checklist in docs/roadmap.md, and the feed route by `api_events.rs`.
+    for element in [
+        "id=\"host-transfers\"",
+        "id=\"host-transfers-title\"",
+        "id=\"host-transfers-list\"",
+    ] {
+        assert!(
+            page.contains(element),
+            "the Web Client page has the Host-transfer {element} element, got: {page}"
+        );
+    }
+    // The panel follows the Session's Progress Feed: the page opens one
+    // EventSource on the contract's `/api/events` and names its title in the
+    // STRINGS table, like every other label.
+    for marker in [
+        "EventSource(\"/api/events\")",
+        "hostTransfers: \"Host transfers\"",
+    ] {
+        assert!(
+            page.contains(marker),
+            "the Web Client page carries the Progress Feed {marker} marker, got: {page}"
+        );
+    }
     // The counts are announced through a polite live region, never only
     // shown: #tracked-status is that one region (design §7), so the polite
     // attribute sits on it, not somewhere else on the page.
