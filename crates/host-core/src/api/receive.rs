@@ -496,13 +496,20 @@ impl PartialWriter {
     /// `(n)` successor — the existing file is never overwritten — and the name
     /// the file actually landed under is returned so the caller can report it.
     ///
+    /// The recorded folder is re-resolved through [`resolve`] first, so a
+    /// component swapped for a link (or vanished, or turned into a file) since
+    /// the `POST` cannot carry the finished file out of the Receive Folder or
+    /// into the Host's own Partial store: a folder that no longer resolves
+    /// inside the root is refused (`OutsideRoot` / `InvalidPath`), never
+    /// followed (issue #114 review).
+    ///
     /// The caller holds the per-run Partial mutation lock across this call, so
     /// a `POST` cannot open a second Partial while this one finalizes, and the
     /// finalize cannot race a resume (issue #113).
     pub(crate) fn finalize(self) -> Result<String, ReceiveError> {
         // Drop the handle before the rename, so Windows lets the name move.
         drop(self.file);
-        let destination = destination_of(&self.root, &self.sidecar.folder);
+        let destination = Self::destination(&self.root, &self.sidecar.folder)?;
         std::fs::create_dir_all(&destination).map_err(|_| ReceiveError::Storage)?;
         let final_name = free_final_name(&destination, &self.sidecar.final_name);
         let target = destination.join(&final_name);
@@ -511,16 +518,25 @@ impl PartialWriter {
         remove_sidecar(&self.root, &self.sidecar.transfer_id)?;
         Ok(final_name)
     }
-}
 
-/// The destination folder for a sidecar's normalized `folder` under the
-/// canonical Receive Folder `root`.
-fn destination_of(root: &Path, folder: &str) -> PathBuf {
-    let mut path = root.to_path_buf();
-    for segment in folder.split('/').filter(|segment| !segment.is_empty()) {
-        path.push(segment);
+    /// The canonical destination folder for the sidecar's recorded folder: the
+    /// segments re-resolved under the canonical Receive Folder root with the
+    /// same canonicalizing walk [`resolve`] applies at `POST` time, so the
+    /// finalize follows the real folders, never a link that escaped since
+    /// (issue #114 review). `create` is `false`: the folder existed when the
+    /// `POST` resolved it, and re-creating a now-different path would be the
+    /// escape itself.
+    fn destination(root: &Path, folder: &str) -> Result<PathBuf, ReceiveError> {
+        let segments: Vec<String> = folder
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .map(|segment| segment.to_string())
+            .collect();
+        match resolve(root, &segments, false)? {
+            Some(destination) => Ok(destination),
+            None => Err(ReceiveError::InvalidPath),
+        }
     }
-    path
 }
 
 /// The first name in `destination` that does not exist, starting from

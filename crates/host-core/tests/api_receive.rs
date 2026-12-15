@@ -808,6 +808,55 @@ async fn a_chunked_body_that_crosses_the_declared_size_stops_at_size() {
 }
 
 #[tokio::test]
+async fn a_chunked_body_that_fills_the_size_then_sends_more_is_refused() {
+    let mut host = started_host().await;
+    let (_device_id, _token, cookie) = pair_companion_with_cookie(&host, "Pixel 6a").await;
+
+    let size = 8u64;
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // The first chunk lands exactly on the declared size and a second chunk
+    // rides behind it in the same body: the Host must refuse the PUT (413)
+    // instead of finalizing `done` and silently dropping the tail bytes
+    // (issue #114).
+    let over = payload(12, 4);
+    let response = raw_chunked_put(&host, &transfer_id, &cookie, 0, &[&over[..8], &over[8..]]);
+    assert_eq!(
+        raw_status(&response),
+        413,
+        "the past-boundary chunk is refused: {response}"
+    );
+
+    // The Partial holds exactly the declared size, never more, and the
+    // Transfer never finalized.
+    assert!(
+        file_holding(host.receive_folder(), &over[..8]).is_some(),
+        "the Host holds exactly size bytes"
+    );
+    assert!(
+        files_under(host.receive_folder()).iter().all(|path| {
+            std::fs::read(path)
+                .is_ok_and(|content| !(content.len() > 8 && content.starts_with(&over)))
+        }),
+        "no file exceeds the declared size"
+    );
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.bytes, size);
+    assert_eq!(transfer.state, "running", "a refused body never finalizes");
+
+    host.stop().await;
+}
+
+#[tokio::test]
 async fn a_connection_that_ends_early_pauses_and_a_resume_finishes() {
     let mut host = started_host().await;
     let (device_id, _token, cookie) = pair_companion_with_cookie(&host, "Pixel 6a").await;
@@ -1382,6 +1431,72 @@ async fn a_folder_that_escapes_the_receive_folder_is_refused() {
         resume_query(&host, "clip.mp4", 123, 1730000000000, None, Some("escape")).await;
     assert_eq!(status, 403, "the resume query refuses the escape too");
     assert_eq!(error_code(&body), "outside_root");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_folder_swapped_for_a_link_after_the_post_is_refused_at_finalize() {
+    let mut host = started_host().await;
+    let (_device_id, _token, _cookie) = pair_companion_with_cookie(&host, "Pixel 6a").await;
+
+    // The POST records a subfolder of the Receive Folder and creates it.
+    let size = 12u64;
+    let all = payload(12, 9);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, Some("sub")),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // All but the last chunk is sent, so the final PUT is the one that
+    // finalizes.
+    let (status, body) = put_at(&host, &transfer_id, 0, &all[..8]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["state"], "running");
+
+    // Then the recorded folder is swapped for a link pointing outside the
+    // Receive Folder (a junction on Windows, a symlink on Unix) — the swap a
+    // finalize must not follow (issue #114 review).
+    let outside = tempfile::TempDir::new().expect("the outside folder should exist");
+    std::fs::remove_dir(host.receive_folder().join("sub"))
+        .expect("the destination folder is removed for the swap");
+    harness::create_dir_link(&host.receive_folder().join("sub"), outside.path());
+
+    let (status, body) = put_at(&host, &transfer_id, 8, &all[8..]).await;
+    assert_eq!(
+        status, 403,
+        "a folder swapped for a link out of the root is refused at finalize: {body}"
+    );
+    assert_eq!(error_code(&body), "outside_root");
+
+    // Nothing was renamed outside the Receive Folder, and the Transfer never
+    // finalized.
+    assert!(
+        outside
+            .path()
+            .read_dir()
+            .expect("the outside folder lists")
+            .next()
+            .is_none(),
+        "no file landed outside the Receive Folder"
+    );
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.bytes, size, "the bytes were counted");
+    assert_ne!(
+        transfer.state, "done",
+        "a refused finalize never completes: {:?}",
+        transfer
+    );
+    assert!(
+        file_holding(host.receive_folder(), &all).is_some(),
+        "the Partial is intact, exactly the bytes sent"
+    );
 
     host.stop().await;
 }

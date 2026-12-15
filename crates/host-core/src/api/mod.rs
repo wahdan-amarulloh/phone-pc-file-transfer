@@ -1511,6 +1511,9 @@ impl Drop for PauseOnDrop {
         if !self.armed {
             return;
         }
+        // Unlike [`TransferBody::Drop`], the paused row is not announced on the
+        // Progress Feed yet: this guard holds no feed handle. Deferred with
+        // issue #54, which builds the receive side of the feed.
         registry::lock(&self.registry).pause_transfer(&self.transfer_id, "device_offline");
     }
 }
@@ -1593,11 +1596,7 @@ async fn put_receive(
     let mut stream = Box::pin(body.into_data_stream());
     let mut received: u64 = 0;
     loop {
-        let next = std::future::poll_fn(|cx| {
-            use futures_core::Stream;
-            stream.as_mut().poll_next(cx)
-        })
-        .await;
+        let next = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         let Some(chunk) = next else {
             break;
         };
@@ -1637,7 +1636,30 @@ async fn put_receive(
         }
         registry::lock(&state.registry).advance_receive_bytes(&transfer_id, held);
         if held == size {
-            break;
+            // The boundary is reached, but the body may carry more: a chunked
+            // sender that lands exactly on `size` and then sends another chunk
+            // must be refused, not finalized with its tail silently dropped
+            // (issue #114). Poll once more — only bytes already arrived (or the
+            // body's clean end) are visible, which is the same availability the
+            // rest of this loop reads.
+            let more = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+            match more {
+                None => break,
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        pause.disarm();
+                        return payload_too_large();
+                    }
+                    // An empty chunk frames nothing; keep polling for the real
+                    // next byte or the end.
+                }
+                Some(Err(_)) => {
+                    // The connection died right at the boundary: the same
+                    // early end as a disconnect. The guard is still armed, so
+                    // its `Drop` pauses the row.
+                    return invalid_request("The request body ended before its declared length.");
+                }
+            }
         }
     }
 
@@ -1664,11 +1686,23 @@ async fn put_receive(
     // The final PUT: close the Partial and rename it into place under the
     // per-run Partial mutation lock, so a `POST` cannot open a second Partial
     // while this one finalizes, and a finalize cannot race a resume (issue
-    // #113). No `await` inside the lock.
+    // #113). No `await` inside the lock. A destination that no longer resolves
+    // inside the Receive Folder — swapped for a link since the `POST` — is
+    // refused with the contract's receive-path errors (403 `outside_root`, 400
+    // `invalid_path`), never mapped onto `storage_full`, and the row fails so
+    // the Transfer never finalizes outside the root (issue #114 review).
     let final_name = {
         let _guard = receive_guard(&state);
         match writer.finalize() {
             Ok(final_name) => final_name,
+            Err(receive::ReceiveError::OutsideRoot) => {
+                registry::lock(&state.registry).fail_transfer(&transfer_id, "permission_denied");
+                return outside_root();
+            }
+            Err(receive::ReceiveError::InvalidPath) => {
+                registry::lock(&state.registry).fail_transfer(&transfer_id, "permission_denied");
+                return invalid_path();
+            }
             Err(_) => {
                 registry::lock(&state.registry).fail_transfer(&transfer_id, "storage_full");
                 return storage_full();
