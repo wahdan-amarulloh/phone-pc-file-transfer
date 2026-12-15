@@ -802,6 +802,10 @@ impl Registry {
     /// failed, or cleared by a Stop) is left alone and returns `None`; the new
     /// record is returned so the Progress Feed can publish the `transfer` event
     /// (issue #117).
+    ///
+    /// The same call pauses a Device→Host row whose `PUT` ended early (issue
+    /// #114): the Partial and its sidecar stay, the row keeps the bytes it
+    /// holds, and `POST /api/receive` re-opens it at that offset.
     pub(crate) fn pause_transfer(
         &mut self,
         transfer_id: &str,
@@ -839,6 +843,51 @@ impl Registry {
         }
         row.state = TransferState::Failed;
         row.reason = Some(reason);
+        Some(record_of(row))
+    }
+
+    /// Counts the bytes a `PUT /api/receive/{transfer_id}` body has written
+    /// into a Device→Host Partial (issue #114): the row's `bytes` follows the
+    /// sidecar's durable count and never decreases (docs/host-api.md §8.1). A
+    /// row that left `running` is left alone and returns `None`, the same rule
+    /// [`Registry::advance_transfer`] applies to a download.
+    pub(crate) fn advance_receive_bytes(
+        &mut self,
+        transfer_id: &str,
+        bytes: u64,
+    ) -> Option<TransferRecord> {
+        let row = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.transfer_id == transfer_id)?;
+        if row.state != TransferState::Running {
+            return None;
+        }
+        row.bytes = row.bytes.max(bytes);
+        Some(record_of(row))
+    }
+
+    /// Settles a Device→Host Transfer whose Partial was renamed into place
+    /// (issue #114): the row is `done` with `bytes == size`, and the name the
+    /// file actually landed under is recorded — a `final_name` taken since it
+    /// was assigned is reported under its fresh `(n)` successor (docs/host-api.md
+    /// §6.4). A row that left `running` is left alone and returns `None`.
+    pub(crate) fn complete_receive_transfer(
+        &mut self,
+        transfer_id: &str,
+        final_name: &str,
+    ) -> Option<TransferRecord> {
+        let row = self
+            .transfers
+            .iter_mut()
+            .find(|row| row.transfer_id == transfer_id)?;
+        if row.state != TransferState::Running {
+            return None;
+        }
+        row.bytes = row.size;
+        row.final_name = final_name.to_string();
+        row.state = TransferState::Done;
+        row.reason = None;
         Some(record_of(row))
     }
 

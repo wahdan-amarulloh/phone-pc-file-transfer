@@ -16,6 +16,7 @@
 //! Transfer.
 
 use std::collections::HashSet;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -356,7 +357,10 @@ fn matching<'a>(
 
 /// Every parsable sidecar under `root`'s partials folder. A corrupt sidecar —
 /// truncated JSON, an unknown shape — is ignored as a non-match, never a
-/// crash; its file stays until the cleanup slice removes it.
+/// crash; its file stays until the cleanup slice removes it. A sidecar whose
+/// `bytes` fell behind its Partial (a crash between the file write and the
+/// save) reads short, and opening the Partial truncates it back to the
+/// recorded count (issue #114).
 fn load_sidecars(root: &Path) -> Vec<Sidecar> {
     let Ok(entries) = std::fs::read_dir(partials_dir(root)) else {
         return Vec::new();
@@ -380,7 +384,7 @@ fn load_sidecars(root: &Path) -> Vec<Sidecar> {
 fn save_sidecar(root: &Path, sidecar: &Sidecar) -> std::io::Result<()> {
     let directory = partials_dir(root);
     std::fs::create_dir_all(&directory)?;
-    let target = directory.join(format!("{}.json", sidecar.transfer_id));
+    let target = sidecar_path(root, &sidecar.transfer_id);
     let temp = directory.join(format!(
         "{}.json.{}.tmp",
         sidecar.transfer_id,
@@ -406,6 +410,135 @@ fn partials_dir(root: &Path) -> PathBuf {
 /// completes (112-b).
 fn partial_path(root: &Path, transfer_id: &str) -> PathBuf {
     partials_dir(root).join(format!("{transfer_id}.part"))
+}
+
+/// The sidecar file for `transfer_id`: an internal name beside its Partial.
+fn sidecar_path(root: &Path, transfer_id: &str) -> PathBuf {
+    partials_dir(root).join(format!("{transfer_id}.json"))
+}
+
+/// An open Partial a `PUT /api/receive/{transfer_id}` is writing into
+/// (issue #114, docs/host-api.md §6.4).
+///
+/// The writer owns the parsed sidecar and the Partial's file handle, positioned
+/// at the byte count the sidecar records, so every append is both the on-disk
+/// write and the durable count update: the sidecar is re-saved atomically after
+/// each chunk, so a restart sees the bytes the Host already holds. The caller
+/// owns the ordering — it writes, then reports the new count to the Transfer
+/// row — so `bytes` never decreases.
+pub(crate) struct PartialWriter {
+    /// The canonical Receive Folder root the Partial and its sidecar live under.
+    root: PathBuf,
+    sidecar: Sidecar,
+    file: std::fs::File,
+}
+
+impl PartialWriter {
+    /// Opens the Partial `transfer_id` for appending, positioned at the held
+    /// byte count, or `None` when no Partial with that id exists under `root`
+    /// (an unknown id, or one that survived a restart but was never re-opened
+    /// with `POST`). The file is truncated to the held count first, so the
+    /// Partial is exactly the bytes the sidecar records.
+    pub(crate) fn open(root: &Path, transfer_id: &str) -> Result<Option<Self>, ReceiveError> {
+        let Ok(canonical_root) = dunce::canonicalize(root) else {
+            return Ok(None);
+        };
+        let sidecar = load_sidecars(&canonical_root)
+            .into_iter()
+            .find(|sidecar| sidecar.transfer_id == transfer_id);
+        let Some(sidecar) = sidecar else {
+            return Ok(None);
+        };
+        let partial = partial_path(&canonical_root, transfer_id);
+        if !partial.is_file() {
+            return Ok(None);
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .map_err(|_| ReceiveError::Storage)?;
+        file.set_len(sidecar.bytes)
+            .map_err(|_| ReceiveError::Storage)?;
+        file.seek(std::io::SeekFrom::Start(sidecar.bytes))
+            .map_err(|_| ReceiveError::Storage)?;
+        Ok(Some(Self {
+            root: canonical_root,
+            sidecar,
+            file,
+        }))
+    }
+
+    /// The bytes the Host holds.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.sidecar.bytes
+    }
+
+    /// The Transfer's declared size.
+    pub(crate) fn size(&self) -> u64 {
+        self.sidecar.size
+    }
+
+    /// Writes `chunk` at the held offset and persists the new held count
+    /// atomically before returning it (docs/host-api.md §6.4). Nothing is
+    /// buffered whole: the caller streams chunk by chunk.
+    pub(crate) fn append(&mut self, chunk: &[u8]) -> Result<u64, ReceiveError> {
+        self.file
+            .write_all(chunk)
+            .map_err(|_| ReceiveError::Storage)?;
+        self.sidecar.bytes += chunk.len() as u64;
+        save_sidecar(&self.root, &self.sidecar).map_err(|_| ReceiveError::Storage)?;
+        Ok(self.sidecar.bytes)
+    }
+
+    /// Closes the Partial and renames it into place as its assigned final name
+    /// in the recorded destination folder (docs/host-api.md §6.4), removing the
+    /// sidecar. A name taken since it was assigned gets the first free
+    /// `(n)` successor — the existing file is never overwritten — and the name
+    /// the file actually landed under is returned so the caller can report it.
+    ///
+    /// The caller holds the per-run Partial mutation lock across this call, so
+    /// a `POST` cannot open a second Partial while this one finalizes, and the
+    /// finalize cannot race a resume (issue #113).
+    pub(crate) fn finalize(self) -> Result<String, ReceiveError> {
+        // Drop the handle before the rename, so Windows lets the name move.
+        drop(self.file);
+        let destination = destination_of(&self.root, &self.sidecar.folder);
+        std::fs::create_dir_all(&destination).map_err(|_| ReceiveError::Storage)?;
+        let final_name = free_final_name(&destination, &self.sidecar.final_name);
+        let target = destination.join(&final_name);
+        std::fs::rename(partial_path(&self.root, &self.sidecar.transfer_id), &target)
+            .map_err(|_| ReceiveError::Storage)?;
+        remove_sidecar(&self.root, &self.sidecar.transfer_id)?;
+        Ok(final_name)
+    }
+}
+
+/// The destination folder for a sidecar's normalized `folder` under the
+/// canonical Receive Folder `root`.
+fn destination_of(root: &Path, folder: &str) -> PathBuf {
+    let mut path = root.to_path_buf();
+    for segment in folder.split('/').filter(|segment| !segment.is_empty()) {
+        path.push(segment);
+    }
+    path
+}
+
+/// The first name in `destination` that does not exist, starting from
+/// `requested` and falling through the `(n)` successors — the same rule the
+/// fresh assignment used, so a name taken since it was assigned never
+/// overwrites anything (docs/host-api.md §6.4).
+fn free_final_name(destination: &Path, requested: &str) -> String {
+    assign_final_name(destination, requested, &HashSet::new())
+}
+
+/// Removes the sidecar of `transfer_id`; an already-absent sidecar is gone
+/// either way.
+fn remove_sidecar(root: &Path, transfer_id: &str) -> Result<(), ReceiveError> {
+    match std::fs::remove_file(sidecar_path(root, transfer_id)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(ReceiveError::Storage),
+    }
 }
 
 /// Assigns the final name once (docs/host-api.md §6.3, §6.1): the requested

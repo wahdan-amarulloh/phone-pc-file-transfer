@@ -1,7 +1,8 @@
-//! Seam 1: Device→Host receive (issue #113, docs/host-api.md §6.1–§6.3): the
-//! resume query and the open route, the persistent Partial and its sidecar, and
-//! the control face's `device_to_host` Transfer rows. Driven in-process through
-//! the cookie-jar HTTP client and the control face on an ephemeral port with
+//! Seam 1: Device→Host receive (issues #113 and #114, docs/host-api.md
+//! §6.1–§6.5): the resume query, the open route, the `PUT` byte route and the
+//! held-byte query, the persistent Partial and its sidecar, and the control
+//! face's `device_to_host` Transfer rows. Driven in-process through the
+//! cookie-jar HTTP client and the control face on an ephemeral port with
 //! temporary folders. Assertions are on status codes, JSON payloads and bytes on
 //! disk — never on the sidecar's filename or internal layout.
 
@@ -9,6 +10,7 @@ mod harness;
 
 use harness::TestHost;
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 /// Pairs a Companion App Device through `POST /api/pair` (Approval off) and
 /// returns its `device_id` and the one-time `device_token` (docs/host-api.md
@@ -219,6 +221,814 @@ fn only_transfer(host: &TestHost) -> host_core::TransferRecord {
         "the control face reports exactly one Transfer, got: {transfers:?}"
     );
     transfers.into_iter().next().expect("one Transfer row")
+}
+
+// ---- PUT /api/receive/{transfer_id} and GET /api/receive/{transfer_id}
+// (issue #114, docs/host-api.md §6.4–§6.5) -------------------------------
+
+/// Pairs a Companion App Device and also returns the raw `host_session=…`
+/// cookie value from the `Set-Cookie` header, so a raw TCP connection (a
+/// dropped PUT) can present the same Session the jar holds.
+async fn pair_companion_with_cookie(
+    host: &TestHost,
+    device_name: &str,
+) -> (String, String, String) {
+    let response = host
+        .client()
+        .post(format!("{}/api/pair", host.url()))
+        .json(&serde_json::json!({
+            "client": "companion",
+            "protocol_version": 1,
+            "device_name": device_name,
+            "model": device_name,
+        }))
+        .send()
+        .await
+        .expect("POST /api/pair reaches the Host");
+    assert_eq!(response.status().as_u16(), 200);
+    let cookie = response
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .expect("an approved pair sets the Session cookie")
+        .to_string();
+    let body: Value = response.json().await.expect("the pair body is JSON");
+    (
+        body["device"]["device_id"]
+            .as_str()
+            .expect("a device_id")
+            .to_string(),
+        body["device_token"]
+            .as_str()
+            .expect("a device_token")
+            .to_string(),
+        cookie,
+    )
+}
+
+/// Sends `PUT /api/receive/{transfer_id}` with the cookie jar's Session,
+/// carrying `offset` in `X-Transfer-Offset` (`None` omits the header).
+async fn put_with_offset(
+    host: &TestHost,
+    transfer_id: &str,
+    offset: Option<&str>,
+    body: &[u8],
+) -> (u16, Value) {
+    let mut request = host
+        .client()
+        .put(format!("{}/api/receive/{transfer_id}", host.url()))
+        .header("content-type", "application/octet-stream")
+        .body(body.to_vec());
+    if let Some(offset) = offset {
+        request = request.header("x-transfer-offset", offset);
+    }
+    let response = request
+        .send()
+        .await
+        .expect("PUT /api/receive reaches the Host");
+    let status = response.status().as_u16();
+    let json: Value = response.json().await.expect("the PUT body is JSON");
+    (status, json)
+}
+
+/// `PUT /api/receive/{transfer_id}` at the exact offset.
+async fn put_at(host: &TestHost, transfer_id: &str, offset: u64, body: &[u8]) -> (u16, Value) {
+    put_with_offset(host, transfer_id, Some(&offset.to_string()), body).await
+}
+
+/// Sends `GET /api/receive/{transfer_id}` with the cookie jar's Session.
+async fn get_receive(host: &TestHost, transfer_id: &str) -> (u16, Value) {
+    let response = host
+        .client()
+        .get(format!("{}/api/receive/{transfer_id}", host.url()))
+        .send()
+        .await
+        .expect("GET /api/receive reaches the Host");
+    let status = response.status().as_u16();
+    let json: Value = response.json().await.expect("the Transfer body is JSON");
+    (status, json)
+}
+
+/// The optional `bytes` field of an error envelope (issue #114): present only
+/// on `offset_mismatch`.
+fn error_bytes(body: &Value) -> Option<u64> {
+    body["error"]["bytes"].as_u64()
+}
+
+/// A deterministic payload: `len` bytes, each `seed` advanced by its index, so
+/// a misplaced or reordered byte is visible to an exact comparison.
+fn payload(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|index| seed.wrapping_add(index as u8))
+        .collect()
+}
+
+/// The one file under the Temporary Receive Folder whose content is exactly
+/// `bytes` — a filesystem fact, without naming the Host's internal layout.
+fn file_holding(root: &std::path::Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
+    files_under(root)
+        .into_iter()
+        .find(|path| std::fs::read(path).is_ok_and(|content| content == bytes))
+}
+
+/// Waits (up to 10 s) for `transfer_id` to reach `state` on the control face,
+/// then returns the row. The Host runs on its own runtime, so a polling loop
+/// with a blocking sleep never starves it.
+fn wait_for_state(host: &TestHost, transfer_id: &str, state: &str) -> host_core::TransferRecord {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = host
+            .transfers()
+            .into_iter()
+            .find(|row| row.transfer_id == transfer_id);
+        if let Some(row) = found {
+            if row.state == state {
+                return row;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Transfer never reached {state}: {:?}",
+            host.transfers()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The bound socket address, for a raw connection instead of the HTTP client.
+fn host_addr(host: &TestHost) -> std::net::SocketAddr {
+    let bound = host.bound();
+    std::net::SocketAddr::new(bound.ip, bound.port)
+}
+
+/// Writes `request` to a fresh connection and reads the whole response. The
+/// request must carry `Connection: close`, so the Host ends the response and
+/// the read reaches EOF.
+fn raw_roundtrip(addr: std::net::SocketAddr, request: &[u8]) -> String {
+    let mut stream = std::net::TcpStream::connect(addr).expect("the raw connection opens");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the read timeout is set");
+    std::io::Write::write_all(&mut stream, request).expect("the raw request is written");
+    std::io::Write::flush(&mut stream).expect("the raw request is flushed");
+    let mut response = Vec::new();
+    std::io::Read::read_to_end(&mut stream, &mut response).expect("the raw response is read");
+    String::from_utf8(response).expect("the response is UTF-8")
+}
+
+/// The status code of a raw HTTP/1.1 response's status line.
+fn raw_status(response: &str) -> u16 {
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0)
+}
+
+/// A raw `PUT /api/receive/{transfer_id}` with `chunks` in chunked framing —
+/// no `Content-Length` for the Host to pre-check — and `Connection: close`.
+/// Returns the response status line and body.
+fn raw_chunked_put(
+    host: &TestHost,
+    transfer_id: &str,
+    cookie: &str,
+    offset: u64,
+    chunks: &[&[u8]],
+) -> String {
+    let mut request = format!(
+        "PUT /api/receive/{transfer_id} HTTP/1.1\r\nHost: host\r\nConnection: close\r\n\
+         Cookie: {cookie}\r\nX-Transfer-Offset: {offset}\r\n\
+         Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    .into_bytes();
+    for chunk in chunks {
+        request.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        request.extend_from_slice(chunk);
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"0\r\n\r\n");
+    raw_roundtrip(host_addr(host), &request)
+}
+
+/// Writes a raw `PUT` request whose `Content-Length` promises more bytes than
+/// it sends — the first `prefix` bytes only — and then drops the connection,
+/// so the Host sees a request that ends before its declared size.
+fn raw_put_then_drop(
+    host: &TestHost,
+    transfer_id: &str,
+    cookie: &str,
+    offset: u64,
+    prefix: &[u8],
+    declared: u64,
+) {
+    let mut stream =
+        std::net::TcpStream::connect(host_addr(host)).expect("the raw connection opens");
+    let head = format!(
+        "PUT /api/receive/{transfer_id} HTTP/1.1\r\nHost: host\r\n\
+         Cookie: {cookie}\r\nX-Transfer-Offset: {offset}\r\n\
+         Content-Type: application/octet-stream\r\nContent-Length: {declared}\r\n\r\n"
+    );
+    std::io::Write::write_all(&mut stream, head.as_bytes()).expect("the head is written");
+    std::io::Write::write_all(&mut stream, prefix).expect("the prefix is written");
+    std::io::Write::flush(&mut stream).expect("the prefix is flushed");
+    // The connection ends here: the promise of `declared` bytes is unmet.
+    drop(stream);
+}
+
+#[tokio::test]
+async fn the_put_and_held_byte_routes_require_a_live_session() {
+    let host = started_host().await;
+    let bare = reqwest::Client::new();
+
+    let response = bare
+        .put(format!("{}/api/receive/t_missing", host.url()))
+        .header("x-transfer-offset", "0")
+        .header("content-type", "application/octet-stream")
+        .body(b"x".to_vec())
+        .send()
+        .await
+        .expect("the PUT reaches the Host");
+    assert_eq!(response.status().as_u16(), 401, "no Session cookie is 401");
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "session_required");
+
+    let response = bare
+        .get(format!("{}/api/receive/t_missing", host.url()))
+        .send()
+        .await
+        .expect("the GET reaches the Host");
+    assert_eq!(response.status().as_u16(), 401, "no Session cookie is 401");
+    let body: Value = response.json().await.expect("the error body is JSON");
+    assert_eq!(error_code(&body), "session_required");
+}
+
+#[tokio::test]
+async fn a_put_streams_bytes_at_the_reported_offset() {
+    let mut host = started_host().await;
+    let (device_id, _token) = pair_companion(&host, "Pixel 6a").await;
+
+    let size = 44u64;
+    let first = payload(15, 1);
+    let second = payload(25, 90);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    let (status, body) = put_at(&host, &transfer_id, 0, &first).await;
+    assert_eq!(status, 200, "the first PUT at offset 0 is accepted: {body}");
+    assert_eq!(body["transfer_id"], *transfer_id);
+    assert_eq!(body["direction"], "device_to_host");
+    assert_eq!(body["name"], "clip.mp4");
+    assert_eq!(body["size"], size);
+    assert_eq!(body["bytes"], 15, "the response reports the new held count");
+    assert_eq!(body["state"], "running");
+    assert_eq!(body["reason"], Value::Null);
+    assert_eq!(body["device_id"], device_id);
+    assert_eq!(body["folder_transfer_id"], Value::Null);
+    assert_eq!(body["final_folder"], "");
+    assert!(
+        body["created_ms"].as_u64().is_some(),
+        "the response carries created_ms: {body}"
+    );
+
+    // The Partial's on-disk prefix is exactly the bytes sent, in order.
+    assert!(
+        file_holding(host.receive_folder(), &first).is_some(),
+        "the Partial holds exactly the first PUT's bytes"
+    );
+
+    // The row moves with the PUT on the control face.
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.transfer_id, transfer_id);
+    assert_eq!(transfer.bytes, 15);
+    assert_eq!(transfer.state, "running");
+    assert_eq!(transfer.reason, None);
+
+    // A second PUT at the reported offset appends.
+    let (status, body) = put_at(&host, &transfer_id, 15, &second).await;
+    assert_eq!(status, 200, "the second PUT continues at the held offset");
+    assert_eq!(body["bytes"], 40);
+    assert_eq!(body["state"], "running");
+
+    let mut both = first.clone();
+    both.extend_from_slice(&second);
+    assert!(
+        file_holding(host.receive_folder(), &both).is_some(),
+        "the Partial holds exactly the bytes sent, in order"
+    );
+
+    // The held-byte query reports the running Transfer with its folder.
+    let (status, body) = get_receive(&host, &transfer_id).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["transfer_id"], *transfer_id);
+    assert_eq!(body["bytes"], 40);
+    assert_eq!(body["state"], "running");
+    assert_eq!(body["final_folder"], "");
+
+    // And the control face agrees.
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.bytes, 40);
+    assert_eq!(transfer.state, "running");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_wrong_offset_writes_nothing_and_carries_the_true_byte_count() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let size = 30u64;
+    let first = payload(10, 3);
+    let rest = payload(20, 99);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    let (status, _body) = put_at(&host, &transfer_id, 0, &first).await;
+    assert_eq!(status, 200, "the first PUT holds 10 bytes");
+
+    // A wrong offset is refused with the true count, and nothing is written.
+    let (status, body) = put_at(&host, &transfer_id, 3, &rest).await;
+    assert_eq!(status, 409, "a wrong offset is refused");
+    assert_eq!(error_code(&body), "offset_mismatch");
+    assert_eq!(
+        error_bytes(&body),
+        Some(10),
+        "the error body carries the true bytes: {body}"
+    );
+    assert!(
+        file_holding(host.receive_folder(), &first).is_some(),
+        "the held prefix is untouched"
+    );
+    let mut refused = first.clone();
+    refused.extend_from_slice(&rest);
+    assert!(
+        file_holding(host.receive_folder(), &refused).is_none(),
+        "a refused offset writes nothing"
+    );
+    assert_eq!(only_transfer(&host).bytes, 10);
+
+    // A missing header is 400 invalid_request.
+    let (status, body) = put_with_offset(&host, &transfer_id, None, &rest).await;
+    assert_eq!(status, 400, "a missing X-Transfer-Offset is refused");
+    assert_eq!(error_code(&body), "invalid_request");
+
+    // A non-numeric header is 400 invalid_request too.
+    let (status, body) = put_with_offset(&host, &transfer_id, Some("ten"), &rest).await;
+    assert_eq!(status, 400, "a non-numeric offset is refused");
+    assert_eq!(error_code(&body), "invalid_request");
+    assert_eq!(error_bytes(&body), None, "no bytes on a plain error");
+
+    // Nothing was written by either refused request.
+    assert_eq!(
+        file_holding(host.receive_folder(), &refused),
+        None,
+        "the refused PUTs still wrote nothing"
+    );
+    assert_eq!(only_transfer(&host).bytes, 10, "the held count never moved");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_final_put_renames_into_place_and_closes_the_transfer() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let size = 24u64;
+    let all = payload(24, 7);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+    let final_name = opened["final_name"]
+        .as_str()
+        .expect("a final_name")
+        .to_string();
+    assert_eq!(final_name, "clip.mp4", "the free name is kept");
+
+    // The final PUT brings bytes to size and answers done.
+    let (status, body) = put_at(&host, &transfer_id, 0, &all).await;
+    assert_eq!(status, 200, "the final PUT finalizes: {body}");
+    assert_eq!(body["bytes"], size);
+    assert_eq!(body["state"], "done");
+    assert_eq!(body["final_name"], "clip.mp4");
+    assert_eq!(body["final_folder"], "");
+
+    // The file exists under the final name with exactly the sent bytes.
+    let finished = host.receive_folder().join("clip.mp4");
+    assert_eq!(
+        std::fs::read(&finished).expect("the finished file reads"),
+        all,
+        "the file holds the bytes sent, in order"
+    );
+
+    // The Partial and its sidecar are gone: the Receive Folder holds exactly
+    // the one finished file.
+    assert_eq!(
+        files_under(host.receive_folder()),
+        vec![finished],
+        "the Partial and its sidecar were removed"
+    );
+
+    // The row is done with the full size.
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.transfer_id, transfer_id);
+    assert_eq!(transfer.bytes, size);
+    assert_eq!(transfer.state, "done");
+    assert_eq!(transfer.reason, None);
+
+    // The held-byte query is 404 once the Transfer was renamed into place.
+    let (status, body) = get_receive(&host, &transfer_id).await;
+    assert_eq!(status, 404);
+    assert_eq!(error_code(&body), "not_found");
+
+    // Another PUT answers transfer_closed.
+    let (status, body) = put_at(&host, &transfer_id, size, b"late").await;
+    assert_eq!(status, 409);
+    assert_eq!(error_code(&body), "transfer_closed");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_final_name_taken_since_it_was_assigned_is_renamed_not_overwritten() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let all = payload(8, 11);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", 8, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+    assert_eq!(opened["final_name"], "clip.mp4");
+
+    // The name was free when it was assigned, and is taken by the time the
+    // final PUT lands.
+    std::fs::write(host.receive_folder().join("clip.mp4"), b"precious")
+        .expect("the other file should be written");
+
+    let (status, body) = put_at(&host, &transfer_id, 0, &all).await;
+    assert_eq!(status, 200, "the final PUT still succeeds: {body}");
+    assert_eq!(body["state"], "done");
+    assert_ne!(
+        body["final_name"], "clip.mp4",
+        "the taken name is never reused"
+    );
+    let landed = body["final_name"]
+        .as_str()
+        .expect("a final_name")
+        .to_string();
+
+    // The other file is untouched and the Transfer landed under the new name.
+    assert_eq!(
+        std::fs::read(host.receive_folder().join("clip.mp4")).expect("the file reads"),
+        b"precious",
+        "the existing file is never overwritten"
+    );
+    assert_eq!(
+        std::fs::read(host.receive_folder().join(&landed)).expect("the Transfer reads"),
+        all,
+        "the file landed under the fresh name"
+    );
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_body_larger_than_the_declared_size_is_refused() {
+    let mut host = started_host().await;
+    pair_companion(&host, "Pixel 6a").await;
+
+    let size = 8u64;
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // A `Content-Length` greater than the remaining count is refused before
+    // anything is written.
+    let too_much = payload(9, 1);
+    let (status, body) = put_at(&host, &transfer_id, 0, &too_much).await;
+    assert_eq!(status, 413, "the over-long body is refused");
+    assert_eq!(error_code(&body), "payload_too_large");
+    assert_eq!(only_transfer(&host).bytes, 0, "nothing was written");
+    assert_eq!(only_transfer(&host).state, "running");
+
+    // The Transfer can still be completed afterwards.
+    let exactly = payload(8, 1);
+    let (status, body) = put_at(&host, &transfer_id, 0, &exactly).await;
+    assert_eq!(status, 200, "a correct body is still accepted: {body}");
+    assert_eq!(body["state"], "done", "the file length equals the size");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_chunked_body_that_crosses_the_declared_size_stops_at_size() {
+    let mut host = started_host().await;
+    let (_device_id, _token, cookie) = pair_companion_with_cookie(&host, "Pixel 6a").await;
+
+    let size = 8u64;
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // A chunked body (no Content-Length to pre-check) that crosses the
+    // boundary: the Host writes only up to size and refuses the rest.
+    let over = payload(12, 2);
+    let response = raw_chunked_put(&host, &transfer_id, &cookie, 0, &[&over[..6], &over[6..]]);
+    assert_eq!(
+        raw_status(&response),
+        413,
+        "the crossing body is refused: {response}"
+    );
+
+    // The Partial never exceeded size, and the Transfer never finalized.
+    assert!(
+        file_holding(host.receive_folder(), &over[..8]).is_some(),
+        "the Host holds exactly size bytes"
+    );
+    // No file on disk holds more than the declared size of this Transfer: no
+    // file starts with a longer prefix of the payload than the size allows
+    // (a filesystem fact that stays agnostic of the Host's internal layout).
+    assert!(
+        files_under(host.receive_folder()).iter().all(|path| {
+            std::fs::read(path)
+                .is_ok_and(|content| !(content.len() > 8 && content.starts_with(&over)))
+        }),
+        "no file exceeds the declared size"
+    );
+    let transfer = only_transfer(&host);
+    assert_eq!(transfer.bytes, size);
+    assert_eq!(transfer.state, "running", "a refused body never finalizes");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_connection_that_ends_early_pauses_and_a_resume_finishes() {
+    let mut host = started_host().await;
+    let (device_id, _token, cookie) = pair_companion_with_cookie(&host, "Pixel 6a").await;
+
+    let size = 40u64;
+    let modified = 1730000000000u64;
+    let all = payload(40, 21);
+    let prefix = all[..15].to_vec();
+    let rest = all[15..].to_vec();
+    let (status, opened) =
+        post_receive(&host, &receive_body("clip.mp4", size, modified, None, None)).await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // The connection ends mid-body: the Host holds the prefix and pauses.
+    raw_put_then_drop(&host, &transfer_id, &cookie, 0, &prefix, size);
+    let row = wait_for_state(&host, &transfer_id, "paused");
+    assert_eq!(row.reason, Some("device_offline"));
+    assert_eq!(row.bytes, 15, "the bytes already written are kept");
+    assert!(
+        file_holding(host.receive_folder(), &prefix).is_some(),
+        "the Partial and its bytes survive the early end"
+    );
+
+    // The held-byte query shows the paused Transfer.
+    let (status, body) = get_receive(&host, &transfer_id).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["state"], "paused");
+    assert_eq!(body["reason"], "device_offline");
+    assert_eq!(body["bytes"], 15);
+    assert_eq!(body["final_folder"], "");
+
+    // The resume query and a resume POST both report the bytes held.
+    let (status, body) = resume_query(&host, "clip.mp4", size, modified, None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["match"]["transfer_id"], *transfer_id);
+    assert_eq!(body["match"]["bytes"], 15);
+
+    // A direct PUT to the paused row is refused.
+    let (status, body) = put_at(&host, &transfer_id, 15, &rest).await;
+    assert_eq!(status, 409, "a paused Transfer takes no PUT");
+    assert_eq!(error_code(&body), "transfer_not_running");
+    assert_eq!(only_transfer(&host).state, "paused");
+
+    // The resume POST re-opens the same Transfer at the held offset.
+    let (status, resumed) =
+        post_receive(&host, &receive_body("clip.mp4", size, modified, None, None)).await;
+    assert_eq!(status, 200, "a paused Partial resumes with POST");
+    assert_eq!(resumed["transfer_id"], *transfer_id);
+    assert_eq!(resumed["bytes"], 15);
+    assert_eq!(resumed["state"], "running");
+
+    // The PUT at the reported offset continues and finishes.
+    let (status, body) = put_at(&host, &transfer_id, 15, &rest).await;
+    assert_eq!(status, 200, "the resumed PUT finishes: {body}");
+    assert_eq!(body["bytes"], size);
+    assert_eq!(body["state"], "done");
+
+    // The file holds exactly the bytes sent, in order, at the declared size.
+    let finished =
+        std::fs::read(host.receive_folder().join("clip.mp4")).expect("the finished file reads");
+    assert_eq!(finished, all, "the resume kept every byte in order");
+    assert_eq!(finished.len() as u64, size, "the file's length equals size");
+
+    assert_eq!(device_id, row.device_id);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn the_held_byte_query_is_scoped_to_the_session_and_its_live_transfers() {
+    let mut host = started_host().await;
+    let (device_id, _token) = pair_companion(&host, "Pixel 6a").await;
+
+    let size = 20u64;
+    let half = payload(10, 4);
+    let (status, opened) = post_receive(
+        &host,
+        &receive_body("clip.mp4", size, 1730000000000, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+
+    // A running Transfer is visible with every §8.1 field plus final_folder.
+    let (status, body) = get_receive(&host, &transfer_id).await;
+    assert_eq!(status, 200, "the running Transfer is visible: {body}");
+    assert_eq!(body["transfer_id"], *transfer_id);
+    assert_eq!(body["direction"], "device_to_host");
+    assert_eq!(body["name"], "clip.mp4");
+    assert_eq!(body["final_name"], "clip.mp4");
+    assert_eq!(body["size"], size);
+    assert_eq!(body["bytes"], 0);
+    assert_eq!(body["state"], "running");
+    assert_eq!(body["reason"], Value::Null);
+    assert_eq!(body["device_id"], device_id);
+    assert_eq!(body["folder_transfer_id"], Value::Null);
+    assert_eq!(body["final_folder"], "");
+    assert!(body["created_ms"].as_u64().is_some());
+
+    // A second Device sees neither the Transfer nor a route into it.
+    pair_companion(&host, "Pixel 7").await;
+    let (status, body) = get_receive(&host, &transfer_id).await;
+    assert_eq!(status, 404, "another Device's Transfer is 404, not 403");
+    assert_eq!(error_code(&body), "not_found");
+    let (status, body) = put_at(&host, &transfer_id, 0, &half).await;
+    assert_eq!(status, 404, "another Device cannot PUT");
+    assert_eq!(error_code(&body), "not_found");
+    assert!(file_holding(host.receive_folder(), &half).is_none());
+
+    // An unknown id is 404 for the owner too.
+    let (status, body) = get_receive(&host, "t_nope").await;
+    assert_eq!(status, 404);
+    assert_eq!(error_code(&body), "not_found");
+
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_over_the_same_app_data_holds_and_finishes_the_bytes() {
+    let mut first = TestHost::new();
+    let receive_folder = first.receive_folder().to_path_buf();
+    first
+        .set_receive_folder(Some(&receive_folder))
+        .expect("setting the Receive Folder should persist");
+    first.start().await;
+    first.set_approval_required(false);
+    let (device_id, device_token) = pair_companion(&first, "Pixel 6a").await;
+
+    let size = 30u64;
+    let modified = 1730000000000u64;
+    let all = payload(30, 5);
+    let prefix = all[..12].to_vec();
+    let rest = all[12..].to_vec();
+    let (status, opened) = post_receive(
+        &first,
+        &receive_body("clip.mp4", size, modified, None, None),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let transfer_id = opened["transfer_id"]
+        .as_str()
+        .expect("a transfer_id")
+        .to_string();
+    let final_name = opened["final_name"]
+        .as_str()
+        .expect("a final_name")
+        .to_string();
+
+    // Half the file is sent before the Host stops; the row does not survive,
+    // but the held bytes do.
+    let (status, body) = put_at(&first, &transfer_id, 0, &prefix).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["bytes"], 12);
+
+    first.stop().await;
+
+    // A fresh Host over the same app-data and Receive Folder, with the same
+    // Companion Device identity.
+    let mut second = TestHost::over_app_data(first.app_data());
+    second
+        .set_receive_folder(Some(&receive_folder))
+        .expect("reusing the same Receive Folder should persist");
+    second.start().await;
+
+    let response = second
+        .client()
+        .post(format!("{}/api/session", second.url()))
+        .json(&serde_json::json!({
+            "client": "companion",
+            "protocol_version": 1,
+            "device_token": device_token,
+        }))
+        .send()
+        .await
+        .expect("POST /api/session reaches the Host");
+    assert_eq!(response.status().as_u16(), 200, "the Device Token signs in");
+    let session: Value = response.json().await.expect("the session body is JSON");
+    assert_eq!(session["device"]["device_id"], device_id);
+
+    // The resume query reports the bytes held.
+    let (status, body) = resume_query(&second, "clip.mp4", size, modified, None, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["match"]["transfer_id"], *transfer_id);
+    assert_eq!(body["match"]["bytes"], 12);
+
+    // The PUT route alone answers 404 until the row is re-opened with POST.
+    let (status, body) = put_at(&second, &transfer_id, 12, &rest).await;
+    assert_eq!(status, 404, "a row that was never re-opened is unknown");
+    assert_eq!(error_code(&body), "not_found");
+
+    // POST re-opens the Partial with the same id and the held bytes.
+    let (status, resumed) = post_receive(
+        &second,
+        &receive_body("clip.mp4", size, modified, None, None),
+    )
+    .await;
+    assert_eq!(status, 200, "the Partial re-opens after a restart");
+    assert_eq!(resumed["transfer_id"], *transfer_id);
+    assert_eq!(resumed["final_name"], *final_name);
+    assert_eq!(resumed["bytes"], 12);
+    assert_eq!(resumed["state"], "running");
+
+    // The PUT at the sidecar's offset finishes the Transfer.
+    let (status, body) = put_at(&second, &transfer_id, 12, &rest).await;
+    assert_eq!(status, 200, "the resumed PUT finishes: {body}");
+    assert_eq!(body["state"], "done");
+    assert_eq!(body["bytes"], size);
+
+    let finished =
+        std::fs::read(receive_folder.join(&final_name)).expect("the finished file reads");
+    assert_eq!(finished, all, "the bytes survived the restart in order");
+    assert_eq!(finished.len() as u64, size, "the file's length equals size");
+
+    second.stop().await;
+    drop(first);
 }
 
 #[tokio::test]

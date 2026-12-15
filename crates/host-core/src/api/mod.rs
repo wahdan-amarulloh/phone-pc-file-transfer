@@ -379,6 +379,10 @@ pub(crate) fn router(
         .route("/api/files/{root_id}/{*path}", get(files))
         .route("/api/receive", post(open_receive))
         .route("/api/receive/resume", get(receive_resume))
+        .route(
+            "/api/receive/{transfer_id}",
+            get(receive_state).put(put_receive),
+        )
         .with_state(state)
 }
 
@@ -826,6 +830,7 @@ fn incompatible_protocol(sent: u32) -> Response {
             retry_after_seconds: None,
             host_protocol_version: Some(PROTOCOL_VERSION),
             supported_protocol_versions: Some(vec![PROTOCOL_VERSION]),
+            bytes: None,
         },
     })
     .expect("an API response serializes");
@@ -1385,6 +1390,299 @@ fn live_device_id(registry: &SharedRegistry, headers: &HeaderMap) -> Option<Stri
     registry
         .session(&token)
         .map(|session| session.device_id.clone())
+}
+
+/// The §8.1 Transfer object plus `final_folder`, as `PUT` and `GET
+/// /api/receive/{transfer_id}` answer it (docs/host-api.md §6.4–§6.5). Unlike
+/// the `POST /api/receive` body there is no `poll_after_ms`: queueing is #12.
+#[derive(Serialize)]
+struct ReceiveStateView {
+    transfer_id: String,
+    direction: &'static str,
+    name: String,
+    final_name: String,
+    size: u64,
+    bytes: u64,
+    state: &'static str,
+    reason: Option<&'static str>,
+    device_id: String,
+    folder_transfer_id: Option<String>,
+    created_ms: u64,
+    final_folder: String,
+}
+
+impl ReceiveStateView {
+    /// Builds the view from a row's record, which already mirrors the sidecar.
+    fn from_record(record: &TransferRecord) -> Self {
+        Self {
+            transfer_id: record.transfer_id.clone(),
+            direction: record.direction,
+            name: record.name.clone(),
+            final_name: record.final_name.clone(),
+            size: record.size,
+            bytes: record.bytes,
+            state: record.state,
+            reason: record.reason,
+            device_id: record.device_id.clone(),
+            folder_transfer_id: record.folder_transfer_id.clone(),
+            created_ms: record.created_ms,
+            final_folder: record.final_folder.clone(),
+        }
+    }
+}
+
+/// Serves `GET /api/receive/{transfer_id}` (docs/host-api.md §6.5, issue #114):
+/// the held-byte query for a live Device→Host Transfer. A live Session is
+/// required and only the Session's Device's Transfer is reported — another
+/// Device's id, an unknown one, or a Transfer renamed into place or removed is
+/// 404 `not_found`, never 403, so ids never leak.
+async fn receive_state(
+    State(state): State<NetworkState>,
+    Path(transfer_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(device_id) = live_device_id(&state.registry, &headers) else {
+        return session_required();
+    };
+    let record = registry::lock(&state.registry).transfer_record(&transfer_id);
+    let Some(record) = record
+        .filter(|record| record.direction == "device_to_host" && record.device_id == device_id)
+    else {
+        return not_found("The Transfer was not found.");
+    };
+    // A live row is `running` or `paused`; a renamed-into-place or removed one
+    // is terminal and leaves the query.
+    if !matches!(record.state, "running" | "paused") {
+        return not_found("The Transfer was not found.");
+    }
+    json(StatusCode::OK, &ReceiveStateView::from_record(&record))
+}
+
+/// The `X-Transfer-Offset` header of a PUT (docs/host-api.md §6.4): the byte
+/// offset the client resumes at. Missing or non-numeric is `None`, which the
+/// caller answers 400 `invalid_request`.
+fn transfer_offset(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get("x-transfer-offset")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The `Content-Length` header of a PUT, when the client declared one. A
+/// chunked body carries none, so nothing can be pre-checked.
+fn declared_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Pauses a Device→Host Transfer whose PUT ended early (issue #114): a client
+/// that disconnects, or a request body that ends before the declared size.
+///
+/// The download path's [`TransferBody`] pauses in its `Drop` for the same
+/// reason: when the connection dies, the handler future is dropped at its next
+/// `await`, so anything not settled by then must settle in a guard. The guard
+/// is armed for the duration of the body read and disarmed once the row is
+/// settled (`done`) or intentionally answered without ending the body, so the
+/// `Drop` only ever pauses a still-`running` row — the same no-op-on-anything-
+/// but-`running` rule [`Registry::pause_transfer`] already keeps.
+struct PauseOnDrop {
+    registry: SharedRegistry,
+    transfer_id: String,
+    armed: bool,
+}
+
+impl PauseOnDrop {
+    /// Stops the guard from pausing on drop.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PauseOnDrop {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        registry::lock(&self.registry).pause_transfer(&self.transfer_id, "device_offline");
+    }
+}
+
+/// Serves `PUT /api/receive/{transfer_id}` (docs/host-api.md §6.4, issue #114):
+/// the Device's raw bytes stream into the Partial the Transfer opened, at the
+/// offset the `X-Transfer-Offset` header reports.
+///
+/// The receiver-reports-bytes rule: the offset must equal the bytes the Host
+/// holds, or the PUT is refused with the true count and nothing is written.
+/// Every chunk is written to the Partial and counted into the row and the
+/// sidecar — persisted atomically per chunk, so a restart sees the bytes the
+/// Host already holds. The final PUT (the one that reaches `size`) renames the
+/// Partial into place and answers `done`; a body that ends early leaves the
+/// row `paused` with `device_offline`, and a body that exceeds the declared
+/// size is refused without ever finalizing.
+async fn put_receive(
+    State(state): State<NetworkState>,
+    Path(transfer_id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(device_id) = live_device_id(&state.registry, &headers) else {
+        return session_required();
+    };
+    let row = registry::lock(&state.registry).transfer_record(&transfer_id);
+    let Some(row) =
+        row.filter(|row| row.direction == "device_to_host" && row.device_id == device_id)
+    else {
+        // An unknown id, another Device's id, or a row the restart dropped:
+        // 404, never 403, so ids never leak.
+        return not_found("The Transfer was not found.");
+    };
+    match row.state {
+        "running" => {}
+        "paused" | "queued" => return transfer_not_running(),
+        "done" | "failed" | "cancelled" => return transfer_closed(),
+        _ => return not_found("The Transfer was not found."),
+    }
+    let Some(offset) = transfer_offset(&headers) else {
+        return invalid_request("The request must carry X-Transfer-Offset as an integer.");
+    };
+
+    let Some(root) = receive_folder(&state.registry) else {
+        return storage_full();
+    };
+    // The Partial is the durable truth: open it (truncating it to the held
+    // count) and compare the offset against the bytes it records. A vanished
+    // Partial is an unknown Transfer.
+    let mut writer = match receive::PartialWriter::open(&root, &transfer_id) {
+        Ok(Some(writer)) => writer,
+        Ok(None) => return not_found("The Transfer was not found."),
+        Err(_) => return storage_full(),
+    };
+    if offset != writer.bytes() {
+        return offset_mismatch(writer.bytes());
+    }
+    let size = writer.size();
+    let mut held = writer.bytes();
+    let remaining = size.saturating_sub(held);
+
+    // A declared `Content-Length` greater than the remaining count is refused
+    // before anything is written.
+    let declared = declared_content_length(&headers);
+    if declared.is_some_and(|length| length > remaining) {
+        return payload_too_large();
+    }
+
+    // The guard is armed for the body read only: an early end pauses the row,
+    // while every settled answer below disarms it first.
+    let mut pause = PauseOnDrop {
+        registry: state.registry.clone(),
+        transfer_id: transfer_id.clone(),
+        armed: true,
+    };
+    // The body streams in, never buffered whole: each chunk is written to the
+    // Partial and counted into the row and the sidecar before the next is
+    // pulled. This is the receive-side mirror of [`TransferBody::poll_next`],
+    // reading the request instead of writing the response.
+    let mut stream = Box::pin(body.into_data_stream());
+    let mut received: u64 = 0;
+    loop {
+        let next = std::future::poll_fn(|cx| {
+            use futures_core::Stream;
+            stream.as_mut().poll_next(cx)
+        })
+        .await;
+        let Some(chunk) = next else {
+            break;
+        };
+        let Ok(chunk) = chunk else {
+            // The connection died mid-body: the same early end as a disconnect.
+            // The guard is still armed, so its `Drop` pauses the row.
+            return invalid_request("The request body ended before its declared length.");
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        received += chunk.len() as u64;
+        let remaining = size.saturating_sub(held);
+        if chunk.len() as u64 > remaining {
+            // Write only what fits — the Partial never exceeds the declared
+            // size — and refuse the rest without finalizing.
+            if remaining > 0 {
+                let fits = &chunk[..remaining as usize];
+                match writer.append(fits) {
+                    Ok(bytes) => held = bytes,
+                    Err(_) => {
+                        registry::lock(&state.registry).fail_transfer(&transfer_id, "storage_full");
+                        return storage_full();
+                    }
+                }
+                registry::lock(&state.registry).advance_receive_bytes(&transfer_id, held);
+            }
+            pause.disarm();
+            return payload_too_large();
+        }
+        match writer.append(&chunk) {
+            Ok(bytes) => held = bytes,
+            Err(_) => {
+                registry::lock(&state.registry).fail_transfer(&transfer_id, "storage_full");
+                return storage_full();
+            }
+        }
+        registry::lock(&state.registry).advance_receive_bytes(&transfer_id, held);
+        if held == size {
+            break;
+        }
+    }
+
+    // A body that arrived but fell short of what its own framing promised — a
+    // declared `Content-Length` that never completed, or a read error — is the
+    // early end (issue #114, docs/host-api.md §6.4): the client disconnects
+    // mid-send. The Partial and its sidecar stay, the row is paused by the
+    // guard's `Drop` on the way out, and the client resumes with `POST
+    // /api/receive` and a new `PUT`. A body that ended cleanly short of `size`
+    // is not an early end: the client may split a file into several sequential
+    // PUTs, each answering 200 `running` at its new held count.
+    if declared.is_some_and(|length| received < length) {
+        return invalid_request("The request body ended before its declared length.");
+    }
+    if held < size {
+        pause.disarm();
+        let record = registry::lock(&state.registry).transfer_record(&transfer_id);
+        let Some(record) = record else {
+            return not_found("The Transfer was not found.");
+        };
+        return json(StatusCode::OK, &ReceiveStateView::from_record(&record));
+    }
+
+    // The final PUT: close the Partial and rename it into place under the
+    // per-run Partial mutation lock, so a `POST` cannot open a second Partial
+    // while this one finalizes, and a finalize cannot race a resume (issue
+    // #113). No `await` inside the lock.
+    let final_name = {
+        let _guard = receive_guard(&state);
+        match writer.finalize() {
+            Ok(final_name) => final_name,
+            Err(_) => {
+                registry::lock(&state.registry).fail_transfer(&transfer_id, "storage_full");
+                return storage_full();
+            }
+        }
+    };
+    pause.disarm();
+    let Some(record) =
+        registry::lock(&state.registry).complete_receive_transfer(&transfer_id, &final_name)
+    else {
+        // The row left `running` while the body streamed: nothing to answer.
+        return not_found("The Transfer was not found.");
+    };
+    json(StatusCode::OK, &ReceiveStateView::from_record(&record))
 }
 
 /// Holds the per-run Receive Folder open lock (issue #113).
@@ -2227,6 +2525,10 @@ const INVALID_PAIR_TOKEN: &str = "invalid_pair_token";
 const SESSION_REQUIRED: &str = "session_required";
 const OUTSIDE_ROOT: &str = "outside_root";
 const NOT_FOUND: &str = "not_found";
+const OFFSET_MISMATCH: &str = "offset_mismatch";
+const TRANSFER_NOT_RUNNING: &str = "transfer_not_running";
+const TRANSFER_CLOSED: &str = "transfer_closed";
+const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
 const RANGE_NOT_SATISFIABLE: &str = "range_not_satisfiable";
 const RATE_LIMITED: &str = "rate_limited";
 const INCOMPATIBLE_PROTOCOL: &str = "incompatible_protocol";
@@ -2315,6 +2617,7 @@ fn rate_limited(retry_after_seconds: u64) -> Response {
             retry_after_seconds: Some(retry_after_seconds),
             host_protocol_version: None,
             supported_protocol_versions: None,
+            bytes: None,
         },
     })
     .expect("an API response serializes");
@@ -2352,6 +2655,7 @@ fn range_not_satisfiable(size: u64) -> Response {
             retry_after_seconds: None,
             host_protocol_version: None,
             supported_protocol_versions: None,
+            bytes: None,
         },
     })
     .expect("an API response serializes");
@@ -2369,6 +2673,60 @@ fn not_found(message: &str) -> Response {
     error(StatusCode::NOT_FOUND, NOT_FOUND, message)
 }
 
+/// A 409 `offset_mismatch` error in the contract's error envelope (issue #114,
+/// docs/host-api.md §6.4): a PUT started at a different byte count than the
+/// Host holds. The error body carries the Host's true `bytes`, the one place
+/// the envelope adds this field.
+fn offset_mismatch(bytes: u64) -> Response {
+    let body = serde_json::to_vec(&ErrorEnvelope {
+        error: ApiError {
+            code: OFFSET_MISMATCH,
+            message: format!("The Host holds {bytes} bytes; the PUT started elsewhere."),
+            retry_after_seconds: None,
+            host_protocol_version: None,
+            supported_protocol_versions: None,
+            bytes: Some(bytes),
+        },
+    })
+    .expect("an API response serializes");
+    Response::builder()
+        .status(StatusCode::CONFLICT)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .expect("a static header set builds")
+}
+
+/// A 409 `transfer_not_running` error in the contract's error envelope (issue
+/// #114, docs/host-api.md §6.4): a PUT to a queued or paused Transfer.
+fn transfer_not_running() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        TRANSFER_NOT_RUNNING,
+        "The Transfer is not running; resume it with POST /api/receive first.",
+    )
+}
+
+/// A 409 `transfer_closed` error in the contract's error envelope (issue #114,
+/// docs/host-api.md §6.4): a PUT to a finished, failed or cancelled Transfer.
+fn transfer_closed() -> Response {
+    error(
+        StatusCode::CONFLICT,
+        TRANSFER_CLOSED,
+        "The Transfer is closed.",
+    )
+}
+
+/// A 413 `payload_too_large` error in the contract's error envelope (issue
+/// #114, docs/host-api.md §6.4): the body exceeds the declared size.
+fn payload_too_large() -> Response {
+    error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        PAYLOAD_TOO_LARGE,
+        "The body exceeds the declared size.",
+    )
+}
+
 /// The contract's error envelope (docs/host-api.md §1).
 #[derive(Serialize)]
 struct ErrorEnvelope {
@@ -2379,6 +2737,10 @@ struct ErrorEnvelope {
 struct ApiError {
     code: &'static str,
     message: String,
+    /// Present only on `offset_mismatch` (issue #114, docs/host-api.md §6.4):
+    /// the true byte count the Host holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<u64>,
     /// Present only on `rate_limited` (issue #57): the seconds to wait, matching
     /// the `Retry-After` header.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2401,6 +2763,7 @@ fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
             error: ApiError {
                 code,
                 message: message.to_string(),
+                bytes: None,
                 retry_after_seconds: None,
                 host_protocol_version: None,
                 supported_protocol_versions: None,
