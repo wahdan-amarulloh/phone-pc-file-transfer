@@ -8,146 +8,16 @@
 
 mod harness;
 
-use harness::TestHost;
+use harness::{
+    file_holding, files_under, pair_companion, payload, post_receive, put_at, receive_body,
+    resume_query, TestHost,
+};
 use serde_json::Value;
 use std::time::{Duration, Instant};
-
-/// Pairs a Companion App Device through `POST /api/pair` (Approval off) and
-/// returns its `device_id` and the one-time `device_token` (docs/host-api.md
-/// §4.2). The session cookie lands in the client's jar.
-async fn pair_companion(host: &TestHost, device_name: &str) -> (String, String) {
-    let response = host
-        .client()
-        .post(format!("{}/api/pair", host.url()))
-        .json(&serde_json::json!({
-            "client": "companion",
-            "protocol_version": 1,
-            "device_name": device_name,
-            "model": device_name,
-        }))
-        .send()
-        .await
-        .expect("POST /api/pair reaches the Host");
-    assert_eq!(
-        response.status().as_u16(),
-        200,
-        "the Companion App pairs immediately with Approval off"
-    );
-    let body: Value = response.json().await.expect("the pair body is JSON");
-    let device_id = body["device"]["device_id"]
-        .as_str()
-        .expect("the pair body carries a device_id")
-        .to_string();
-    let device_token = body["device_token"]
-        .as_str()
-        .expect("a new Companion Device is minted a device_token")
-        .to_string();
-    (device_id, device_token)
-}
-
-/// The JSON body of `POST /api/receive` (docs/host-api.md §6.3) for the given
-/// identity; `source_path` and `folder` are optional.
-fn receive_body(
-    name: &str,
-    size: u64,
-    modified_ms: u64,
-    source_path: Option<&str>,
-    folder: Option<&str>,
-) -> Value {
-    let mut body = serde_json::json!({
-        "name": name,
-        "size": size,
-        "modified_ms": modified_ms,
-    });
-    if let Some(source_path) = source_path {
-        body["source_path"] = serde_json::Value::String(source_path.to_string());
-    }
-    if let Some(folder) = folder {
-        body["folder"] = serde_json::Value::String(folder.to_string());
-    }
-    body
-}
-
-/// Sends `POST /api/receive` with the cookie jar's Session.
-async fn post_receive(host: &TestHost, body: &Value) -> (u16, Value) {
-    let response = host
-        .client()
-        .post(format!("{}/api/receive", host.url()))
-        .json(body)
-        .send()
-        .await
-        .expect("POST /api/receive reaches the Host");
-    let status = response.status().as_u16();
-    let json: Value = response.json().await.expect("the receive body is JSON");
-    (status, json)
-}
-
-/// Percent-encodes one query value the way the contract's examples spell them
-/// (`%20` for a space), so the Host's literal-`+` path rule is respected.
-fn encode_component(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
-/// Sends `GET /api/receive/resume` with the cookie jar's Session.
-async fn resume_query(
-    host: &TestHost,
-    name: &str,
-    size: u64,
-    modified_ms: u64,
-    source_path: Option<&str>,
-    folder: Option<&str>,
-) -> (u16, Value) {
-    let mut query = format!(
-        "name={}&size={size}&modified_ms={modified_ms}",
-        encode_component(name)
-    );
-    if let Some(source_path) = source_path {
-        query.push_str(&format!("&source_path={}", encode_component(source_path)));
-    }
-    if let Some(folder) = folder {
-        query.push_str(&format!("&folder={}", encode_component(folder)));
-    }
-    let response = host
-        .client()
-        .get(format!("{}/api/receive/resume?{query}", host.url()))
-        .send()
-        .await
-        .expect("GET /api/receive/resume reaches the Host");
-    let status = response.status().as_u16();
-    let json: Value = response.json().await.expect("the resume body is JSON");
-    (status, json)
-}
 
 /// The error code of a contract error envelope.
 fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
-}
-
-/// Every regular file under `root`, recursively. Used to observe that the
-/// Receive Folder holds no new Partial — a filesystem fact, not an internal
-/// layout.
-fn files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            found.extend(files_under(&path));
-        } else if path.is_file() {
-            found.push(path);
-        }
-    }
-    found
 }
 
 /// The `root_id` of the only Shared Folder, read from `GET /api/roots`.
@@ -292,11 +162,6 @@ async fn put_with_offset(
     (status, json)
 }
 
-/// `PUT /api/receive/{transfer_id}` at the exact offset.
-async fn put_at(host: &TestHost, transfer_id: &str, offset: u64, body: &[u8]) -> (u16, Value) {
-    put_with_offset(host, transfer_id, Some(&offset.to_string()), body).await
-}
-
 /// Sends `GET /api/receive/{transfer_id}` with the cookie jar's Session.
 async fn get_receive(host: &TestHost, transfer_id: &str) -> (u16, Value) {
     let response = host
@@ -314,22 +179,6 @@ async fn get_receive(host: &TestHost, transfer_id: &str) -> (u16, Value) {
 /// on `offset_mismatch`.
 fn error_bytes(body: &Value) -> Option<u64> {
     body["error"]["bytes"].as_u64()
-}
-
-/// A deterministic payload: `len` bytes, each `seed` advanced by its index, so
-/// a misplaced or reordered byte is visible to an exact comparison.
-fn payload(len: usize, seed: u8) -> Vec<u8> {
-    (0..len)
-        .map(|index| seed.wrapping_add(index as u8))
-        .collect()
-}
-
-/// The one file under the Temporary Receive Folder whose content is exactly
-/// `bytes` — a filesystem fact, without naming the Host's internal layout.
-fn file_holding(root: &std::path::Path, bytes: &[u8]) -> Option<std::path::PathBuf> {
-    files_under(root)
-        .into_iter()
-        .find(|path| std::fs::read(path).is_ok_and(|content| content == bytes))
 }
 
 /// Sends `DELETE /api/receive/{transfer_id}` with the cookie jar's Session,
