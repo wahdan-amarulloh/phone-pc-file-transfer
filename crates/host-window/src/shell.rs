@@ -257,6 +257,14 @@ impl Shell {
         &self.observed.pending_pairing_requests
     }
 
+    /// The active Transfers the observation poll last read from the control
+    /// face (issue #131): `running` and `paused` rows only, empty while the
+    /// Host is stopped.
+    #[cfg(test)]
+    pub fn active_transfers(&self) -> &[crate::ObservedTransfer] {
+        &self.observed.active_transfers
+    }
+
     /// The adapter the Connection screen currently selects, once the Host's
     /// adapter list has loaded: the snapshot's selection, refreshed by the
     /// observation poll (issue #102).
@@ -1887,5 +1895,170 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    // ---- the active Transfers in the observed snapshot (issue #131) ----
+
+    /// Issue #131, criterion 1: a `running` download started through the
+    /// network face appears in the Shell's observed snapshot with the fields
+    /// the Stop-confirm dialog renders — name, direction, bytes, size, state,
+    /// Device display name and the Folder Transfer id — in the control face's
+    /// order. The rows come from the observation poll, so the test reads
+    /// `Shell::observed` only; the transfer registry is never touched.
+    #[gpui_kit::test]
+    async fn a_running_download_is_observed_with_its_fields(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let fixture = open_shell_with_in_flight_download(
+            cx,
+            "VID_20261128_174201.mp4",
+            &vec![b'x'; 8 * 1024 * 1024],
+        );
+        let InFlightDownloadFixture {
+            shell: test_shell,
+            host,
+            download,
+            ..
+        } = fixture;
+        let TestShell {
+            window,
+            shell,
+            runtime,
+            ..
+        } = test_shell;
+
+        // The observation poll carries the running row into the snapshot.
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            !shell.read(cx).active_transfers().is_empty()
+        })
+        .await;
+
+        // The row's fields match the control face's record, read through the
+        // same seam for the comparison values only.
+        let control = {
+            let host = Arc::clone(&host);
+            runtime.block_on(async move {
+                host.lock()
+                    .await
+                    .transfers()
+                    .into_iter()
+                    .next()
+                    .expect("the control face holds the running row")
+            })
+        };
+        let device_name = {
+            let host = Arc::clone(&host);
+            runtime
+                .block_on(async move { host.lock().await.connected_devices() })
+                .into_iter()
+                .next()
+                .expect("the downloading Device is connected")
+                .display_name
+        };
+        let observed = cx.read(|cx| shell.read(cx).active_transfers()[0].clone());
+        assert_eq!(observed.transfer_id, control.transfer_id);
+        assert_eq!(
+            observed.name, control.name,
+            "the row's name is the file's name under its Shared Folder"
+        );
+        assert_eq!(
+            observed.direction, control.direction,
+            "the dialog renders the direction word"
+        );
+        assert!(
+            observed.bytes > 0 && observed.bytes <= control.size,
+            "the row carries the bytes read so far: {}",
+            observed.bytes
+        );
+        assert_eq!(observed.size, control.size);
+        assert_eq!(
+            download.size, control.size,
+            "the in-flight download reports the same size as the row"
+        );
+        assert_eq!(observed.state, "running");
+        assert_eq!(
+            observed.folder_transfer_id, control.folder_transfer_id,
+            "a single-file download carries no Folder Transfer id"
+        );
+        assert_eq!(
+            observed.device_name, device_name,
+            "the Device's display name is resolved from the connected Devices"
+        );
+    }
+
+    /// Issue #131, criterion 2: a row's byte count advancing shows up in a
+    /// later observation round — the 200 ms poll is the update path, no new
+    /// feed subscription. The test moves the bytes through the same in-flight
+    /// download and waits for the snapshot to follow.
+    #[gpui_kit::test]
+    async fn an_observed_row_advances_after_bytes_move(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let mut fixture =
+            open_shell_with_in_flight_download(cx, "advance.bin", &vec![b'y'; 8 * 1024 * 1024]);
+        let TestShell { window, shell, .. } = fixture.shell;
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            !shell.read(cx).active_transfers().is_empty()
+        })
+        .await;
+        let before = cx.read(|cx| shell.read(cx).active_transfers()[0].bytes);
+
+        // More bytes move on the in-flight download; the next poll round must
+        // carry the new count.
+        fixture.download.read_more(1024 * 1024);
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            shell.read(cx).active_transfers()[0].bytes > before
+        })
+        .await;
+    }
+
+    /// Issue #131, criterion 3: `done`, `failed` and `cancelled` are not
+    /// active — a finished download leaves the snapshot's list empty on the
+    /// next round, and with the Host stopped the list stays empty.
+    #[gpui_kit::test]
+    async fn only_running_and_paused_rows_are_observed_active(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.executor().allow_parking();
+        let mut fixture =
+            open_shell_with_in_flight_download(cx, "quick.bin", &vec![b'z'; 8 * 1024 * 1024]);
+        let TestShell {
+            window,
+            shell,
+            runtime,
+            ..
+        } = fixture.shell;
+
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            !shell.read(cx).active_transfers().is_empty()
+        })
+        .await;
+
+        // Let the download finish: the row turns `done`, and the next
+        // observation round drops it from the active list.
+        loop {
+            let read = fixture.download.read_more(64 * 1024);
+            if read == 0 {
+                break;
+            }
+        }
+        cx.wait_for(window, Duration::from_secs(5), |_, cx| {
+            shell.read(cx).active_transfers().is_empty()
+        })
+        .await;
+
+        // Stop: the Run State's Transfers clear, and the list stays empty.
+        click_server_toggle(cx, window);
+        wait_for_server_state(cx, &shell, |state| matches!(state, ServerState::Stopped));
+        past_poll_rounds(cx, 2).await;
+        assert!(
+            cx.read(|cx| shell.read(cx).active_transfers().is_empty()),
+            "a stopped Host observes no active Transfers"
+        );
+        // The control face agrees, read through the same seam.
+        let host = Arc::clone(&fixture.host);
+        assert!(
+            runtime.block_on(async move { host.lock().await.transfers().is_empty() }),
+            "the Stop cleared the Run State's Transfers"
+        );
     }
 }

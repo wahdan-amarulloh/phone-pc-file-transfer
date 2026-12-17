@@ -29,6 +29,7 @@ pub mod qr;
 pub(crate) mod screens;
 pub(crate) mod shell;
 pub(crate) mod snapshot;
+pub(crate) mod transfer_text;
 pub mod widgets;
 
 pub use shell::run;
@@ -42,7 +43,7 @@ pub(crate) use shell::{
 };
 pub(crate) use snapshot::ObservedState;
 #[cfg(test)]
-pub(crate) use snapshot::{ADAPTER_OBSERVATION_ROUNDS, OBSERVATION_INTERVAL};
+pub(crate) use snapshot::{ObservedTransfer, ADAPTER_OBSERVATION_ROUNDS, OBSERVATION_INTERVAL};
 
 // The crate-root names the test harness reaches through `use super::*`
 // (`test_support.rs`), kept here so no sibling file needs an edit.

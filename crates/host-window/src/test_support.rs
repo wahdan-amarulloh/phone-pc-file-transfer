@@ -590,3 +590,200 @@ pub(crate) fn runtime_concurrency(runtime: &tokio::runtime::Runtime, host: &Shar
     let host = Arc::clone(host);
     runtime.block_on(async move { host.lock().await.concurrency() })
 }
+
+/// A download in flight over raw TCP (issue #131): the test holds the
+/// connection open and reads the body only when it wants the Transfer's byte
+/// count to move, because the Host cannot write past a full socket buffer.
+/// The `Connection: close` request makes the body end with EOF.
+pub(crate) struct InFlightDownload {
+    reader: std::io::BufReader<std::net::TcpStream>,
+    /// The file's size, from the response's `Content-Length`.
+    pub(crate) size: u64,
+    /// How many body bytes this side has read so far.
+    pub(crate) held: u64,
+}
+
+impl InFlightDownload {
+    /// Reads up to `bytes` more body bytes, blocking until they arrive (the
+    /// socket has a read timeout so a stalled Host fails the test instead of
+    /// hanging it), and returns how many arrived.
+    pub(crate) fn read_more(&mut self, bytes: usize) -> u64 {
+        use std::io::Read as _;
+
+        let mut buf = vec![0u8; bytes];
+        let mut read = 0;
+        while read < bytes {
+            match self.reader.read(&mut buf[read..]) {
+                Ok(0) => break,
+                Ok(count) => read += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => panic!("the in-flight download stays readable: {error}"),
+            }
+        }
+        self.held += read as u64;
+        read as u64
+    }
+}
+
+/// One open window with a real Host serving a temporary Shared Folder that
+/// contains a single file, plus a download of that file left in flight so the
+/// observation loop has a `running` Transfer row to report (issue #131).
+pub(crate) struct InFlightDownloadFixture {
+    pub(crate) shell: TestShell,
+    pub(crate) host: SharedHost,
+    pub(crate) download: InFlightDownload,
+    /// Keeps the settings folder alive for the whole test.
+    pub(crate) _app_data: TempDir,
+    /// Keeps the Shared Folder (and its file) alive for the whole test.
+    pub(crate) _shared: TempDir,
+}
+
+/// Opens the window around a real Host on an ephemeral port, seeds one
+/// `running` `host_to_device` Transfer by downloading `name` through the
+/// network face with a Web Client Session, and leaves the response body
+/// unread past a small prefix (issue #131). Tests never reach the registry
+/// and never write the settings file directly: the Shared Folder is seeded
+/// through the control face, and the Transfer arrives through `GET
+/// /api/files`.
+pub(crate) fn open_shell_with_in_flight_download(
+    cx: &mut TestAppContext,
+    name: &str,
+    contents: &[u8],
+) -> InFlightDownloadFixture {
+    let app_data = TempDir::new().expect("the temporary app-data folder should exist");
+    let (shared_base, shared) = temp_subfolder("Shared");
+    std::fs::write(shared.join(name), contents).expect("the Shared Folder file should be written");
+    seed_shared_folder(app_data.path(), &shared);
+
+    let (test_shell, host) = open_shell_window_with_password_store(cx, app_data.path());
+    let window = test_shell.window;
+    let shell = test_shell.shell.clone();
+    let runtime = Arc::clone(&test_shell.runtime);
+    set_approval(&runtime, &host, false);
+
+    click_server_toggle(cx, window);
+    wait_for_server_state(cx, &shell, |state| state.is_running());
+    let url = cx.read(|cx| {
+        shell
+            .read(cx)
+            .server_state()
+            .url()
+            .expect("the running Host reports its URL")
+            .to_string()
+    });
+
+    let pair = post_pair(&runtime, &url);
+    assert_eq!(pair.status, 200, "Approval is off, so the pair is admitted");
+    let cookie = pair
+        .cookie
+        .as_deref()
+        .expect("an admitted pair sets a Session cookie")
+        .split(';')
+        .next()
+        .expect("the cookie starts with its name=value pair")
+        .to_string();
+    let root_id = shared_root_id(&runtime, &url, &cookie, "Shared");
+
+    let mut download = open_download(&url, &root_id, name, &cookie);
+    download.read_more(4 * 1024);
+
+    InFlightDownloadFixture {
+        shell: test_shell,
+        host,
+        download,
+        _app_data: app_data,
+        _shared: shared_base,
+    }
+}
+
+/// The `root_id` of the named Shared Folder, read from `GET /api/roots` with
+/// the Web Client's Session cookie (issue #131).
+fn shared_root_id(
+    runtime: &tokio::runtime::Runtime,
+    url: &str,
+    cookie: &str,
+    name: &str,
+) -> String {
+    let client = reqwest::Client::builder()
+        .build()
+        .expect("an HTTP client should build");
+    runtime.block_on(async {
+        let response = client
+            .get(format!("{url}/api/roots"))
+            .header(reqwest::header::COOKIE, cookie)
+            .send()
+            .await
+            .expect("GET /api/roots reaches the Host");
+        let body = response
+            .json::<serde_json::Value>()
+            .await
+            .expect("the roots body is JSON (docs/host-api.md)");
+        body["roots"]
+            .as_array()
+            .expect("the roots response carries an array")
+            .iter()
+            .find(|root| root["name"] == name)
+            .unwrap_or_else(|| panic!("the Shared Folder {name:?} is listed"))["root_id"]
+            .as_str()
+            .expect("each root carries a root_id")
+            .to_string()
+    })
+}
+
+/// Opens a raw `GET` for one Shared Folder file and returns the response with
+/// its body unread past the response head (issue #131). The read timeout
+/// turns a stalled Host into a test failure rather than a hang.
+fn open_download(url: &str, root_id: &str, name: &str, cookie: &str) -> InFlightDownload {
+    use std::io::{BufRead as _, Write as _};
+
+    let addr = url.trim_start_matches("http://").to_string();
+    let stream = std::net::TcpStream::connect(&addr).expect("the Host is listening");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("the download connection carries a read timeout");
+    let mut stream = stream;
+    let request = format!(
+        "GET /api/files/{root_id}/{name} HTTP/1.1\r\n\
+         Host: {addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .expect("the download request is written");
+
+    let mut reader = std::io::BufReader::new(stream);
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("the download response head arrives");
+        assert!(
+            !line.is_empty(),
+            "the response head ends before its blank line"
+        );
+        head.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    let status = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split(' ')
+        .nth(1)
+        .unwrap_or("0");
+    assert_eq!(status, "200", "a full download answers 200: {head}");
+    let size = head
+        .to_ascii_lowercase()
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .expect("the download response reports its Content-Length");
+
+    InFlightDownload {
+        reader,
+        size,
+        held: 0,
+    }
+}

@@ -5,7 +5,7 @@
 use gpui_kit::Context;
 use host_core::{
     default_adapter, ConnectedDevice, NetworkAdapter, PairingToken, PendingPairingRequest,
-    DEFAULT_CONCURRENCY, DEFAULT_PORT,
+    TransferRecord, DEFAULT_CONCURRENCY, DEFAULT_PORT,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +51,12 @@ pub(crate) struct ObservedState {
     /// (issue #79), as the Devices screen lists them (#49). Empty while the
     /// Host is stopped, because Stop ends every Session.
     pub(crate) connected_devices: Vec<ConnectedDevice>,
+    /// The active Transfers — `running` and `paused` only — in the control
+    /// face's order (issue #131): the rows the Stop-confirm dialog lists,
+    /// filled from `Host::transfers()` on every poll. `done`, `failed` and
+    /// `cancelled` rows are never active, and Stop clears the Run State's
+    /// Transfers, so the list empties on its own.
+    pub(crate) active_transfers: Vec<ObservedTransfer>,
     /// The Shared Folders as the control face reports them (issue #81), the
     /// list the Settings card renders rows from. Settings outlive the run, so
     /// the list keeps showing while the Host is stopped.
@@ -93,6 +99,64 @@ pub(crate) struct ObservedState {
     pub(crate) connection_url: Option<String>,
 }
 
+/// One active Transfer as the window observes it (issue #131): what the
+/// Stop-confirm dialog renders, read from the control face's Transfer record
+/// (`docs/host-api.md` §8.1) and the connected Devices. The rows are a copy,
+/// never a live handle: every poll replaces them, so a row that advances bytes
+/// shows the new count on the next round.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedTransfer {
+    /// The opaque Transfer id (docs/host-api.md §1).
+    pub(crate) transfer_id: String,
+    /// The file's name, or `final_name` when the record's `name` is empty.
+    pub(crate) name: String,
+    /// `"host_to_device"` or `"device_to_host"` (docs/host-api.md §8.1).
+    pub(crate) direction: &'static str,
+    /// The file position the Transfer has reached, in bytes.
+    pub(crate) bytes: u64,
+    /// The file's size in bytes, as the record reports it.
+    pub(crate) size: u64,
+    /// The row's state, `"running"` or `"paused"` — the only states kept.
+    pub(crate) state: &'static str,
+    /// The Folder Transfer group id, `None` for a single-file Transfer.
+    pub(crate) folder_transfer_id: Option<String>,
+    /// The Device's display name, resolved from the control face's connected
+    /// Devices; empty when the Device is unknown.
+    pub(crate) device_name: String,
+}
+
+/// The active rows among the control face's Transfer records (issue #131):
+/// `running` and `paused` only, in the control face's order, with the Device's
+/// display name resolved from `devices`. `done`, `failed` and `cancelled` rows
+/// are not active because a Stop would not abort them.
+fn observe_transfers(
+    records: &[TransferRecord],
+    devices: &[ConnectedDevice],
+) -> Vec<ObservedTransfer> {
+    records
+        .iter()
+        .filter(|record| matches!(record.state, "running" | "paused"))
+        .map(|record| ObservedTransfer {
+            transfer_id: record.transfer_id.clone(),
+            name: if record.name.is_empty() {
+                record.final_name.clone()
+            } else {
+                record.name.clone()
+            },
+            direction: record.direction,
+            bytes: record.bytes,
+            size: record.size,
+            state: record.state,
+            folder_transfer_id: record.folder_transfer_id.clone(),
+            device_name: devices
+                .iter()
+                .find(|device| device.device_id == record.device_id)
+                .map(|device| device.display_name.clone())
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
 impl Default for ObservedState {
     /// The snapshot before the first poll: everything unset, with the
     /// concurrency at the limit a fresh Host reports, so the field's first
@@ -102,6 +166,7 @@ impl Default for ObservedState {
             approval_required: false,
             pending_pairing_requests: Vec::new(),
             connected_devices: Vec::new(),
+            active_transfers: Vec::new(),
             shared_folders: Vec::new(),
             receive_folder: None,
             concurrency: DEFAULT_CONCURRENCY,
@@ -125,6 +190,7 @@ impl ObservedState {
         self.approval_required = cheap.approval_required;
         self.pending_pairing_requests = cheap.pending_pairing_requests;
         self.connected_devices = cheap.connected_devices;
+        self.active_transfers = cheap.active_transfers;
         self.shared_folders = cheap.shared_folders;
         self.receive_folder = cheap.receive_folder;
         self.concurrency = cheap.concurrency;
@@ -142,6 +208,7 @@ struct ControlFaceObservation {
     approval_required: bool,
     pending_pairing_requests: Vec<PendingPairingRequest>,
     connected_devices: Vec<ConnectedDevice>,
+    active_transfers: Vec<ObservedTransfer>,
     shared_folders: Vec<PathBuf>,
     receive_folder: Option<PathBuf>,
     concurrency: u32,
@@ -168,10 +235,13 @@ struct AdapterObservation {
 /// for the lock.
 async fn observe_control_face(host: &SharedHost) -> ControlFaceObservation {
     let host = host.lock().await;
+    let connected_devices = host.connected_devices();
+    let active_transfers = observe_transfers(&host.transfers(), &connected_devices);
     ControlFaceObservation {
         approval_required: host.approval_required(),
         pending_pairing_requests: host.pending_pairing_requests(),
-        connected_devices: host.connected_devices(),
+        connected_devices,
+        active_transfers,
         shared_folders: host.shared_folders(),
         receive_folder: host.receive_folder(),
         concurrency: host.concurrency(),
@@ -315,5 +385,90 @@ impl Observation {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One control-face Transfer record with the fields the active-row filter
+    /// reads (issue #131).
+    fn record(
+        transfer_id: &str,
+        state: &'static str,
+        name: &str,
+        final_name: &str,
+        device_id: &str,
+    ) -> TransferRecord {
+        TransferRecord {
+            transfer_id: transfer_id.to_string(),
+            direction: "host_to_device",
+            name: name.to_string(),
+            final_name: final_name.to_string(),
+            final_folder: String::new(),
+            size: 100,
+            bytes: 62,
+            state,
+            reason: None,
+            device_id: device_id.to_string(),
+            folder_transfer_id: None,
+            created_ms: 0,
+        }
+    }
+
+    /// One connected Device with a display name (issue #131).
+    fn device(device_id: &str, display_name: &str) -> ConnectedDevice {
+        ConnectedDevice {
+            device_id: device_id.to_string(),
+            display_name: display_name.to_string(),
+            kind: "web".to_string(),
+            remote_addr: "127.0.0.1:0".to_string(),
+        }
+    }
+
+    /// Issue #131, criterion 3: only `running` and `paused` rows are active;
+    /// `done`, `failed` and `cancelled` are dropped, in the control face's
+    /// order.
+    #[test]
+    fn only_running_and_paused_rows_are_active() {
+        let records = vec![
+            record("t1", "running", "a.bin", "a.bin", "d1"),
+            record("t2", "done", "b.bin", "b.bin", "d1"),
+            record("t3", "paused", "c.bin", "c.bin", "d1"),
+            record("t4", "failed", "d.bin", "d.bin", "d1"),
+            record("t5", "cancelled", "e.bin", "e.bin", "d1"),
+        ];
+        let observed = observe_transfers(&records, &[]);
+        let ids: Vec<&str> = observed
+            .iter()
+            .map(|row| row.transfer_id.as_str())
+            .collect();
+        assert_eq!(ids, ["t1", "t3"], "only running and paused are active");
+    }
+
+    /// Issue #131, criterion 1: an empty `name` falls back to `final_name`.
+    #[test]
+    fn an_empty_name_falls_back_to_the_final_name() {
+        let records = vec![record("t1", "running", "", "final.bin", "d1")];
+        let observed = observe_transfers(&records, &[]);
+        assert_eq!(observed[0].name, "final.bin");
+    }
+
+    /// Issue #131, criterion 1: the Device's display name is resolved from the
+    /// connected Devices; an unknown Device falls back to an empty name.
+    #[test]
+    fn the_device_display_name_is_resolved_from_the_connected_devices() {
+        let records = vec![
+            record("t1", "running", "a.bin", "a.bin", "d1"),
+            record("t2", "running", "b.bin", "b.bin", "unknown"),
+        ];
+        let devices = vec![device("d1", "Pixel 6a")];
+        let observed = observe_transfers(&records, &devices);
+        assert_eq!(observed[0].device_name, "Pixel 6a");
+        assert_eq!(
+            observed[1].device_name, "",
+            "an unknown Device falls back to an empty name"
+        );
     }
 }
