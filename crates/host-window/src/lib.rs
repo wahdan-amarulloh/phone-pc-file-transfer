@@ -11,16 +11,16 @@
 //! Toggle), the nav list and the plain-HTTP notice pinned at the bottom.
 //! Explorer is the default screen; the Connection nav item switches the main
 //! area to the Connection screen (adapter picker, port field and address
-//! field) and the Settings nav item to the Settings screen (Shared Folders,
-//! Receive Folder, Transfer limit);
-//! Devices stays inert until #49.
+//! field), the Devices nav item to the Devices screen (the connected Devices
+//! with Rename/Revoke and the waiting Pairing requests with Deny/Approve,
+//! #49) and the Settings nav item to the Settings screen (Shared Folders,
+//! Receive Folder, Transfer limit).
 //!
 //! The shell observes the Host's control face from the background runtime —
 //! one poll, one snapshot, one notification path (issues #84, #102): the
-//! Approval state, the pending Pairing requests, the Shared Folders, the
-//! Receive Folder, the Transfer limit, the password state and the Pairing
-//! Token all come from that snapshot, which the Devices screen (#49) will
-//! extend with connected Devices.
+//! Approval state, the pending Pairing requests, the connected Devices, the
+//! Shared Folders, the Receive Folder, the Transfer limit, the password state
+//! and the Pairing Token all come from that snapshot.
 
 pub(crate) mod approval_dialog;
 pub mod colors;

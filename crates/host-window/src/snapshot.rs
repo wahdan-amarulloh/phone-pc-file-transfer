@@ -4,8 +4,8 @@
 
 use gpui_kit::Context;
 use host_core::{
-    default_adapter, NetworkAdapter, PairingToken, PendingPairingRequest, DEFAULT_CONCURRENCY,
-    DEFAULT_PORT,
+    default_adapter, ConnectedDevice, NetworkAdapter, PairingToken, PendingPairingRequest,
+    DEFAULT_CONCURRENCY, DEFAULT_PORT,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,11 +32,11 @@ pub(crate) const OBSERVATION_INTERVAL: Duration = Duration::from_millis(200);
 /// never sees a stale list after acting.
 pub(crate) const ADAPTER_OBSERVATION_ROUNDS: u32 = 10;
 
-/// Pairing requests, and the control-face values the cards mirror. One poll on
-/// the background runtime fills one snapshot and notifies the entity only when
-/// it changes, so the values this snapshot carries are never copied into the
-/// shell as lasting mirrors — every card reads them from here; the Devices
-/// screen (#49) extends this same snapshot with connected Devices.
+/// Pairing requests, the connected Devices, and the control-face values the
+/// cards mirror. One poll on the background runtime fills one snapshot and
+/// notifies the entity only when it changes, so the values this snapshot
+/// carries are never copied into the shell as lasting mirrors — every card and
+/// the Devices screen (#49) read them from here.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ObservedState {
     /// Whether the Host requires Approval for a new Device while no password is
@@ -47,6 +47,10 @@ pub(crate) struct ObservedState {
     /// them (issue #78). Empty while the Host is stopped: `Host::stop` clears
     /// the run's Pairing requests (issue #58).
     pub(crate) pending_pairing_requests: Vec<PendingPairingRequest>,
+    /// The Devices with a live Session, in the control face's stable order
+    /// (issue #79), as the Devices screen lists them (#49). Empty while the
+    /// Host is stopped, because Stop ends every Session.
+    pub(crate) connected_devices: Vec<ConnectedDevice>,
     /// The Shared Folders as the control face reports them (issue #81), the
     /// list the Settings card renders rows from. Settings outlive the run, so
     /// the list keeps showing while the Host is stopped.
@@ -97,6 +101,7 @@ impl Default for ObservedState {
         Self {
             approval_required: false,
             pending_pairing_requests: Vec::new(),
+            connected_devices: Vec::new(),
             shared_folders: Vec::new(),
             receive_folder: None,
             concurrency: DEFAULT_CONCURRENCY,
@@ -119,6 +124,7 @@ impl ObservedState {
     fn merge_control_face(&mut self, cheap: ControlFaceObservation) {
         self.approval_required = cheap.approval_required;
         self.pending_pairing_requests = cheap.pending_pairing_requests;
+        self.connected_devices = cheap.connected_devices;
         self.shared_folders = cheap.shared_folders;
         self.receive_folder = cheap.receive_folder;
         self.concurrency = cheap.concurrency;
@@ -135,6 +141,7 @@ impl ObservedState {
 struct ControlFaceObservation {
     approval_required: bool,
     pending_pairing_requests: Vec<PendingPairingRequest>,
+    connected_devices: Vec<ConnectedDevice>,
     shared_folders: Vec<PathBuf>,
     receive_folder: Option<PathBuf>,
     concurrency: u32,
@@ -164,6 +171,7 @@ async fn observe_control_face(host: &SharedHost) -> ControlFaceObservation {
     ControlFaceObservation {
         approval_required: host.approval_required(),
         pending_pairing_requests: host.pending_pairing_requests(),
+        connected_devices: host.connected_devices(),
         shared_folders: host.shared_folders(),
         receive_folder: host.receive_folder(),
         concurrency: host.concurrency(),

@@ -489,6 +489,49 @@ pub(crate) fn connected_devices(
     })
 }
 
+/// Turns Approval on or off through the control face, off the Host's own
+/// runtime, so a test can pair a Web Client through either path (issue #49).
+pub(crate) fn set_approval(runtime: &tokio::runtime::Runtime, host: &SharedHost, required: bool) {
+    let host = Arc::clone(host);
+    runtime.block_on(async move {
+        host.lock().await.set_approval_required(required);
+    });
+}
+
+/// `GET /api/session` with the `Set-Cookie` value a Pairing returned
+/// (docs/host-api.md §4.5), off the Host's own runtime (issue #49): the
+/// status and the JSON body.
+pub(crate) fn get_session(
+    runtime: &tokio::runtime::Runtime,
+    url: &str,
+    session_cookie: &str,
+) -> (u16, serde_json::Value) {
+    // A `Set-Cookie` value carries attributes after the first `;`; only the
+    // `host_session=…` pair is sent back on the request.
+    let cookie = session_cookie
+        .split(';')
+        .next()
+        .unwrap_or(session_cookie)
+        .to_string();
+    let client = reqwest::Client::builder()
+        .build()
+        .expect("an HTTP client should build");
+    runtime.block_on(async {
+        let response = client
+            .get(format!("{url}/api/session"))
+            .header(reqwest::header::COOKIE, cookie)
+            .send()
+            .await
+            .expect("GET /api/session reaches the Host");
+        let status = response.status().as_u16();
+        let body = response
+            .json::<serde_json::Value>()
+            .await
+            .expect("the response body is JSON (docs/host-api.md)");
+        (status, body)
+    })
+}
+
 /// A folder on the Host: a fresh temporary directory with a named
 /// subfolder, the shape the settings tests need for Shared Folders and
 /// Receive Folder picks (issue #82).

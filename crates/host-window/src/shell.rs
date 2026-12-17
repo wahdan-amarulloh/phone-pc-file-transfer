@@ -73,6 +73,9 @@ pub enum Screen {
     Explorer,
     /// The Connection screen (adapter, port and address fields).
     Connection,
+    /// The Devices screen (the connected-Device rows with Rename/Revoke and
+    /// the waiting rows with Deny/Approve; #49).
+    Devices,
     /// The Settings screen (the Shared Folders, Receive Folder, Transfers and
     /// General cards).
     Settings,
@@ -130,6 +133,10 @@ pub struct Shell {
     /// The Connection screen's own state (issue #103): the adapter menu, the
     /// port draft and its error, and the QR the card last drew.
     pub(crate) connection: screens::connection::ConnectionScreen,
+    /// The Devices screen's own state (#49): the inline rename draft and its
+    /// focus. The rows the screen renders come from [`Self::observed`]; the
+    /// handlers the screen's buttons drive live in `screens/devices.rs`.
+    pub(crate) devices: screens::devices::DevicesScreen,
     /// Set by the events that can change the adapter values (a successful
     /// Start, a Stop, a new selection, the adapter menu opening) and cleared
     /// by the observation loop, which then re-reads them on its next round
@@ -218,6 +225,7 @@ impl Shell {
             server: ServerState::Stopped,
             screen: Screen::Explorer,
             connection: screens::connection::ConnectionScreen::new(cx),
+            devices: screens::devices::DevicesScreen::new(cx),
             adapter_refresh_requested,
             firewall_tip_visible: false,
             boot_decision_made: false,
@@ -498,11 +506,13 @@ impl Shell {
             )
     }
 
-    /// The sidebar's nav list: Explorer, Connection and Settings switch the
-    /// main area; Devices stays inert until #49.
+    /// The sidebar's nav list: Explorer, Connection, Devices and Settings all
+    /// switch the main area (#49 wires Devices; #103 and #105 the others). The
+    /// Devices item carries the connected-Device count badge, cleared at zero.
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let explorer_selected = self.screen == Screen::Explorer;
         let connection_selected = self.screen == Screen::Connection;
+        let devices_selected = self.screen == Screen::Devices;
         let settings_selected = self.screen == Screen::Settings;
 
         div()
@@ -537,7 +547,18 @@ impl Shell {
                 ),
             )
             .child(
-                widgets::nav_item("nav-devices", "Devices", IconName::Phone, false).test_support(),
+                widgets::nav_item_with_badge(
+                    "nav-devices",
+                    "Devices",
+                    IconName::Phone,
+                    devices_selected,
+                    Some(self.connected_device_count()),
+                    "nav-devices-badge",
+                )
+                .test_support()
+                .on_click(
+                    cx.listener(|this, _, _window, cx| this.show_screen(Screen::Devices, cx)),
+                ),
             )
             .child(
                 widgets::nav_item(
@@ -615,6 +636,7 @@ impl Render for Shell {
                                 .child("Main area")
                                 .into_any_element(),
                             Screen::Connection => self.render_connection(cx).into_any_element(),
+                            Screen::Devices => self.render_devices(cx).into_any_element(),
                             Screen::Settings => self.render_settings(cx).into_any_element(),
                         };
                         // The main area is a column, so the first-Start
@@ -880,7 +902,7 @@ mod tests {
             assert_eq!(
                 window.find("nav-connection").selected(),
                 Some(false),
-                "Connection is inert and unselected"
+                "Connection is unselected"
             );
             assert_eq!(window.find("nav-devices").label(), Some("Devices"));
             assert_eq!(window.find("nav-devices").selected(), Some(false));
@@ -1296,19 +1318,57 @@ mod tests {
         .unwrap();
 
         cx.update_window(window, |_, window, cx| {
-            // Devices stays inert: clicking it changes nothing.
+            // Devices is built (issue #49): clicking it switches the main area
+            // like Connection does.
             window.render_frame(cx);
             window.click("nav-devices", cx);
             window.render_frame(cx);
 
             assert_eq!(
-                window.find("nav-connection").selected(),
+                window.find("nav-devices").selected(),
                 Some(true),
-                "the Devices nav item is inert"
+                "clicking Devices selects the nav item"
             );
             assert!(
-                window.find("connection-screen").visible(),
-                "the Connection screen stays on an inert click"
+                window.find("devices-screen").visible(),
+                "the main area switches to the Devices screen"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Clicking the Devices nav item switches the main area to the Devices
+    /// screen and selects the item (issue #49). With no Devices the screen
+    /// shows its empty state; the nav badge is covered separately.
+    #[gpui_kit::test]
+    fn clicking_devices_switches_the_main_area_to_the_devices_screen(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let TestShell { window, .. } = open_shell_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("nav-devices", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("nav-devices").selected(),
+                Some(true),
+                "clicking Devices selects the nav item"
+            );
+            assert_eq!(
+                window.find("nav-explorer").selected(),
+                Some(false),
+                "Explorer is no longer selected"
+            );
+            assert!(
+                window.find("devices-screen").visible(),
+                "the main area switches to the Devices screen"
+            );
+            assert!(window.try_find("explorer-placeholder").is_none());
+            assert_eq!(
+                window.find("devices-empty-state").label(),
+                Some("No devices yet"),
+                "a Host with no Devices shows the empty state"
             );
         })
         .unwrap();

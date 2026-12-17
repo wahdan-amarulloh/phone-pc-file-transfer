@@ -10,8 +10,9 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{
-    div, px, rgba, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Toggled,
+    div, px, rgba, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Toggled,
 };
 
 use crate::colors;
@@ -37,13 +38,19 @@ fn tone_colors(tone: Tone) -> (u32, u32) {
 }
 
 /// The server block's `StatusPill`: a small dot and label on the tone's subtle
-/// background.
-pub fn status_pill(id: &'static str, label: &'static str, tone: Tone) -> impl IntoElement {
+/// background. The id and label are generic because the Devices rows (#49)
+/// draw one pill per row with a per-row id.
+pub fn status_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: Tone,
+) -> impl IntoElement {
     let (fg, bg) = tone_colors(tone);
+    let label = label.into();
     div()
         .id(id)
         .test_support()
-        .aria_label(label)
+        .aria_label(label.clone())
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -87,6 +94,47 @@ pub fn nav_item(
         .text_size(px(14.))
         .child(icon)
         .child(SharedString::from(label))
+}
+
+/// A `Badge` atom (docs/design/README.md, Atoms: "Badge | Count"): the count in
+/// a raised pill on the right of a row. The Devices nav item carries the
+/// connected-Device count (#49).
+pub fn badge(id: &'static str, count: u32) -> impl IntoElement {
+    let label = SharedString::from(count.to_string());
+    div()
+        .id(id)
+        .test_support()
+        .aria_label(label.clone())
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(1.))
+        .rounded_full()
+        .bg(rgba(colors::RAISED))
+        .text_color(rgba(colors::TEXT_SECONDARY))
+        .text_size(px(11.))
+        .child(label)
+}
+
+/// A `NavItem` with the optional count `Badge` on its right (docs/design/README.md,
+/// component inventory: "NavItem | state: default, selected; Label; Show badge").
+/// The badge is drawn only when `badge` is non-zero, so a cleared count shows no
+/// badge at all (#49). The owner adds `.test_support()` and the click handler,
+/// exactly like [`nav_item`].
+pub fn nav_item_with_badge(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    selected: bool,
+    badge: Option<u32>,
+    badge_id: &'static str,
+) -> Stateful<Div> {
+    let item = nav_item(id, label, icon, selected);
+    match badge {
+        Some(count) if count > 0 => item
+            .child(div().flex_1())
+            .child(self::badge(badge_id, count)),
+        _ => item,
+    }
 }
 
 /// A `TextField` (docs/design/README.md, Atoms). `mono` uses the mono font for

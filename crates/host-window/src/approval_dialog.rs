@@ -65,7 +65,7 @@ impl Shell {
     /// exactly like one resolved here. A resolution that races another window
     /// or the expiry is already resolved then, and the dialog dismisses
     /// through the observation just the same, so the error stays unactionable.
-    fn approve_pairing(&mut self, pairing_request_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn approve_pairing(&mut self, pairing_request_id: String, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.host);
         cx.spawn(async move |_this, _cx| {
             let _ = host
@@ -82,7 +82,7 @@ impl Shell {
     /// that races another window or the expiry is already resolved then, and
     /// the dialog dismisses through the observation just the same, so the
     /// error stays unactionable.
-    fn deny_pairing(&mut self, pairing_request_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn deny_pairing(&mut self, pairing_request_id: String, cx: &mut Context<Self>) {
         let host = Arc::clone(&self.host);
         cx.spawn(async move |_this, _cx| {
             let _ = host.lock().await.deny_pairing_request(&pairing_request_id);
